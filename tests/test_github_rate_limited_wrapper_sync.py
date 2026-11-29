@@ -74,6 +74,9 @@ def test_github_rate_limited_wrapper_is_single_source_of_truth() -> None:
 
 
 def test_github_rate_limited_wrapper_forwards_task_at_runtime(tmp_path: Path) -> None:
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required to execute wrapper runtime tests"
+
     repo_root = Path(__file__).resolve().parents[1]
     retry_stub = (
         "'use strict';\n"
@@ -81,7 +84,10 @@ def test_github_rate_limited_wrapper_forwards_task_at_runtime(tmp_path: Path) ->
         "module.exports = {\n"
         "  calls,\n"
         "  async createTokenAwareRetry(opts) {\n"
-        "    calls.push(opts.task ?? null);\n"
+        "    calls.push({\n"
+        "      task: opts.task ?? null,\n"
+        "      envTag: opts.env?.TEST_TAG ?? null,\n"
+        "    });\n"
         "    return {\n"
         "      withRetry: async (fn) => fn(opts.github),\n"
         "      github: opts.github,\n"
@@ -100,17 +106,35 @@ def test_github_rate_limited_wrapper_forwards_task_at_runtime(tmp_path: Path) ->
         "    hook: {},\n"
         "    rest: { issues: { get: async () => ({ ok: true }) } },\n"
         "  });\n"
-        "  await wrapper.createRateLimitedGithub({\n"
+        "  const wrapped = await wrapper.createRateLimitedGithub({\n"
         "    github: makeClient(),\n"
+        "    env: { TEST_TAG: 'create-env' },\n"
         "    task: 'create-task',\n"
         "  });\n"
         "  await wrapper.ensureRateLimitWrapped({\n"
         "    github: makeClient(),\n"
+        "    env: { TEST_TAG: 'ensure-env' },\n"
         "    task: 'ensure-task',\n"
         "  });\n"
+        "  await wrapper.createRateLimitedGithub({\n"
+        "    github: makeClient(),\n"
+        "  });\n"
+        "  const reused = await wrapper.ensureRateLimitWrapped({\n"
+        "    github: wrapped,\n"
+        "    task: 'ignored-when-already-wrapped',\n"
+        "  });\n"
+        "  if (reused !== wrapped) {\n"
+        "    throw new Error('ensureRateLimitWrapped should return already-wrapped client as-is');\n"
+        "  }\n"
         "  console.log(JSON.stringify(retry.calls));\n"
         "})().catch((err) => { console.error(err); process.exit(1); });\n"
     )
+
+    expected_calls = [
+        {"task": "create-task", "envTag": "create-env"},
+        {"task": "ensure-task", "envTag": "ensure-env"},
+        {"task": None, "envTag": None},
+    ]
 
     for label, source_path in (
         ("wrapper", repo_root / ".github" / "scripts" / "github-rate-limited-wrapper.js"),
@@ -122,14 +146,15 @@ def test_github_rate_limited_wrapper_forwards_task_at_runtime(tmp_path: Path) ->
         shutil.copy2(source_path, sandbox / "github-rate-limited-wrapper.js")
 
         result = subprocess.run(
-            ["node", "-e", probe],
+            [node_bin, "-e", probe],
             cwd=sandbox,
             check=False,
             capture_output=True,
             text=True,
+            timeout=30,
         )
         assert result.returncode == 0, result.stderr or result.stdout
-        assert json.loads(result.stdout.strip()) == ["create-task", "ensure-task"], label
+        assert json.loads(result.stdout.strip()) == expected_calls, label
 
 
 # Commit-message checklist:
