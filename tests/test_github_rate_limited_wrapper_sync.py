@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from pathlib import Path
 
 
@@ -36,6 +39,65 @@ def test_github_rate_limited_wrapper_is_single_source_of_truth() -> None:
     assert (
         found_paths == expected_paths
     ), "Only the wrapper and approved fixture should exist in the repo"
+
+
+def test_github_rate_limited_wrapper_forwards_task_at_runtime(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    retry_stub = (
+        "'use strict';\n"
+        "const calls = [];\n"
+        "module.exports = {\n"
+        "  calls,\n"
+        "  async createTokenAwareRetry(opts) {\n"
+        "    calls.push(opts.task ?? null);\n"
+        "    return {\n"
+        "      withRetry: async (fn) => fn(opts.github),\n"
+        "      github: opts.github,\n"
+        "      tokenRegistry: null,\n"
+        "      getTokenSource: () => 'stub',\n"
+        "    };\n"
+        "  },\n"
+        "};\n"
+    )
+    probe = (
+        "const retry = require('./github-api-with-retry.js');\n"
+        "const wrapper = require('./github-rate-limited-wrapper.js');\n"
+        "(async () => {\n"
+        "  const makeClient = () => ({\n"
+        "    request: async () => ({}),\n"
+        "    hook: {},\n"
+        "    rest: { issues: { get: async () => ({ ok: true }) } },\n"
+        "  });\n"
+        "  await wrapper.createRateLimitedGithub({\n"
+        "    github: makeClient(),\n"
+        "    task: 'create-task',\n"
+        "  });\n"
+        "  await wrapper.ensureRateLimitWrapped({\n"
+        "    github: makeClient(),\n"
+        "    task: 'ensure-task',\n"
+        "  });\n"
+        "  console.log(JSON.stringify(retry.calls));\n"
+        "})().catch((err) => { console.error(err); process.exit(1); });\n"
+    )
+
+    for label, source_path in (
+        ("wrapper", repo_root / ".github" / "scripts" / "github-rate-limited-wrapper.js"),
+        ("fixture", repo_root / "tests" / "fixtures" / "github-rate-limited-wrapper.js"),
+    ):
+        sandbox = tmp_path / label
+        sandbox.mkdir()
+        (sandbox / "github-api-with-retry.js").write_text(retry_stub, encoding="utf-8")
+        shutil.copy2(source_path, sandbox / "github-rate-limited-wrapper.js")
+
+        result = subprocess.run(
+            ["node", "-e", probe],
+            cwd=sandbox,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        assert json.loads(result.stdout.strip()) == ["create-task", "ensure-task"], label
 
 
 # Commit-message checklist:
