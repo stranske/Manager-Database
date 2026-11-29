@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 
@@ -30,8 +31,26 @@ def test_github_rate_limited_wrapper_fixture_forwards_task_option() -> None:
         repo_root / "tests" / "fixtures" / "github-rate-limited-wrapper.js",
     ):
         contents = path.read_text(encoding="utf-8")
-        assert "const { github, core, env = process.env, task } = options;" in contents, path
-        assert "return createRateLimitedGithub({ github, core, env, task });" in contents, path
+        destructure = "const { github, core, env = process.env, task } = options;"
+
+        create_body = _function_body(contents, "createRateLimitedGithub")
+        assert destructure in create_body, path
+        retry_call = re.search(r"createTokenAwareRetry\(\{(.*?)\}\)", create_body, re.DOTALL)
+        assert retry_call, path
+        assert re.search(r"\btask\b", retry_call.group(1)), path
+
+        ensure_body = _function_body(contents, "ensureRateLimitWrapped")
+        assert destructure in ensure_body, path
+        assert "return createRateLimitedGithub({ github, core, env, task });" in ensure_body, path
+
+
+def _function_body(contents: str, name: str) -> str:
+    """Return the source of a top-level function up to the next top-level function."""
+    match = re.search(rf"^(?:async )?function {name}\(", contents, re.MULTILINE)
+    assert match, f"Function {name} not found"
+    following = re.search(r"^(?:async )?function \w+\(", contents[match.end() :], re.MULTILINE)
+    end = match.end() + following.start() if following else len(contents)
+    return contents[match.start() : end]
 
 
 def test_github_rate_limited_wrapper_is_single_source_of_truth() -> None:
