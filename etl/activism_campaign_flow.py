@@ -1043,7 +1043,7 @@ def materialize_activism_campaigns(
         and bool(getattr(conn, "autocommit", False))
         and callable(getattr(conn, "transaction", None))
     ):
-        # connect_db() returns psycopg connections in autocommit mode, where
+        # Production adapters open psycopg connections in autocommit mode, where
         # SAVEPOINT fails outside a transaction block.
         with conn.transaction():
             return _materialize_activism_campaigns(
