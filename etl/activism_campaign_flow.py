@@ -1038,6 +1038,17 @@ def materialize_activism_campaigns(
     """Refresh durable campaign identities and their derived rows atomically."""
     if not table_exists(conn, "activism_filings"):
         return CampaignRunSummary(skip_reasons={"missing_activism_filings_table": 1})
+    if (
+        is_postgres(conn)
+        and bool(getattr(conn, "autocommit", False))
+        and callable(getattr(conn, "transaction", None))
+    ):
+        # Production adapters open psycopg connections in autocommit mode, where
+        # SAVEPOINT fails outside a transaction block.
+        with conn.transaction():
+            return _materialize_activism_campaigns(
+                conn, since, stale_after_days=stale_after_days, price_adapter=price_adapter
+            )
     conn.execute("SAVEPOINT activism_campaign_materialization")
     try:
         result = _materialize_activism_campaigns(

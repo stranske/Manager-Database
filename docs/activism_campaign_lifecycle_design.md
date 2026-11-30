@@ -149,7 +149,8 @@ Expected behavior:
    flags.
 6. Upsert campaigns and timeline rows transactionally by stable `campaign_id`;
    target-resolution backfills update grouping metadata without re-keying stored
-   campaigns.
+   campaigns. On autocommit PostgreSQL connections (`connect_db()`), the service
+   opens and owns its transaction boundary with `conn.transaction()`.
 7. Return a run summary with filings scanned, campaigns written, timeline rows
    written, skipped filings, and skip reasons.
 
