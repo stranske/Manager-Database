@@ -20,6 +20,9 @@ from etl.daily_diff_flow import _large_delta_event_from_diff
 
 MATCHING_RULE_NAME = "MDB8 Matching Delta"
 HIGH_THRESHOLD_RULE_NAME = "MDB8 High Threshold"
+MATCHING_THRESHOLD_USD = 50_000
+HIGH_THRESHOLD_USD = 500_000
+SEEDED_DELTA_VALUE_USD = 200_000
 
 
 async def _request(method: str, path: str, **kwargs):
@@ -69,6 +72,29 @@ def _assert_only_matching_rule_in_history(history: list[dict]) -> None:
     assert names == {MATCHING_RULE_NAME}
 
 
+def _assert_posted_large_delta_rule(response, *, name: str, value_usd_gt: float) -> int:
+    assert response.status_code == 201
+    body = response.json()
+    assert body["name"] == name
+    assert body["event_type"] == "large_delta"
+    assert body["channels"] == ["streamlit"]
+    assert body["enabled"] is True
+    assert body["condition_json"] == {"delta_type": "buy", "value_usd_gt": value_usd_gt}
+    return int(body["rule_id"])
+
+
+async def _assert_two_api_created_rules(matching_rule_id: int, high_rule_id: int) -> None:
+    listed = await _request("GET", "/api/alerts/rules", params={"event_type": "large_delta"})
+    assert listed.status_code == 200
+    rules = listed.json()
+    assert len(rules) == 2
+    by_id = {int(rule["rule_id"]): rule for rule in rules}
+    assert set(by_id) == {matching_rule_id, high_rule_id}
+    assert by_id[matching_rule_id]["condition_json"]["value_usd_gt"] == MATCHING_THRESHOLD_USD
+    assert by_id[high_rule_id]["condition_json"]["value_usd_gt"] == HIGH_THRESHOLD_USD
+    assert MATCHING_THRESHOLD_USD < SEEDED_DELTA_VALUE_USD < HIGH_THRESHOLD_USD
+
+
 async def _fire_large_delta_from_diff(db_path: Path, row: dict) -> list[int]:
     conn = connect_db(str(db_path))
     try:
@@ -86,20 +112,25 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     match_create = await _request(
         "POST",
         "/api/alerts/rules",
-        json=_rule_payload(name=MATCHING_RULE_NAME, value_usd_gt=50_000),
+        json=_rule_payload(name=MATCHING_RULE_NAME, value_usd_gt=MATCHING_THRESHOLD_USD),
     )
-    assert match_create.status_code == 201
-    matching_rule_id = match_create.json()["rule_id"]
+    matching_rule_id = _assert_posted_large_delta_rule(
+        match_create, name=MATCHING_RULE_NAME, value_usd_gt=MATCHING_THRESHOLD_USD
+    )
 
     high_create = await _request(
         "POST",
         "/api/alerts/rules",
-        json=_rule_payload(name=HIGH_THRESHOLD_RULE_NAME, value_usd_gt=500_000),
+        json=_rule_payload(name=HIGH_THRESHOLD_RULE_NAME, value_usd_gt=HIGH_THRESHOLD_USD),
     )
-    assert high_create.status_code == 201
-    high_rule_id = high_create.json()["rule_id"]
+    high_rule_id = _assert_posted_large_delta_rule(
+        high_create, name=HIGH_THRESHOLD_RULE_NAME, value_usd_gt=HIGH_THRESHOLD_USD
+    )
+    await _assert_two_api_created_rules(matching_rule_id, high_rule_id)
 
-    row_one = _diff_row(cusip="037833100", value_curr=200_000, report_date="2024-06-01")
+    row_one = _diff_row(
+        cusip="037833100", value_curr=SEEDED_DELTA_VALUE_USD, report_date="2024-06-01"
+    )
     fired_ids = await _fire_large_delta_from_diff(db_path, row_one)
     assert len(fired_ids) == 1
 
