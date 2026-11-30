@@ -23,6 +23,8 @@ HIGH_THRESHOLD_RULE_NAME = "MDB8 High Threshold"
 MATCHING_THRESHOLD_USD = 50_000
 HIGH_THRESHOLD_USD = 500_000
 SEEDED_DELTA_VALUE_USD = 200_000
+LOWERED_HIGH_THRESHOLD_USD = 100_000
+SECOND_EVENT_VALUE_USD = 150_000
 
 
 async def _request(method: str, path: str, **kwargs):
@@ -180,9 +182,16 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
         },
     )
     assert update_response.status_code == 200
-    assert update_response.json()["rule_id"] == high_rule_id
+    updated_rule = update_response.json()
+    assert updated_rule["rule_id"] == high_rule_id
+    assert updated_rule["condition_json"] == {
+        "delta_type": "buy",
+        "value_usd_gt": LOWERED_HIGH_THRESHOLD_USD,
+    }
 
-    row_two = _diff_row(cusip="594918104", value_curr=150_000, report_date="2024-06-02")
+    row_two = _diff_row(
+        cusip="594918104", value_curr=SECOND_EVENT_VALUE_USD, report_date="2024-06-02"
+    )
     second_fired = await _fire_large_delta_from_diff(db_path, row_two)
     assert len(second_fired) == 2
 
@@ -202,8 +211,12 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     assert count_open.json() == {"count": 2}
 
     all_history = await _request("GET", "/api/alerts/history", params={"event_type": "large_delta"})
-    assert len(all_history.json()) == 3
+    history_rows = all_history.json()
+    assert len(history_rows) == 3
     assert {matching_rule_id, high_rule_id} == {1, 2}
+    high_rule_rows = [row for row in history_rows if row["rule_name"] == HIGH_THRESHOLD_RULE_NAME]
+    assert len(high_rule_rows) == 1
+    assert int(high_rule_rows[0]["alert_id"]) in second_fired
 
 
 @pytest.mark.asyncio
