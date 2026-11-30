@@ -104,6 +104,96 @@ def _build_db() -> sqlite3.Connection:
     return conn
 
 
+_CROWDING_QUESTION = "Which managers are crowded into 037833100?"
+
+
+def test_run_answers_crowding_only_question_with_sources(monkeypatch):
+    conn = _build_db()
+    llm = FakeLLM("Four managers hold Apple (037833100) as of 2026-03-05.")
+    chain = RAGSearchChain(llm=llm, db_conn=conn)
+    monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
+    try:
+        result = chain.run(_CROWDING_QUESTION)
+    finally:
+        conn.close()
+
+    assert len(llm.prompts) == 1
+    assert "Crowded trades:" in llm.prompts[0]
+    assert result["answer"].startswith("Four managers hold Apple")
+    assert result["sources"]
+    crowding = [s for s in result["sources"] if s["source_type"] == "crowded_trade"]
+    assert len(crowding) == 1
+    source = crowding[0]
+    assert source["method"] == "table"
+    assert source["source_id"] == "crowded_trade:1"
+    assert source["locator"]["crowd_id"] == 1
+    assert source["locator"]["cusip"] == "037833100"
+    assert source["locator"]["report_date"] == "2026-03-05"
+    assert "managers=4" in source["excerpt"]
+
+
+@pytest.mark.parametrize(
+    ("question", "context"),
+    [
+        ("Which managers are crowded into 594918104?", None),
+        (_CROWDING_QUESTION, {"date_range": {"start": "2026-04-01", "end": "2026-04-30"}}),
+    ],
+    ids=["absent-cusip", "out-of-range-date"],
+)
+def test_run_refuses_absent_cusip_without_provider_call(monkeypatch, question, context):
+    conn = _build_db()
+    llm = FakeLLM("should not be called")
+    chain = RAGSearchChain(llm=llm, db_conn=conn)
+    monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
+    try:
+        result = chain.run(question, context=context)
+    finally:
+        conn.close()
+
+    assert llm.prompts == []
+    assert result["sources"] == []
+    assert result["confidence"] == "low"
+    assert result["answer"] == (
+        "I do not have enough context in the indexed documents or database records "
+        "to answer that question."
+    )
+
+
+def test_crowding_evidence_ids_are_stable_and_distinguish_report_dates(monkeypatch):
+    conn = _build_db()
+    conn.execute(
+        "INSERT INTO crowded_trades(crowd_id, cusip, name_of_issuer, manager_count, manager_ids, "
+        "total_value_usd, report_date) VALUES (2, '037833100', 'Apple Inc.', 4, '[1,2,3,4]', "
+        "2500000.0, '2025-12-31')"
+    )
+    chain = RAGSearchChain(llm=FakeLLM("Crowding answer."), db_conn=conn)
+    monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
+    try:
+        first = chain.run(_CROWDING_QUESTION)
+        replay = chain.run(_CROWDING_QUESTION)
+    finally:
+        conn.close()
+
+    first_ids = [s["evidence_id"] for s in first["sources"]]
+    assert [s["locator"]["report_date"] for s in first["sources"]] == [
+        "2026-03-05",
+        "2025-12-31",
+    ]
+    assert len(set(first_ids)) == 2
+    assert [s["evidence_id"] for s in replay["sources"]] == first_ids
+
+    # The rows above also differ by crowd_id, so isolate report_date: rebuilding
+    # the same evidence reproduces its ID, and changing only report_date changes it.
+    source = first["sources"][0]
+    fields = {
+        key: source[key]
+        for key in ("source_id", "source_type", "type", "locator", "excerpt", "method")
+    }
+    assert Evidence(**fields).evidence_id == source["evidence_id"]
+    moved = {**fields, "locator": {**source["locator"], "report_date": "2025-12-31"}}
+    assert Evidence(**moved).evidence_id != source["evidence_id"]
+
+
 def test_entity_extraction_matches_manager_ids():
     conn = _build_db()
     chain = RAGSearchChain(db_conn=conn)
@@ -281,9 +371,16 @@ def test_evidence_model_json_and_legacy_fields_from_locator():
     assert '"source_id":"filing:11"' in evidence.model_dump_json()
 
 
-@pytest.mark.parametrize("source_kind", ["document", "campaign"])
+@pytest.mark.parametrize("source_kind", ["document", "campaign", "crowding"])
 def test_evidence_objects_validate_against_fleet_schema(tmp_path, monkeypatch, source_kind):
-    if source_kind == "campaign":
+    if source_kind == "crowding":
+        conn = _build_db()
+        chain = RAGSearchChain(llm=FakeLLM("Crowding answer."), db_conn=conn)
+        monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
+        result = chain.run(_CROWDING_QUESTION)
+        expected_types = {"crowded_trade"}
+        expected_methods = {"crowded_trade": "table"}
+    elif source_kind == "campaign":
         _, conn = _campaign_fixture(tmp_path)
         chain = RAGSearchChain(llm=FakeLLM("Campaign answer."), db_conn=conn)
         result = chain.run("Describe the campaign", context={"manager_ids": [2]})
@@ -453,7 +550,7 @@ class _FakePostgresConn:
         if "FROM activism_filings" in query:
             return _FakeCursor([("Apple Inc.", "SC 13D", "2026-03-03", "https://example.com/a/21")])
         if "FROM crowded_trades" in query:
-            return _FakeCursor([("037833100", "Apple Inc.", 4, 2500000.0, "2026-03-05")])
+            return _FakeCursor([("037833100", "Apple Inc.", 4, 2500000.0, "2026-03-05", 1)])
         if "information_schema.columns" in query:
             return _FakeCursor([])
         raise AssertionError(f"Unexpected query: {query}")

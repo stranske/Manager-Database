@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
 
 from api import activism
-from etl import activism_flow
+from etl import activism_campaign_flow, activism_flow
 from etl.activism_detection import (
     ActivismEvent,
     ensure_activism_events_table,
@@ -237,3 +239,372 @@ def test_campaign_timeline_order_by_uses_postgres_placeholders() -> None:
     assert "?" not in query_sql
     assert "'%/A'" not in query_sql
     assert conn.params[-1] == (30, "%/A")
+
+
+_ACTIVISM_PG_DDL_PREFIXES = (
+    "CREATE TABLE IF NOT EXISTS managers (",
+    "CREATE TABLE IF NOT EXISTS activism_filings (",
+    "CREATE INDEX IF NOT EXISTS idx_activism_",
+    "CREATE TABLE IF NOT EXISTS activism_events (",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_activism_events_",
+    "CREATE TABLE IF NOT EXISTS activism_campaigns (",
+    "CREATE TABLE IF NOT EXISTS activism_campaign_timeline (",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_activism_campaign_timeline_",
+    "CREATE TABLE IF NOT EXISTS activism_documents (",
+)
+
+
+@pytest.fixture
+def activism_pg_url() -> str:
+    url = os.environ.get("MGRDB_PG_TEST_URL")
+    if not url:
+        pytest.skip("MGRDB_PG_TEST_URL not set; skipping Postgres activism autocommit tests")
+    return url
+
+
+def _bootstrap_activism_pg_schema(conn: Any, schema_name: str) -> None:
+    """Create an isolated schema with canonical activism tables from schema.sql."""
+    from tests.test_schema_postgres_bootstrap import SCHEMA_SQL, _split_sql_statements
+
+    conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+    conn.execute(f'CREATE SCHEMA "{schema_name}"')
+    conn.execute(f'SET search_path TO "{schema_name}"')
+    for stmt in _split_sql_statements(SCHEMA_SQL.read_text()):
+        if stmt.startswith(_ACTIVISM_PG_DDL_PREFIXES):
+            conn.execute(stmt)
+
+
+def test_materialize_activism_campaigns_postgres_autocommit_commits_and_reads_back(
+    activism_pg_url: str,
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    schema_name = "mgr_activism_autocommit_commit"
+    with psycopg.connect(activism_pg_url, autocommit=True) as conn:
+        try:
+            _bootstrap_activism_pg_schema(conn, schema_name)
+            manager_id = conn.execute(
+                "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
+                ("Autocommit Activist", "0001971001"),
+            ).fetchone()[0]
+            filing_1 = conn.execute(
+                "INSERT INTO activism_filings("
+                "manager_id, filing_type, subject_company, subject_cusip, "
+                "ownership_pct, shares, filed_date, url) "
+                "VALUES (%s, 'SC 13D', 'Target Alpha Inc', '123456789', "
+                "5.5, 100000, '2026-05-01', 'https://sec.example/13d-1') "
+                "RETURNING filing_id",
+                (manager_id,),
+            ).fetchone()[0]
+            filing_2 = conn.execute(
+                "INSERT INTO activism_filings("
+                "manager_id, filing_type, subject_company, subject_cusip, "
+                "ownership_pct, shares, filed_date, url) "
+                "VALUES (%s, 'SC 13D/A', 'Target Alpha Inc', '123456789', "
+                "7.2, 130000, '2026-05-15', 'https://sec.example/13da-2') "
+                "RETURNING filing_id",
+                (manager_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO activism_events("
+                "manager_id, filing_id, event_type, subject_company, subject_cusip, "
+                "ownership_pct) VALUES (%s, %s, 'initial_stake', 'Target Alpha Inc', '123456789', 5.5)",
+                (manager_id, filing_1),
+            )
+            conn.execute(
+                "INSERT INTO activism_events("
+                "manager_id, filing_id, event_type, subject_company, subject_cusip, "
+                "ownership_pct, previous_pct, delta_pct) "
+                "VALUES (%s, %s, 'stake_increase', 'Target Alpha Inc', '123456789', 7.2, 5.5, 1.7)",
+                (manager_id, filing_2),
+            )
+
+            assert conn.autocommit is True
+            assert conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+
+            # Call directly on the autocommit connection with no caller BEGIN.
+            summary = activism_campaign_flow.materialize_activism_campaigns(conn)
+
+            assert summary.filings_scanned == 2
+            assert summary.campaigns_written == 1
+            assert summary.timeline_rows_written == 2
+
+            with psycopg.connect(activism_pg_url, autocommit=True) as reader:
+                reader.execute(f'SET search_path TO "{schema_name}"')
+                assert reader.execute("SELECT COUNT(*) FROM activism_campaigns").fetchone() == (1,)
+                assert reader.execute(
+                    "SELECT COUNT(*) FROM activism_campaign_timeline"
+                ).fetchone() == (2,)
+                assert reader.execute("SELECT COUNT(*) FROM activism_documents").fetchone() == (2,)
+        finally:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+
+
+def test_materialize_activism_campaigns_postgres_autocommit_rolls_back_and_retries(
+    activism_pg_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    schema_name = "mgr_activism_autocommit_rollback"
+    with psycopg.connect(activism_pg_url, autocommit=True) as conn:
+        try:
+            _bootstrap_activism_pg_schema(conn, schema_name)
+            manager_id = conn.execute(
+                "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
+                ("Rollback Activist", "0001971002"),
+            ).fetchone()[0]
+            filing_1 = conn.execute(
+                "INSERT INTO activism_filings("
+                "manager_id, filing_type, subject_company, subject_cusip, "
+                "ownership_pct, shares, filed_date, url) "
+                "VALUES (%s, 'SC 13D', 'Target One Corp', '111111111', "
+                "6.1, 100000, '2026-05-01', 'https://sec.example/target-1') "
+                "RETURNING filing_id",
+                (manager_id,),
+            ).fetchone()[0]
+            filing_2 = conn.execute(
+                "INSERT INTO activism_filings("
+                "manager_id, filing_type, subject_company, subject_cusip, "
+                "ownership_pct, shares, filed_date, url) "
+                "VALUES (%s, 'SC 13D', 'Target Two Corp', '222222222', "
+                "8.4, 200000, '2026-05-02', 'https://sec.example/target-2') "
+                "RETURNING filing_id",
+                (manager_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO activism_events("
+                "manager_id, filing_id, event_type, subject_company, subject_cusip, "
+                "ownership_pct) VALUES (%s, %s, 'initial_stake', 'Target One Corp', '111111111', 6.1)",
+                (manager_id, filing_1),
+            )
+            conn.execute(
+                "INSERT INTO activism_events("
+                "manager_id, filing_id, event_type, subject_company, subject_cusip, "
+                "ownership_pct) VALUES (%s, %s, 'initial_stake', 'Target Two Corp', '222222222', 8.4)",
+                (manager_id, filing_2),
+            )
+            filings_before = conn.execute(
+                "SELECT filing_id, manager_id, subject_cusip "
+                "FROM activism_filings ORDER BY filing_id"
+            ).fetchall()
+            assert len(filings_before) == 2
+
+            original_upsert = activism_campaign_flow._upsert_campaign
+            calls = 0
+
+            def fail_after_first_campaign(*args: Any, **kwargs: Any) -> int:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("injected mid-materialization failure")
+                return original_upsert(*args, **kwargs)
+
+            monkeypatch.setattr(
+                activism_campaign_flow, "_upsert_campaign", fail_after_first_campaign
+            )
+
+            with pytest.raises(RuntimeError, match="injected mid-materialization failure"):
+                activism_campaign_flow.materialize_activism_campaigns(conn)
+
+            assert calls == 2
+            with psycopg.connect(activism_pg_url, autocommit=True) as reader:
+                reader.execute(f'SET search_path TO "{schema_name}"')
+                assert reader.execute("SELECT COUNT(*) FROM activism_campaigns").fetchone() == (0,)
+                assert reader.execute(
+                    "SELECT COUNT(*) FROM activism_campaign_timeline"
+                ).fetchone() == (0,)
+                assert reader.execute("SELECT COUNT(*) FROM activism_documents").fetchone() == (0,)
+                assert (
+                    reader.execute(
+                        "SELECT filing_id, manager_id, subject_cusip "
+                        "FROM activism_filings ORDER BY filing_id"
+                    ).fetchall()
+                    == filings_before
+                )
+
+            monkeypatch.setattr(activism_campaign_flow, "_upsert_campaign", original_upsert)
+            summary = activism_campaign_flow.materialize_activism_campaigns(conn)
+
+            assert summary.filings_scanned == 2
+            assert summary.campaigns_written == 2
+            assert summary.timeline_rows_written == 2
+            with psycopg.connect(activism_pg_url, autocommit=True) as reader:
+                reader.execute(f'SET search_path TO "{schema_name}"')
+                assert reader.execute("SELECT COUNT(*) FROM activism_campaigns").fetchone() == (2,)
+                assert reader.execute(
+                    "SELECT COUNT(*) FROM activism_campaign_timeline"
+                ).fetchone() == (2,)
+                assert reader.execute("SELECT COUNT(*) FROM activism_documents").fetchone() == (2,)
+        finally:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+
+
+class _TransactionalPostgresConn(_StrictPostgresConn):
+    """Postgres-like test double enforcing SAVEPOINT transaction-block rules."""
+
+    def __init__(self, *, autocommit: bool) -> None:
+        super().__init__()
+        self.autocommit = autocommit
+        self.in_transaction = not autocommit
+        self.transaction_entries = 0
+        self.transaction_commits = 0
+        self.transaction_rollbacks = 0
+        self.direct_commits = 0
+
+    def execute(self, sql: str, params: Any = None) -> _Cursor:
+        normalized = " ".join(sql.split())
+        if normalized.upper().startswith("SAVEPOINT ") and not self.in_transaction:
+            raise AssertionError("SAVEPOINT can only be used in transaction blocks")
+        if normalized.startswith("SELECT to_regclass"):
+            self.executed.append((normalized, params))
+            return _Cursor(("activism_filings",))
+        return super().execute(sql, params)
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        self.transaction_entries += 1
+        was_in_tx = self.in_transaction
+        self.in_transaction = True
+        try:
+            yield
+        except BaseException:
+            self.transaction_rollbacks += 1
+            raise
+        else:
+            self.transaction_commits += 1
+        finally:
+            self.in_transaction = was_in_tx
+
+    def commit(self) -> None:
+        self.direct_commits += 1
+
+
+def test_materialize_activism_campaigns_postgres_autocommit_uses_transaction_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = activism_campaign_flow.CampaignRunSummary(
+        filings_scanned=2, campaigns_written=1, timeline_rows_written=2
+    )
+    observed_in_tx: list[bool] = []
+
+    def fake_materialize(conn: Any, *args: Any, **kwargs: Any) -> Any:
+        observed_in_tx.append(conn.in_transaction)
+        return expected
+
+    monkeypatch.setattr(activism_campaign_flow, "_materialize_activism_campaigns", fake_materialize)
+
+    conn = _TransactionalPostgresConn(autocommit=True)
+    summary = activism_campaign_flow.materialize_activism_campaigns(conn)
+
+    assert summary == expected
+    assert observed_in_tx == [True]
+    assert conn.transaction_entries == 1
+    assert conn.transaction_commits == 1
+    assert conn.transaction_rollbacks == 0
+    assert conn.direct_commits == 0
+    assert not any(stmt.upper().startswith("SAVEPOINT") for stmt in conn.statements)
+
+    def fail_materialize(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom inside transaction")
+
+    monkeypatch.setattr(activism_campaign_flow, "_materialize_activism_campaigns", fail_materialize)
+    failing_conn = _TransactionalPostgresConn(autocommit=True)
+    with pytest.raises(RuntimeError, match="boom inside transaction"):
+        activism_campaign_flow.materialize_activism_campaigns(failing_conn)
+
+    assert failing_conn.transaction_entries == 1
+    assert failing_conn.transaction_commits == 0
+    assert failing_conn.transaction_rollbacks == 1
+    assert failing_conn.direct_commits == 0
+    assert not any(stmt.upper().startswith("SAVEPOINT") for stmt in failing_conn.statements)
+
+
+def test_materialize_activism_campaigns_postgres_transactional_keeps_savepoint_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = activism_campaign_flow.CampaignRunSummary(
+        filings_scanned=1, campaigns_written=1, timeline_rows_written=1
+    )
+    monkeypatch.setattr(
+        activism_campaign_flow,
+        "_materialize_activism_campaigns",
+        lambda *args, **kwargs: expected,
+    )
+
+    conn = _TransactionalPostgresConn(autocommit=False)
+    summary = activism_campaign_flow.materialize_activism_campaigns(conn)
+
+    assert summary == expected
+    assert conn.transaction_entries == 0
+    assert conn.direct_commits == 1
+    savepoint_stmts = [stmt for stmt in conn.statements if "SAVEPOINT" in stmt.upper()]
+    assert savepoint_stmts == [
+        "SAVEPOINT activism_campaign_materialization",
+        "RELEASE SAVEPOINT activism_campaign_materialization",
+    ]
+
+    def fail_materialize(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom inside savepoint")
+
+    monkeypatch.setattr(activism_campaign_flow, "_materialize_activism_campaigns", fail_materialize)
+    failing_conn = _TransactionalPostgresConn(autocommit=False)
+    with pytest.raises(RuntimeError, match="boom inside savepoint"):
+        activism_campaign_flow.materialize_activism_campaigns(failing_conn)
+
+    assert failing_conn.transaction_entries == 0
+    assert failing_conn.direct_commits == 0
+    fail_savepoint_stmts = [stmt for stmt in failing_conn.statements if "SAVEPOINT" in stmt.upper()]
+    assert fail_savepoint_stmts == [
+        "SAVEPOINT activism_campaign_materialization",
+        "ROLLBACK TO SAVEPOINT activism_campaign_materialization",
+        "RELEASE SAVEPOINT activism_campaign_materialization",
+    ]
+
+
+def test_materialize_activism_campaigns_postgres_transactional_caller_commits_and_reads_back(
+    activism_pg_url: str,
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    schema_name = "mgr_activism_transactional_commit"
+    with psycopg.connect(activism_pg_url, autocommit=False) as conn:
+        try:
+            _bootstrap_activism_pg_schema(conn, schema_name)
+            manager_id = conn.execute(
+                "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
+                ("Transactional Activist", "0001971003"),
+            ).fetchone()[0]
+            filing_1 = conn.execute(
+                "INSERT INTO activism_filings("
+                "manager_id, filing_type, subject_company, subject_cusip, "
+                "ownership_pct, shares, filed_date, url) "
+                "VALUES (%s, 'SC 13D', 'Target Gamma Inc', '987654321', "
+                "5.8, 120000, '2026-05-05', 'https://sec.example/gamma-1') "
+                "RETURNING filing_id",
+                (manager_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO activism_events("
+                "manager_id, filing_id, event_type, subject_company, subject_cusip, "
+                "ownership_pct) VALUES (%s, %s, 'initial_stake', 'Target Gamma Inc', '987654321', 5.8)",
+                (manager_id, filing_1),
+            )
+
+            assert conn.autocommit is False
+            assert conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+
+            summary = activism_campaign_flow.materialize_activism_campaigns(conn)
+
+            assert summary.filings_scanned == 1
+            assert summary.campaigns_written == 1
+            assert summary.timeline_rows_written == 1
+
+            with psycopg.connect(activism_pg_url, autocommit=True) as reader:
+                reader.execute(f'SET search_path TO "{schema_name}"')
+                assert reader.execute("SELECT COUNT(*) FROM activism_campaigns").fetchone() == (1,)
+                assert reader.execute(
+                    "SELECT COUNT(*) FROM activism_campaign_timeline"
+                ).fetchone() == (1,)
+                assert reader.execute("SELECT COUNT(*) FROM activism_documents").fetchone() == (1,)
+        finally:
+            conn.rollback()
+            conn.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+            conn.commit()
