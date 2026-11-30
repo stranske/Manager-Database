@@ -513,7 +513,8 @@ CREATE TABLE IF NOT EXISTS alert_history (
     delivery_errors jsonb,
     acknowledged boolean NOT NULL DEFAULT false,
     acknowledged_by text,
-    acknowledged_at timestamptz
+    acknowledged_at timestamptz,
+    event_key text
 );
 
 CREATE INDEX IF NOT EXISTS idx_alert_history_unack
@@ -522,6 +523,16 @@ CREATE INDEX IF NOT EXISTS idx_alert_history_unack
 
 CREATE INDEX IF NOT EXISTS idx_alert_history_rule
     ON alert_history (rule_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_history_event_key
+    ON alert_history (event_key);
+
+CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
+    alert_id bigint NOT NULL REFERENCES alert_history(alert_id) ON DELETE CASCADE,
+    channel text NOT NULL,
+    claimed_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (alert_id, channel)
+);
 
 CREATE TABLE IF NOT EXISTS chat_feedback (
     feedback_id bigserial PRIMARY KEY,

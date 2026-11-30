@@ -26,6 +26,7 @@ EXPECTED_TABLES = {
     "activism_documents",
     "alert_rules",
     "alert_history",
+    "alert_delivery_attempts",
     "chat_feedback",
     "holdings",
     "news_items",
@@ -540,7 +541,9 @@ def test_alert_tables_schema_contract(monkeypatch, tmp_path):
             "acknowledged",
             "acknowledged_by",
             "acknowledged_at",
+            "event_key",
         }
+        assert alert_history["event_key"]["notnull"] is False
         assert alert_history["rule_id"]["notnull"] is True
         assert alert_history["fired_at"]["notnull"] is True
         assert alert_history["event_type"]["notnull"] is True

@@ -11,11 +11,18 @@ introduces it rather than on `main` after the merge.
 from __future__ import annotations
 
 import ast
+import re
 from collections import defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
+import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+
+from alerts.db import insert_pending_alert
+from alerts.models import AlertEvent, AlertRule, FiredAlert
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSIONS = ROOT / "alembic" / "versions"
@@ -77,13 +84,18 @@ def test_revision_identifiers_are_unique():
 
 
 def test_migration_graph_has_exactly_one_head():
-    heads = _script_directory().get_heads()
+    script_directory = _script_directory()
+    heads = script_directory.get_heads()
 
     assert len(heads) == 1, (
         f"alembic has {len(heads)} heads ({sorted(heads)}), expected exactly one. "
         "A new migration must set down_revision to the current head; rebase and "
         "renumber if another migration landed first."
     )
+    assert heads == ["027"], f"expected alembic head '027', got {heads}"
+    head_script = script_directory.get_revision("027")
+    assert head_script is not None
+    assert head_script.down_revision == "026"
 
 
 def test_every_migration_reaches_the_base():
@@ -105,3 +117,95 @@ def test_every_migration_reaches_the_base():
         f"migration(s) {orphans} are not reachable from base..{head}; "
         "their down_revision points outside the main chain."
     )
+
+
+_DDL_RE = re.compile(r"^\s*(?:--[^\n]*\n\s*)*(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
+
+
+class _StubCursor:
+    def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+        self._rows = rows
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
+    def fetchone(self) -> tuple[Any, ...] | None:
+        return self._rows[0] if self._rows else None
+
+
+class _MissingMigrationPgConn:
+    """Stub PostgreSQL connection reporting pre-027 alert catalog state and forbidding DDL."""
+
+    def __init__(self, *, has_event_key: bool, has_attempts_table: bool) -> None:
+        self.has_event_key = has_event_key
+        self.has_attempts_table = has_attempts_table
+        self.statements: list[str] = []
+
+    def execute(self, sql: str, params: Any = None) -> _StubCursor:
+        self.statements.append(sql)
+        if _DDL_RE.match(sql):
+            raise AssertionError(f"Unexpected DDL executed on missing-migration path: {sql}")
+        normalized = " ".join(sql.lower().split())
+        if "information_schema.columns" in normalized:
+            columns = ["alert_id", "rule_id", "fired_at", "event_type", "payload_json"]
+            if self.has_event_key:
+                columns.append("event_key")
+            return _StubCursor([(col,) for col in columns])
+        if "to_regclass" in normalized:
+            return _StubCursor([("alert_delivery_attempts" if self.has_attempts_table else None,)])
+        raise AssertionError(f"Unexpected SQL query after missing-migration check: {sql}")
+
+    def commit(self) -> None:
+        raise AssertionError("commit() should not run when migration objects are missing")
+
+
+@pytest.mark.parametrize(
+    ("has_event_key", "has_attempts_table", "expected_missing"),
+    [
+        (False, False, ("alert_history.event_key", "alert_delivery_attempts")),
+        (False, True, ("alert_history.event_key",)),
+        (True, False, ("alert_delivery_attempts",)),
+    ],
+    ids=["both-missing", "event_key-missing", "attempts-table-missing"],
+)
+def test_insert_pending_alert_postgres_missing_migration_diagnostic_and_zero_ddl(
+    has_event_key: bool,
+    has_attempts_table: bool,
+    expected_missing: tuple[str, ...],
+):
+    conn = _MissingMigrationPgConn(
+        has_event_key=has_event_key,
+        has_attempts_table=has_attempts_table,
+    )
+    now = datetime(2026, 4, 15, 12, 0, tzinfo=UTC)
+    fired = FiredAlert(
+        rule=AlertRule(
+            rule_id=1,
+            name="Filing Alert",
+            description=None,
+            event_type="new_filing",
+            condition_json={"any_new_filing": True},
+            channels=["streamlit"],
+            enabled=True,
+            manager_id=1,
+            created_by=None,
+            created_at=now,
+            updated_at=now,
+        ),
+        event=AlertEvent(
+            event_type="new_filing",
+            manager_id=1,
+            payload={"filing_id": 101, "type": "13F-HR"},
+            occurred_at=now,
+        ),
+        channels=["streamlit"],
+    )
+
+    with pytest.raises(RuntimeError, match="alembic upgrade head") as exc_info:
+        insert_pending_alert(conn, fired)
+
+    message = str(exc_info.value)
+    for missing_obj in expected_missing:
+        assert missing_obj in message
+    assert conn.statements
+    assert not any(_DDL_RE.match(stmt) for stmt in conn.statements)

@@ -9,6 +9,7 @@ Set ``MGRDB_PG_TEST_URL`` to run these against a live Postgres database:
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Generator
 from pathlib import Path
 from typing import Any
@@ -665,3 +666,137 @@ def test_large_delta_daily_producer_durable_dispatch(
         assert observer.execute("SELECT COUNT(*) FROM alert_delivery_attempts").fetchone()[0] == 2
     if failure != "none":
         assert first.warnings
+
+
+_FORBIDDEN_DDL_RE = re.compile(r"^\s*(?:--[^\n]*\n\s*)*(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
+
+
+class _NoDdlCursor:
+    def __init__(self, cursor: Any, record_and_check: Any) -> None:
+        self._cursor = cursor
+        self._record_and_check = record_and_check
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+    def __enter__(self) -> _NoDdlCursor:
+        self._cursor.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        return self._cursor.__exit__(exc_type, exc, tb)
+
+    def execute(self, query: Any, params: Any = None, *args: Any, **kwargs: Any) -> Any:
+        self._record_and_check(query)
+        return self._cursor.execute(query, params, *args, **kwargs)
+
+    def executemany(self, query: Any, params_seq: Any, *args: Any, **kwargs: Any) -> Any:
+        self._record_and_check(query)
+        return self._cursor.executemany(query, params_seq, *args, **kwargs)
+
+
+class _NoDdlConnection:
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self.statements: list[str] = []
+
+    def _record_and_check(self, query: Any) -> None:
+        sql = query.decode("utf-8", errors="replace") if isinstance(query, bytes) else str(query)
+        self.statements.append(sql)
+        if _FORBIDDEN_DDL_RE.match(sql):
+            raise AssertionError(f"Unexpected DDL statement during alert dispatch: {sql}")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    @property
+    def autocommit(self) -> bool:
+        return bool(self._conn.autocommit)
+
+    @autocommit.setter
+    def autocommit(self, value: bool) -> None:
+        self._conn.autocommit = value
+
+    def __enter__(self) -> _NoDdlConnection:
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        return self._conn.__exit__(exc_type, exc, tb)
+
+    def execute(self, query: Any, params: Any = None, *args: Any, **kwargs: Any) -> Any:
+        self._record_and_check(query)
+        return self._conn.execute(query, params, *args, **kwargs)
+
+    def cursor(self, *args: Any, **kwargs: Any) -> _NoDdlCursor:
+        return _NoDdlCursor(self._conn.cursor(*args, **kwargs), self._record_and_check)
+
+
+@pytest.mark.asyncio
+async def test_fire_alerts_for_event_dispatches_without_ddl_on_postgres(
+    pg_conn: PgAlertFixture, pg_url: str, psycopg_module
+):
+    """Dispatching an event twice over autocommit=True executes zero DDL and sends once."""
+    pg_conn.conn.commit()
+    sends: list[FiredAlert] = []
+
+    class CountingStreamlitChannel(NotificationChannel):
+        channel_name = "streamlit"
+
+        async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+            sends.append(alert)
+            return DeliveryResult(success=True, channel=self.channel_name, skipped=False)
+
+    event = build_new_filing_event(
+        filing_id=4242,
+        manager_id=pg_conn.manager_id,
+        filing_type="13F-HR",
+        filed_date="2026-04-15",
+    )
+
+    with psycopg_module.connect(pg_url, autocommit=True) as raw_conn:
+        wrapped = _NoDdlConnection(raw_conn)
+        assert wrapped.autocommit is True
+        first_ids = await fire_alerts_for_event(
+            wrapped,
+            event,
+            channels={"streamlit": CountingStreamlitChannel()},
+        )
+        second_ids = await fire_alerts_for_event(
+            wrapped,
+            event,
+            channels={"streamlit": CountingStreamlitChannel()},
+        )
+
+    assert len(first_ids) == 1
+    assert second_ids == first_ids
+    assert len(sends) == 1
+    assert wrapped.statements
+    assert not any(_FORBIDDEN_DDL_RE.match(stmt) for stmt in wrapped.statements)
+
+    with psycopg_module.connect(pg_url, autocommit=True) as reader:
+        history_rows = reader.execute(
+            """
+            SELECT alert_id, event_key, delivered_channels
+              FROM alert_history
+             WHERE alert_id = %s
+            """,
+            (first_ids[0],),
+        ).fetchall()
+        assert len(history_rows) == 1
+        assert history_rows[0][0] == first_ids[0]
+        assert history_rows[0][1]
+        assert history_rows[0][2] == ["streamlit"]
+
+        claim_rows = reader.execute(
+            """
+            SELECT alert_id, channel, claimed_at
+              FROM alert_delivery_attempts
+             WHERE alert_id = %s
+            """,
+            (first_ids[0],),
+        ).fetchall()
+        assert len(claim_rows) == 1
+        assert claim_rows[0][0] == first_ids[0]
+        assert claim_rows[0][1] == "streamlit"
+        assert claim_rows[0][2] is not None
