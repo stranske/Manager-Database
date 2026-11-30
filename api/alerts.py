@@ -321,9 +321,7 @@ async def update_rule(
             params.append(
                 1
                 if is_sqlite(conn) and update.enabled
-                else 0
-                if is_sqlite(conn)
-                else update.enabled
+                else 0 if is_sqlite(conn) else update.enabled
             )
         if update.created_by is not None:
             set_clauses.append(f"created_by = {ph}")

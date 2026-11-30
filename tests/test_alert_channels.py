@@ -259,7 +259,10 @@ async def test_dispatcher_records_successes_and_failures(tmp_path):
         conn.close()
 
     assert deserialize_json_array(row[0]) == ["streamlit"]
-    assert deserialize_json_object(row[1]) == {"slack": "HTTP 500"}
+    assert deserialize_json_object(row[1]) == {
+        "slack": "HTTP 500",
+        "email": "skipped: channel skipped delivery",
+    }
 
 
 def test_build_configured_channels_reads_env(monkeypatch):
