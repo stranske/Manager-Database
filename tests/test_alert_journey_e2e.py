@@ -85,6 +85,20 @@ def _assert_posted_large_delta_rule(response, *, name: str, value_usd_gt: float)
     return int(body["rule_id"])
 
 
+async def _assert_inbox_statistics(
+    *, unacknowledged: int, delivery_unknown: int = 0, delivery_skipped: int = 0
+) -> None:
+    count_response = await _request("GET", "/api/alerts/unacknowledged/count")
+    assert count_response.status_code == 200
+    assert count_response.json() == {"count": unacknowledged}
+    delivery_counts = await _request("GET", "/api/alerts/delivery-outcomes/count")
+    assert delivery_counts.status_code == 200
+    assert delivery_counts.json() == {
+        "unknown": delivery_unknown,
+        "skipped": delivery_skipped,
+    }
+
+
 async def _assert_two_api_created_rules(matching_rule_id: int, high_rule_id: int) -> None:
     listed = await _request("GET", "/api/alerts/rules", params={"event_type": "large_delta"})
     assert listed.status_code == 200
@@ -149,9 +163,7 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     assert alert_id in fired_ids
     assert history[0]["acknowledged"] is False
 
-    count_response = await _request("GET", "/api/alerts/unacknowledged/count")
-    assert count_response.status_code == 200
-    assert count_response.json() == {"count": 1}
+    await _assert_inbox_statistics(unacknowledged=1)
 
     ack_response = await _request(
         "POST",
@@ -161,8 +173,7 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     assert ack_response.status_code == 200
     assert ack_response.json()["acknowledged"] is True
 
-    count_after = await _request("GET", "/api/alerts/unacknowledged/count")
-    assert count_after.json() == {"count": 0}
+    await _assert_inbox_statistics(unacknowledged=0)
 
     history_after_ack = await _request(
         "GET",
@@ -214,8 +225,7 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     assert HIGH_THRESHOLD_RULE_NAME in open_names
     assert MATCHING_RULE_NAME in open_names
 
-    count_open = await _request("GET", "/api/alerts/unacknowledged/count")
-    assert count_open.json() == {"count": 2}
+    await _assert_inbox_statistics(unacknowledged=2)
 
     all_history = await _request("GET", "/api/alerts/history", params={"event_type": "large_delta"})
     history_rows = all_history.json()
