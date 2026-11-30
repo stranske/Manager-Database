@@ -287,6 +287,8 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
         conn.close()
 
     assert fired_ids == [1, 2]
+    with pytest.raises(AssertionError):
+        assert fired_ids == [1]
 
     history_response = await _request(
         "GET",
