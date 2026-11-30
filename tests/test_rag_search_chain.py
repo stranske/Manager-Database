@@ -182,6 +182,17 @@ def test_crowding_evidence_ids_are_stable_and_distinguish_report_dates(monkeypat
     assert len(set(first_ids)) == 2
     assert [s["evidence_id"] for s in replay["sources"]] == first_ids
 
+    # The rows above also differ by crowd_id, so isolate report_date: rebuilding
+    # the same evidence reproduces its ID, and changing only report_date changes it.
+    source = first["sources"][0]
+    fields = {
+        key: source[key]
+        for key in ("source_id", "source_type", "type", "locator", "excerpt", "method")
+    }
+    assert Evidence(**fields).evidence_id == source["evidence_id"]
+    moved = {**fields, "locator": {**source["locator"], "report_date": "2025-12-31"}}
+    assert Evidence(**moved).evidence_id != source["evidence_id"]
+
 
 def test_entity_extraction_matches_manager_ids():
     conn = _build_db()
