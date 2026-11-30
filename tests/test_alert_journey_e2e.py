@@ -264,9 +264,12 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
 
     conn = connect_db(str(db_path))
     try:
-        await fire_alerts_for_event(conn, event)
+        fired_ids = await fire_alerts_for_event(conn, event)
     finally:
         conn.close()
+
+    assert fired_ids == [1, 2]
+    assert fired_ids != [1]
 
     history_response = await _request(
         "GET",
@@ -274,5 +277,8 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
         params={"event_type": "large_delta"},
     )
     history = history_response.json()
+    assert len(history) == 2
+    count_response = await _request("GET", "/api/alerts/unacknowledged/count")
+    assert count_response.json() == {"count": 2}
     with pytest.raises(AssertionError):
         _assert_only_matching_rule_in_history(history)
