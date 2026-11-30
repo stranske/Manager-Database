@@ -74,6 +74,16 @@ def _assert_only_matching_rule_in_history(history: list[dict]) -> None:
     assert names == {MATCHING_RULE_NAME}
 
 
+def _assert_first_event_journey_contract(fired_ids: list[int], history: list[dict]) -> None:
+    """Invariants shared by the main journey test and the deliberate-break guard."""
+    assert fired_ids == [1]
+    assert len(history) == 1
+    _assert_only_matching_rule_in_history(history)
+    alert_id = int(history[0]["alert_id"])
+    assert alert_id in fired_ids
+    assert history[0]["acknowledged"] is False
+
+
 def _assert_posted_large_delta_rule(response, *, name: str, value_usd_gt: float) -> int:
     assert response.status_code == 201
     body = response.json()
@@ -148,7 +158,6 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
         cusip="037833100", value_curr=SEEDED_DELTA_VALUE_USD, report_date="2024-06-01"
     )
     fired_ids = await _fire_large_delta_from_diff(db_path, row_one)
-    assert fired_ids == [1]
 
     history_response = await _request(
         "GET",
@@ -157,11 +166,8 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     )
     assert history_response.status_code == 200
     history = history_response.json()
-    assert len(history) == 1
-    _assert_only_matching_rule_in_history(history)
+    _assert_first_event_journey_contract(fired_ids, history)
     alert_id = int(history[0]["alert_id"])
-    assert alert_id in fired_ids
-    assert history[0]["acknowledged"] is False
 
     await _assert_inbox_statistics(unacknowledged=1)
 
@@ -279,8 +285,6 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
         conn.close()
 
     assert fired_ids == [1, 2]
-    with pytest.raises(AssertionError):
-        assert fired_ids == [1]
 
     history_response = await _request(
         "GET",
@@ -289,8 +293,8 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
     )
     history = history_response.json()
     assert len(history) == 2
+    with pytest.raises(AssertionError):
+        _assert_first_event_journey_contract(fired_ids, history)
     await _assert_inbox_statistics(unacknowledged=2)
     with pytest.raises(AssertionError):
         await _assert_inbox_statistics(unacknowledged=1)
-    with pytest.raises(AssertionError):
-        _assert_only_matching_rule_in_history(history)
