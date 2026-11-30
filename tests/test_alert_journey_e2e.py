@@ -279,7 +279,8 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
         conn.close()
 
     assert fired_ids == [1, 2]
-    assert fired_ids != [1]
+    with pytest.raises(AssertionError):
+        assert fired_ids == [1]
 
     history_response = await _request(
         "GET",
@@ -290,5 +291,7 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
     assert len(history) == 2
     count_response = await _request("GET", "/api/alerts/unacknowledged/count")
     assert count_response.json() == {"count": 2}
+    with pytest.raises(AssertionError):
+        assert count_response.json() == {"count": 1}
     with pytest.raises(AssertionError):
         _assert_only_matching_rule_in_history(history)
