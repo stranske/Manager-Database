@@ -412,15 +412,32 @@ class RAGSearchChain:
                     crowded_where += f" AND report_date BETWEEN {ph} AND {ph}"
                     crowded_params.extend(date_range)
                 cusip_rows = conn.execute(
-                    f"SELECT cusip, name_of_issuer, manager_count, total_value_usd, report_date "
-                    f"FROM crowded_trades WHERE {crowded_where} ORDER BY report_date DESC LIMIT 5",
+                    f"SELECT cusip, name_of_issuer, manager_count, total_value_usd, report_date, "
+                    f"crowd_id FROM crowded_trades WHERE {crowded_where} "
+                    "ORDER BY report_date DESC LIMIT 5",
                     tuple(crowded_params),
                 ).fetchall()
                 if cusip_rows:
-                    lines = [
-                        f"Crowded trade {row[1]} ({row[0]}): managers={row[2]}, total_value_usd={row[3]}, report_date={row[4]}"
-                        for row in cusip_rows
-                    ]
+                    lines = []
+                    for cusip, issuer, count, value, report_date, crowd_id in cusip_rows:
+                        line = f"Crowded trade {issuer} ({cusip}): managers={count}, total_value_usd={value}, report_date={report_date}"
+                        lines.append(line)
+                        sources.append(
+                            Evidence(
+                                source_id=f"crowded_trade:{crowd_id}",
+                                source_type="crowded_trade",
+                                type="crowded_trade",
+                                locator={
+                                    "crowd_id": int(crowd_id),
+                                    "cusip": str(cusip),
+                                    "report_date": str(report_date),
+                                },
+                                excerpt=line,
+                                method="table",
+                                confidence=0.8,
+                                description=line,
+                            )
+                        )
                     context_sections.append("Crowded trades:\n" + "\n".join(lines))
 
             if not context_sections:

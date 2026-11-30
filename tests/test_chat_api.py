@@ -997,3 +997,42 @@ def test_chat_real_campaign_chain_preserves_citations_and_missing_snapshot(
         assert campaign["campaign_status"] == "monitoring"
         assert any(s.get("filing_url") for s in payload["sources"])
         assert "status=monitoring" in llm.prompts[0]
+
+
+def test_chat_api_rag_search_returns_crowding_evidence_unchanged(monkeypatch):
+    from chains.rag_search import RAGSearchChain
+    from tests.test_rag_search_chain import FakeLLM, _build_db
+
+    question = "Which managers are crowded into 037833100?"
+    llm = FakeLLM("Four managers hold Apple as of 2026-03-05.")
+    monkeypatch.delenv("CHAT_CHAIN_FALLBACK_MODE", raising=False)
+    monkeypatch.delenv("LLM_ZONE", raising=False)
+    monkeypatch.setattr("chains.rag_search.search_documents", lambda *a, **kw: [])
+    monkeypatch.setattr(chat_api_module, "connect_db", lambda *args, **kwargs: _build_db())
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(client=llm, provider_label="openai/test"),
+    )
+
+    response = asyncio.run(
+        _request("POST", "/api/chat", json={"chain": "rag_search", "question": question})
+    )
+
+    conn = _build_db()
+    try:
+        expected = RAGSearchChain(llm=FakeLLM("unused"), db_conn=conn).run(question)["sources"]
+    finally:
+        conn.close()
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "rag_search"
+    assert body["answer"] == "Four managers hold Apple as of 2026-03-05."
+    assert len(llm.prompts) == 1
+    assert [s["source_type"] for s in body["sources"]] == ["crowded_trade"]
+    assert body["sources"] == expected
+    assert body["sources"][0]["locator"] == {
+        "crowd_id": 1,
+        "cusip": "037833100",
+        "report_date": "2026-03-05",
+    }
