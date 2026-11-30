@@ -800,3 +800,46 @@ async def test_fire_alerts_for_event_dispatches_without_ddl_on_postgres(
         assert claim_rows[0][0] == first_ids[0]
         assert claim_rows[0][1] == "streamlit"
         assert claim_rows[0][2] is not None
+
+
+@pytest.mark.asyncio
+async def test_fire_alerts_for_event_raises_migration_error_without_ddl_on_pre_027_postgres(
+    pg_conn: PgAlertFixture, pg_url: str, psycopg_module
+):
+    """Pre-027 Postgres databases fail with an alembic upgrade head diagnostic and zero DDL."""
+    pg_conn.conn.execute("DROP TABLE alert_delivery_attempts")
+    pg_conn.conn.execute("DROP INDEX idx_alert_history_event_key")
+    pg_conn.conn.execute("ALTER TABLE alert_history DROP COLUMN event_key")
+    pg_conn.conn.commit()
+
+    sends: list[FiredAlert] = []
+
+    class CountingStreamlitChannel(NotificationChannel):
+        channel_name = "streamlit"
+
+        async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+            sends.append(alert)
+            return DeliveryResult(success=True, channel=self.channel_name, skipped=False)
+
+    event = build_new_filing_event(
+        filing_id=4243,
+        manager_id=pg_conn.manager_id,
+        filing_type="13F-HR",
+        filed_date="2026-04-15",
+    )
+
+    with psycopg_module.connect(pg_url, autocommit=True) as raw_conn:
+        wrapped = _NoDdlConnection(raw_conn)
+        with pytest.raises(RuntimeError, match="alembic upgrade head") as exc_info:
+            await fire_alerts_for_event(
+                wrapped,
+                event,
+                channels={"streamlit": CountingStreamlitChannel()},
+            )
+
+    message = str(exc_info.value)
+    assert "alert_history.event_key" in message
+    assert "alert_delivery_attempts" in message
+    assert sends == []
+    assert wrapped.statements
+    assert not any(_FORBIDDEN_DDL_RE.match(stmt) for stmt in wrapped.statements)

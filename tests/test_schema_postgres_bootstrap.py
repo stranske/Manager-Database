@@ -68,7 +68,11 @@ EXPECTED_TABLES = {
     "activism_events",
 }
 EXPECTED_MATVIEWS = {"monthly_usage", "mv_daily_report"}
-EXPECTED_INDEXES = {"idx_news_items_topics_gin", "mv_daily_report_idx"}
+EXPECTED_INDEXES = {
+    "idx_alert_history_event_key",
+    "idx_news_items_topics_gin",
+    "mv_daily_report_idx",
+}
 IGNORED_PARITY_TABLES = {"alembic_version"}
 
 
@@ -206,6 +210,8 @@ def _split_sql_statements(sql: str) -> list[str]:
 def _reset_public_schema(conn) -> None:
     """Drop and recreate the public schema so schema.sql runs against a clean slate."""
     with conn.cursor() as cur:
+        cur.execute("DROP EXTENSION IF EXISTS vector CASCADE")
+        cur.execute("DROP EXTENSION IF EXISTS pg_trgm CASCADE")
         cur.execute("DROP SCHEMA IF EXISTS public CASCADE")
         cur.execute("CREATE SCHEMA public")
         cur.execute("GRANT ALL ON SCHEMA public TO public")
@@ -232,9 +238,13 @@ def _apply_schema_sql(conn) -> None:
 
 
 def _alembic_config(db_url: str) -> Config:
+    parsed = make_url(db_url)
+    if parsed.drivername in {"postgres", "postgresql"}:
+        db_url = parsed.set(drivername="postgresql+psycopg").render_as_string(hide_password=False)
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "alembic"))
-    config.set_main_option("sqlalchemy.url", db_url)
+    # configparser treats '%' as interpolation syntax unless escaped.
+    config.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
     return config
 
 
@@ -409,20 +419,33 @@ def test_schema_sql_and_alembic_postgres_parity(pg_url, psycopg_module, monkeypa
     schema_sql_schema = "mgr_schema_sql_parity"
     alembic_schema = "mgr_alembic_parity"
 
-    with psycopg_module.connect(pg_url, autocommit=False) as conn:
-        _reset_schema(conn, schema_sql_schema)
-        _apply_schema_sql(conn)
-        schema_sql_snapshot = _catalog_snapshot(conn)
+    try:
+        with psycopg_module.connect(pg_url, autocommit=False) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DROP EXTENSION IF EXISTS vector CASCADE")
+                cur.execute("DROP EXTENSION IF EXISTS pg_trgm CASCADE")
+            conn.commit()
+            _reset_schema(conn, schema_sql_schema)
+            _apply_schema_sql(conn)
+            schema_sql_snapshot = _catalog_snapshot(conn)
 
-        _reset_schema(conn, alembic_schema)
+            with conn.cursor() as cur:
+                cur.execute(f'DROP SCHEMA IF EXISTS "{schema_sql_schema}" CASCADE')
+            conn.commit()
+            _reset_schema(conn, alembic_schema)
 
-    command.upgrade(_alembic_config(_url_with_search_path(pg_url, alembic_schema)), "head")
+        command.upgrade(_alembic_config(_url_with_search_path(pg_url, alembic_schema)), "head")
 
-    with psycopg_module.connect(pg_url, autocommit=False) as conn:
-        with conn.cursor() as cur:
-            cur.execute(f'SET search_path TO "{alembic_schema}"')
-        alembic_snapshot = _catalog_snapshot(conn)
-        _assert_snapshots_match(schema_sql_snapshot, alembic_snapshot)
+        with psycopg_module.connect(pg_url, autocommit=False) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'SET search_path TO "{alembic_schema}"')
+            alembic_snapshot = _catalog_snapshot(conn)
+            _assert_snapshots_match(schema_sql_snapshot, alembic_snapshot)
+    finally:
+        with psycopg_module.connect(pg_url, autocommit=True) as cleanup_conn:
+            with cleanup_conn.cursor() as cur:
+                cur.execute(f'DROP SCHEMA IF EXISTS "{schema_sql_schema}" CASCADE')
+                cur.execute(f'DROP SCHEMA IF EXISTS "{alembic_schema}" CASCADE')
 
 
 def test_schema_sql_creates_matviews_before_their_indexes(pg_url, psycopg_module):
