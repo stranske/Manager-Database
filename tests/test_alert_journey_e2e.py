@@ -133,6 +133,7 @@ async def _fire_large_delta_from_diff(db_path: Path, row: dict) -> list[int]:
 @pytest.mark.asyncio
 async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     db_path = tmp_path / "mdb8-alerts.db"
+    monkeypatch.delenv("DB_URL", raising=False)
     monkeypatch.setenv("DB_PATH", str(db_path))
 
     match_create = await _request(
@@ -248,6 +249,7 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
 ):
     """Skipping ``_evaluate_condition`` makes the non-matching rule fire (reverted in production)."""
     db_path = tmp_path / "mdb8-break.db"
+    monkeypatch.delenv("DB_URL", raising=False)
     monkeypatch.setenv("DB_PATH", str(db_path))
 
     assert (
