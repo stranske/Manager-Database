@@ -101,7 +101,125 @@ def test_materialize_campaigns_orders_group_members_by_filing_date() -> None:
         "SELECT first_filed, last_filed, status, latest_ownership_pct, latest_event_type "
         "FROM activism_campaigns"
     ).fetchone()
-    assert row == ("2024-05-01", "2024-05-05", "monitoring", 3.2, "initial_stake")
+    assert row == ("2024-05-01", "2024-05-05", "monitoring", 3.2, "stake_decrease")
+
+
+@pytest.mark.parametrize("reverse_insert", [False, True])
+def test_same_day_amendment_sets_latest_status_regardless_of_id(reverse_insert: bool) -> None:
+    conn = _conn()
+    filings = [
+        (1, 1, "SC 13D/A", "Example Corp", "123456789", 0.0, "2024-05-01", "https://sec/exit"),
+        (2, 1, "SC 13D", "Example Corp", "123456789", 6.0, "2024-05-01", "https://sec/initial"),
+    ]
+    if reverse_insert:
+        filings = list(reversed(filings))
+    conn.executemany("INSERT INTO activism_filings VALUES (?, ?, ?, ?, ?, ?, ?, ?)", filings)
+    conn.executemany(
+        "INSERT INTO activism_events VALUES (?, ?, ?, ?)",
+        [
+            (10, 1, "stake_decrease", "2024-05-01T09:00:00"),
+            (11, 2, "initial_stake", "2024-05-01T10:00:00"),
+        ],
+    )
+
+    materialize_activism_campaigns(conn)
+
+    row = conn.execute(
+        "SELECT campaign_id, opening_filing_id, status, latest_ownership_pct, latest_event_type "
+        "FROM activism_campaigns"
+    ).fetchone()
+    assert row is not None
+    campaign_id = int(row[0])
+    assert row[1:] == (2, "closed", 0.0, "stake_decrease")
+
+    timeline = query_activism_campaign_timeline(conn, campaign_id)
+    assert [(entry.filing_id, entry.form_type, entry.event_type) for entry in timeline] == [
+        (2, "SC 13D", "initial_stake"),
+        (1, "SC 13D/A", "stake_decrease"),
+    ]
+    assert timeline[-1].event_type == "stake_decrease"
+    assert timeline[-1].ownership_pct == 0.0
+
+    # Rerun must preserve durable campaign_id and identical aggregates.
+    materialize_activism_campaigns(conn)
+    rerun = conn.execute(
+        "SELECT campaign_id, opening_filing_id, status, latest_ownership_pct, latest_event_type "
+        "FROM activism_campaigns"
+    ).fetchone()
+    assert rerun == row
+
+
+def test_same_day_amendment_form_priority_beats_raw_form_type_text_sort() -> None:
+    """SC 13G original precedes same-day SC 13D/A amendment even though 'SC 13D/A' < 'SC 13G'."""
+    conn = _conn()
+    conn.executemany(
+        "INSERT INTO activism_filings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, 1, "SC 13D/A", "Example Corp", "123456789", 0.0, "2024-05-01", "https://sec/exit"),
+            (2, 1, "SC 13G", "Example Corp", "123456789", 5.5, "2024-05-01", "https://sec/13g"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO activism_events VALUES (?, ?, ?, ?)",
+        [
+            (10, 1, "stake_decrease", "2024-05-01T09:00:00"),
+            (11, 2, "initial_stake", "2024-05-01T08:00:00"),
+        ],
+    )
+
+    materialize_activism_campaigns(conn)
+
+    row = conn.execute(
+        "SELECT campaign_id, opening_filing_id, status, latest_ownership_pct, latest_event_type "
+        "FROM activism_campaigns"
+    ).fetchone()
+    assert row is not None
+    campaign_id = int(row[0])
+    assert row[1:] == (2, "closed", 0.0, "stake_decrease")
+
+    timeline = query_activism_campaign_timeline(conn, campaign_id)
+    assert [(entry.filing_id, entry.form_type, entry.event_type) for entry in timeline] == [
+        (2, "SC 13G", "initial_stake"),
+        (1, "SC 13D/A", "stake_decrease"),
+    ]
+
+
+def test_late_detected_older_event_does_not_replace_latest_event_type() -> None:
+    conn = _conn()
+    conn.executemany(
+        "INSERT INTO activism_filings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (1, 1, "SC 13D", "Example Corp", "123456789", 5.1, "2024-05-01", "https://sec/1"),
+            (2, 1, "SC 13D/A", "Example Corp", "123456789", 7.8, "2024-05-10", "https://sec/2"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO activism_events VALUES (?, ?, ?, ?)",
+        [
+            (10, 2, "stake_increase", "2024-05-10T09:00:00"),
+            (11, 1, "initial_stake", "2024-06-15T12:00:00"),
+        ],
+    )
+
+    materialize_activism_campaigns(conn)
+
+    row = conn.execute(
+        "SELECT campaign_id, status, latest_ownership_pct, latest_event_type "
+        "FROM activism_campaigns"
+    ).fetchone()
+    assert row is not None
+    campaign_id = int(row[0])
+    assert row[1:] == ("active", 7.8, "stake_increase")
+
+    timeline = query_activism_campaign_timeline(conn, campaign_id)
+    assert [(entry.filing_id, entry.event_type) for entry in timeline] == [
+        (1, "initial_stake"),
+        (2, "stake_increase"),
+    ]
+    assert timeline[-1].event_type == row[3]
+
+    materialize_activism_campaigns(conn)
+    assert conn.execute("SELECT campaign_id FROM activism_campaigns").fetchone()[0] == campaign_id
 
 
 def test_materialize_campaigns_dates_timeline_by_filing_not_detection() -> None:

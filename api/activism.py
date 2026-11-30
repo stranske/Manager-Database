@@ -445,9 +445,12 @@ def query_activism_campaign_timeline(
     ph = get_placeholder(conn)
     rows = conn.execute(
         "SELECT filing_id, event_id, event_date, event_type, form_type, ownership_pct, summary, source_url "
-        "FROM activism_campaign_timeline WHERE campaign_id = " + ph + " "
-        "ORDER BY event_date ASC, form_type ASC, filing_id ASC, event_id ASC",
-        (campaign_id,),
+        f"FROM activism_campaign_timeline WHERE campaign_id = {ph} "
+        "ORDER BY event_date ASC, "
+        f"CASE WHEN UPPER(TRIM(COALESCE(form_type, ''))) LIKE {ph} THEN 1 "
+        "WHEN TRIM(COALESCE(form_type, '')) <> '' THEN 0 ELSE 2 END ASC, "
+        "filing_id ASC, event_id ASC",
+        (campaign_id, "%/A"),
     ).fetchall()
     return [
         ActivismCampaignTimelineResponse(

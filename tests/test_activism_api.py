@@ -321,6 +321,7 @@ def test_campaign_endpoints_return_grouped_timeline(tmp_path, monkeypatch):
         "threshold_crossing",
         "stake_increase",
     ]
+    assert detail.json()["latest_event_type"] == entries[-1]["event_type"]
     assert [entry["event_date"] for entry in entries] == [
         "2024-05-01",
         "2024-05-03",
@@ -453,3 +454,142 @@ def test_identifier_correction_preserves_original_detail_and_timeline_routes(tmp
     timeline = asyncio.run(_request(f"/api/activism/campaigns/{original}/timeline"))
     assert timeline.status_code == 200
     assert {item["filing_id"] for item in timeline.json()} == {10, 11}
+
+
+def _seed_chronology_db(
+    db_path: Path,
+    filings: list[tuple[Any, ...]],
+    events: list[tuple[Any, ...]],
+) -> int:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("""CREATE TABLE activism_filings (
+                filing_id INTEGER PRIMARY KEY,
+                manager_id INTEGER NOT NULL,
+                filing_type TEXT NOT NULL,
+                subject_company TEXT NOT NULL,
+                subject_cusip TEXT,
+                ownership_pct REAL,
+                filed_date TEXT NOT NULL,
+                url TEXT
+            )""")
+        conn.execute("""CREATE TABLE activism_events (
+                event_id INTEGER PRIMARY KEY,
+                filing_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                detected_at TEXT
+            )""")
+        conn.execute("INSERT INTO managers(manager_id, name) VALUES (1, 'Elliott Management')")
+        conn.executemany(
+            "INSERT INTO activism_filings VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            filings,
+        )
+        conn.executemany(
+            "INSERT INTO activism_events VALUES (?, ?, ?, ?)",
+            events,
+        )
+        materialize_activism_campaigns(conn)
+        campaign_id = int(conn.execute("SELECT campaign_id FROM activism_campaigns").fetchone()[0])
+        conn.commit()
+        return campaign_id
+    finally:
+        conn.close()
+
+
+def test_campaign_detail_and_timeline_align_for_same_day_amendment_and_late_detected_event(
+    tmp_path, monkeypatch
+):
+    # Fixture 1: same-day SC 13D/A exit (ID 1, 0.0%) and SC 13D original (ID 2, 6.0%).
+    same_day_db = tmp_path / "same_day.db"
+    same_day_id = _seed_chronology_db(
+        same_day_db,
+        filings=[
+            (1, 1, "SC 13D/A", "Acme Corp", "123456789", 0.0, "2024-05-01", "https://sec/exit"),
+            (2, 1, "SC 13D", "Acme Corp", "123456789", 6.0, "2024-05-01", "https://sec/initial"),
+        ],
+        events=[
+            (10, 1, "stake_decrease", "2024-05-01T09:00:00"),
+            (11, 2, "initial_stake", "2024-05-01T10:00:00"),
+        ],
+    )
+    monkeypatch.setenv("DB_PATH", str(same_day_db))
+
+    detail = asyncio.run(_request(f"/api/activism/campaigns/{same_day_id}"))
+    timeline = asyncio.run(_request(f"/api/activism/campaigns/{same_day_id}/timeline"))
+    assert detail.status_code == 200
+    assert timeline.status_code == 200
+    detail_payload = detail.json()
+    timeline_payload = timeline.json()
+    assert [row["form_type"] for row in timeline_payload] == ["SC 13D", "SC 13D/A"]
+    assert detail_payload["status"] == "closed"
+    assert detail_payload["latest_ownership_pct"] == 0.0
+    assert timeline_payload[-1]["ownership_pct"] == 0.0
+    assert detail_payload["latest_event_type"] == timeline_payload[-1]["event_type"]
+
+    with sqlite3.connect(same_day_db) as conn:
+        materialize_activism_campaigns(conn)
+        rerun_same_day_id = int(
+            conn.execute("SELECT campaign_id FROM activism_campaigns").fetchone()[0]
+        )
+    assert rerun_same_day_id == same_day_id
+
+    # Fixture 2: late-detected event on older filing does not override newer filing's event.
+    late_db = tmp_path / "late_detected.db"
+    late_id = _seed_chronology_db(
+        late_db,
+        filings=[
+            (1, 1, "SC 13D", "Tesla, Inc.", "88160R101", 5.1, "2024-05-01", "https://sec/1"),
+            (2, 1, "SC 13G", "Tesla, Inc.", "88160R101", 3.2, "2024-05-05", "https://sec/2"),
+        ],
+        events=[
+            (10, 2, "stake_decrease", "2024-05-05T09:00:00"),
+            (11, 1, "initial_stake", "2024-06-01T09:00:00"),
+        ],
+    )
+    monkeypatch.setenv("DB_PATH", str(late_db))
+
+    late_detail = asyncio.run(_request(f"/api/activism/campaigns/{late_id}"))
+    late_timeline = asyncio.run(_request(f"/api/activism/campaigns/{late_id}/timeline"))
+    assert late_detail.status_code == 200
+    assert late_timeline.status_code == 200
+    late_detail_payload = late_detail.json()
+    late_timeline_payload = late_timeline.json()
+    assert [row["form_type"] for row in late_timeline_payload] == ["SC 13D", "SC 13G"]
+    assert late_detail_payload["status"] == "monitoring"
+    assert late_detail_payload["latest_ownership_pct"] == 3.2
+    assert late_timeline_payload[-1]["ownership_pct"] == 3.2
+    assert late_detail_payload["latest_event_type"] == "stake_decrease"
+    assert late_detail_payload["latest_event_type"] == late_timeline_payload[-1]["event_type"]
+
+    with sqlite3.connect(late_db) as conn:
+        materialize_activism_campaigns(conn)
+        rerun_late_id = int(
+            conn.execute("SELECT campaign_id FROM activism_campaigns").fetchone()[0]
+        )
+    assert rerun_late_id == late_id
+
+    # Fixture 3: same-day SC 13G original (ID 2) + SC 13D/A amendment (ID 1) orders by form priority.
+    form_priority_db = tmp_path / "form_priority.db"
+    fp_id = _seed_chronology_db(
+        form_priority_db,
+        filings=[
+            (1, 1, "SC 13D/A", "Beta Corp", "555555555", 0.0, "2024-05-01", "https://sec/exit"),
+            (2, 1, "SC 13G", "Beta Corp", "555555555", 5.5, "2024-05-01", "https://sec/13g"),
+        ],
+        events=[
+            (10, 1, "stake_decrease", "2024-05-01T09:00:00"),
+            (11, 2, "initial_stake", "2024-05-01T08:00:00"),
+        ],
+    )
+    monkeypatch.setenv("DB_PATH", str(form_priority_db))
+
+    fp_detail = asyncio.run(_request(f"/api/activism/campaigns/{fp_id}"))
+    fp_timeline = asyncio.run(_request(f"/api/activism/campaigns/{fp_id}/timeline"))
+    assert fp_detail.status_code == 200
+    assert fp_timeline.status_code == 200
+    fp_detail_payload = fp_detail.json()
+    fp_timeline_payload = fp_timeline.json()
+    assert [row["form_type"] for row in fp_timeline_payload] == ["SC 13G", "SC 13D/A"]
+    assert fp_detail_payload["status"] == "closed"
+    assert fp_detail_payload["latest_event_type"] == fp_timeline_payload[-1]["event_type"]
