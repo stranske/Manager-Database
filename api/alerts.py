@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Path, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from adapters.base import connect_db, get_placeholder, is_sqlite
+from adapters.base import connect_db, get_placeholder, is_sqlite, table_exists
 from alerts.db import (
+    SKIPPED_OUTCOME_PREFIX,
     deserialize_json_array,
     deserialize_json_object,
     ensure_alert_tables,
@@ -47,6 +49,14 @@ class AlertHistoryResponse(BaseModel):
     fired_at: datetime
     delivered_channels: list[str]
     acknowledged: bool
+    # Per channel: delivered / error / skipped / unknown (claimed, no recorded outcome).
+    channel_outcomes: dict[str, str] = Field(default_factory=dict)
+
+
+DeliveryOutcome = Literal["delivered", "error", "skipped", "unknown"]
+
+_HISTORY_COLUMNS = """ah.alert_id, ar.name AS rule_name, ah.event_type, ah.payload_json,
+                       ah.fired_at, ah.delivered_channels, ah.acknowledged, ah.delivery_errors"""
 
 
 def _normalize_actor(value: str) -> str:
@@ -61,16 +71,57 @@ def _raise_db_unavailable(exc: BaseException) -> None:
     raise HTTPException(status_code=503, detail="Database unavailable") from exc
 
 
-def _to_alert_response(row: tuple[Any, ...]) -> AlertHistoryResponse:
+def _channel_outcomes(
+    delivered: list[str], errors: dict[str, Any], claimed: Iterable[str]
+) -> dict[str, str]:
+    """Derive each channel's outcome; a claim with no recorded outcome is unknown."""
+    outcomes: dict[str, str] = {}
+    for channel in sorted({*delivered, *errors, *claimed}):
+        if channel in delivered:
+            outcomes[channel] = "delivered"
+        elif channel in errors:
+            message = str(errors[channel])
+            outcomes[channel] = "skipped" if message.startswith(SKIPPED_OUTCOME_PREFIX) else "error"
+        else:
+            outcomes[channel] = "unknown"
+    return outcomes
+
+
+def _fetch_claimed_channels(conn: Any, alert_ids: list[int]) -> dict[int, set[str]]:
+    """Return claimed channels per alert from ``alert_delivery_attempts``."""
+    claims: dict[int, set[str]] = {}
+    if not alert_ids or not table_exists(conn, "alert_delivery_attempts"):
+        return claims
+    ph = get_placeholder(conn)
+    placeholders = ", ".join([ph] * len(alert_ids))
+    rows = conn.execute(
+        f"""SELECT alert_id, channel FROM alert_delivery_attempts
+              WHERE alert_id IN ({placeholders})""",
+        alert_ids,
+    ).fetchall()
+    for alert_id, channel in rows:
+        claims.setdefault(int(alert_id), set()).add(str(channel))
+    return claims
+
+
+def _to_alert_response(row: tuple[Any, ...], claimed: Iterable[str] = ()) -> AlertHistoryResponse:
+    delivered = deserialize_json_array(row[5])
+    errors = deserialize_json_object(row[7]) if len(row) > 7 else {}
     return AlertHistoryResponse(
         alert_id=int(row[0]),
         rule_name=str(row[1]),
         event_type=str(row[2]),
         payload_json=deserialize_json_object(row[3]),
         fired_at=parse_timestamp(row[4]),
-        delivered_channels=deserialize_json_array(row[5]),
+        delivered_channels=delivered,
         acknowledged=bool(row[6]),
+        channel_outcomes=_channel_outcomes(delivered, errors, claimed),
     )
+
+
+def _rows_to_responses(conn: Any, rows: list[tuple[Any, ...]]) -> list[AlertHistoryResponse]:
+    claims = _fetch_claimed_channels(conn, [int(row[0]) for row in rows])
+    return [_to_alert_response(row, claims.get(int(row[0]), ())) for row in rows]
 
 
 def _history_where(
@@ -270,7 +321,9 @@ async def update_rule(
             params.append(
                 1
                 if is_sqlite(conn) and update.enabled
-                else 0 if is_sqlite(conn) else update.enabled
+                else 0
+                if is_sqlite(conn)
+                else update.enabled
             )
         if update.created_by is not None:
             set_clauses.append(f"created_by = {ph}")
@@ -325,9 +378,13 @@ async def list_alerts(
     until: datetime | None = None,
     acknowledged: bool | None = None,
     event_type: str | None = None,
+    outcome: DeliveryOutcome | None = None,
     limit: int = Query(100, ge=1, le=1000),
 ) -> list[AlertHistoryResponse]:
-    """List alert history, newest first."""
+    """List alert history, newest first.
+
+    ``outcome`` keeps alerts with at least one channel in that delivery outcome.
+    """
     if event_type is not None:
         try:
             event_type = normalize_event_type(event_type)
@@ -348,24 +405,59 @@ async def list_alerts(
             prefix="ah.",
         )
         where_sql = f"WHERE {conditions}" if conditions else ""
-        params.append(limit)
+        # Outcomes are derived per row, so an outcome filter limits after derivation.
+        limit_sql = ""
+        if outcome is None:
+            params.append(limit)
+            limit_sql = f"LIMIT {ph}"
         cursor = conn.execute(
-            f"""SELECT ah.alert_id, ar.name AS rule_name, ah.event_type, ah.payload_json,
-                       ah.fired_at, ah.delivered_channels, ah.acknowledged
+            f"""SELECT {_HISTORY_COLUMNS}
                   FROM alert_history AS ah
                   JOIN alert_rules AS ar ON ar.rule_id = ah.rule_id
                   {where_sql}
                   ORDER BY ah.fired_at DESC, ah.alert_id DESC
-                  LIMIT {ph}""",
+                  {limit_sql}""",
             params,
         )
-        rows = cursor.fetchall()
+        responses = _rows_to_responses(conn, cursor.fetchall())
     except DB_ERROR_TYPES as exc:
         _raise_db_unavailable(exc)
     finally:
         if conn is not None:
             conn.close()
-    return [_to_alert_response(row) for row in rows]
+    if outcome is not None:
+        responses = [alert for alert in responses if outcome in alert.channel_outcomes.values()][
+            :limit
+        ]
+    return responses
+
+
+@router.get("/api/alerts/delivery-outcomes/count")
+async def delivery_outcome_count() -> dict[str, int]:
+    """Return alerts needing reconciliation: {"unknown": N, "skipped": M}.
+
+    Each count is the number of alerts with at least one channel in that outcome.
+    """
+    conn = None
+    try:
+        conn = connect_db()
+        ensure_alert_tables(conn)
+        cursor = conn.execute(f"""SELECT {_HISTORY_COLUMNS}
+                  FROM alert_history AS ah
+                  JOIN alert_rules AS ar ON ar.rule_id = ah.rule_id""")
+        responses = _rows_to_responses(conn, cursor.fetchall())
+    except DB_ERROR_TYPES as exc:
+        _raise_db_unavailable(exc)
+    finally:
+        if conn is not None:
+            conn.close()
+    counts = {"unknown": 0, "skipped": 0}
+    for alert in responses:
+        outcomes = set(alert.channel_outcomes.values())
+        for key in counts:
+            if key in outcomes:
+                counts[key] += 1
+    return counts
 
 
 @router.get("/api/alerts/unacknowledged/count")
@@ -412,14 +504,15 @@ async def acknowledge_alert(
         if is_sqlite(conn):
             conn.commit()
         row = fetch_alert_by_id(conn, alert_id)
+        response = _rows_to_responses(conn, [row])[0] if row is not None else None
     except DB_ERROR_TYPES as exc:
         _raise_db_unavailable(exc)
     finally:
         if conn is not None:
             conn.close()
-    if row is None:
+    if response is None:
         raise HTTPException(status_code=404, detail="Alert not found")
-    return _to_alert_response(row)
+    return response
 
 
 @router.post("/api/alerts/history/acknowledge-all")

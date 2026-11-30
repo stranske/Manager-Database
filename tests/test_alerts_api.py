@@ -31,6 +31,7 @@ def test_alerts_router_is_registered():
         "/api/alerts/rules/{rule_id}",
         "/api/alerts/history",
         "/api/alerts/unacknowledged/count",
+        "/api/alerts/delivery-outcomes/count",
         "/api/alerts/history/{alert_id}/acknowledge",
         "/api/alerts/history/acknowledge-all",
     }
@@ -69,6 +70,7 @@ def _create_rule_payload(
         ("DELETE", "/api/alerts/rules/1", {}),
         ("GET", "/api/alerts/history", {}),
         ("GET", "/api/alerts/unacknowledged/count", {}),
+        ("GET", "/api/alerts/delivery-outcomes/count", {}),
         ("POST", "/api/alerts/history/1/acknowledge", {}),
         ("POST", "/api/alerts/history/acknowledge-all", {}),
     ],
@@ -511,6 +513,66 @@ def test_alert_acknowledge_and_count_flow(tmp_path, monkeypatch):
     final_count = asyncio.run(_request("GET", "/api/alerts/unacknowledged/count"))
     assert final_count.status_code == 200
     assert final_count.json() == {"count": 0}
+
+
+def test_history_reports_unknown_for_claim_without_outcome(tmp_path, monkeypatch):
+    db_path = tmp_path / "alerts.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    create_response = asyncio.run(
+        _request("POST", "/api/alerts/rules", json=_create_rule_payload())
+    )
+    assert create_response.status_code == 201
+    _seed_alert_history(db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
+            alert_id bigint NOT NULL, channel text NOT NULL,
+            claimed_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (alert_id, channel))""")
+        # Alert 1: email delivered, slack claimed with no outcome (unknown).
+        conn.executemany(
+            "INSERT INTO alert_delivery_attempts(alert_id, channel) VALUES (?, ?)",
+            [(1, "email"), (1, "slack"), (2, "slack"), (2, "email")],
+        )
+        # Alert 2: slack delivered, email skipped because SMTP was unconfigured.
+        conn.execute(
+            "UPDATE alert_history SET delivery_errors = ? WHERE alert_id = 2",
+            ('{"email":"skipped: ALERT_EMAIL_FROM is not set"}',),
+        )
+        # Alert 3: slack delivered, email errored.
+        conn.execute(
+            "UPDATE alert_history SET delivery_errors = ? WHERE alert_id = 3",
+            ('{"email":"SMTP timeout"}',),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    response = asyncio.run(_request("GET", "/api/alerts/history"))
+    assert response.status_code == 200
+    outcomes = {alert["alert_id"]: alert["channel_outcomes"] for alert in response.json()}
+    assert outcomes == {
+        1: {"email": "delivered", "slack": "unknown"},
+        2: {"email": "skipped", "slack": "delivered"},
+        3: {"email": "error", "slack": "delivered"},
+    }
+
+    unknown = asyncio.run(_request("GET", "/api/alerts/history", params={"outcome": "unknown"}))
+    assert [alert["alert_id"] for alert in unknown.json()] == [1]
+    skipped = asyncio.run(
+        _request("GET", "/api/alerts/history", params={"outcome": "skipped", "limit": 1})
+    )
+    assert [alert["alert_id"] for alert in skipped.json()] == [2]
+    invalid = asyncio.run(_request("GET", "/api/alerts/history", params={"outcome": "lost"}))
+    assert invalid.status_code == 400
+
+    counts = asyncio.run(_request("GET", "/api/alerts/delivery-outcomes/count"))
+    assert counts.status_code == 200
+    assert counts.json() == {"unknown": 1, "skipped": 1}
+
+    acknowledged = asyncio.run(_request("POST", "/api/alerts/history/1/acknowledge"))
+    assert acknowledged.json()["channel_outcomes"] == {"email": "delivered", "slack": "unknown"}
 
 
 def test_acknowledge_all_respects_event_type_filter(tmp_path, monkeypatch):

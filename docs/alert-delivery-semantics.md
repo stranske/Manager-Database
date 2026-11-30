@@ -10,9 +10,20 @@ when retrying. Distinct rules and distinct filings remain independent.
 Delivery uses **at-most-once attempts**, not exactly-once delivery. An existing
 claim suppresses automatic resends even if the channel raised, timed out, was
 unconfigured, or the delivery-result commit failed. A crash between claiming and
-sending can lose a notification. A claim with neither a delivered channel nor a
-recorded error means the outcome is unknown; reconcile with the provider before
-any manual action. Claims and history must be retained for deduplication to hold.
+sending can lose a notification. A claimed channel whose channel skipped delivery
+(for example email before SMTP is configured) records
+`delivery_errors[channel] = "skipped: <reason>"` and is never sent. A claim with
+neither a delivered channel nor a recorded error means the outcome is unknown;
+reconcile with the provider before any manual action. Claims and history must be
+retained for deduplication to hold.
+
+Operators reconcile using `GET /api/alerts/history`: each entry's
+`channel_outcomes` maps every channel to `delivered`, `error`, `skipped` or
+`unknown` (claimed in `alert_delivery_attempts` with no recorded outcome), and
+`?outcome=unknown` or `?outcome=skipped` lists only the affected alerts.
+`GET /api/alerts/delivery-outcomes/count` returns `{"unknown": N, "skipped": M}`,
+the number of alerts with at least one channel in each outcome; the Alerts page
+shows these counts in Alert Stats and each alert's channel outcomes in the inbox.
 Previously stored history without an event key is not retroactively deduplicated.
 
 A retry can attempt channels that have no claim. Database uniqueness also
