@@ -73,6 +73,36 @@ def _is_initial_filing(form_type: Any) -> bool:
     return bool(normalized) and not normalized.endswith("/A")
 
 
+def _form_priority(form_type: Any) -> int:
+    normalized = str(form_type or "").upper().strip()
+    if not normalized:
+        return 2
+    return 1 if normalized.endswith("/A") else 0
+
+
+def _filing_chronology_key(row: tuple[Any, ...]) -> tuple[str, int, int]:
+    return (str(row[6]), _form_priority(row[2]), int(row[0]))
+
+
+def _event_chronology_key(
+    filing_row: tuple[Any, ...], event: tuple[Any, ...]
+) -> tuple[str, int, int, int, str]:
+    return (*_filing_chronology_key(filing_row), int(event[0]), str(event[3]))
+
+
+def _sort_episode_events(
+    filings: list[tuple[Any, ...]],
+    events_by_filing: dict[int, list[tuple[Any, ...]]],
+) -> list[tuple[Any, ...]]:
+    return [
+        event
+        for _row, event in sorted(
+            ((row, event) for row in filings for event in events_by_filing[int(row[0])]),
+            key=lambda pair: _event_chronology_key(pair[0], pair[1]),
+        )
+    ]
+
+
 def _starts_new_episode(
     previous_row: tuple[Any, ...], current_row: tuple[Any, ...], stale_after_days: int
 ) -> bool:
@@ -88,7 +118,7 @@ def _starts_new_episode(
 def _partition_episodes(
     filings: list[tuple[Any, ...]], stale_after_days: int = DEFAULT_STALE_AFTER_DAYS
 ) -> list[list[tuple[Any, ...]]]:
-    ordered = sorted(filings, key=lambda row: (str(row[6]), int(row[0])))
+    ordered = sorted(filings, key=_filing_chronology_key)
     episodes: list[list[tuple[Any, ...]]] = []
     for row in ordered:
         if episodes and _starts_new_episode(episodes[-1][-1], row, stale_after_days):
@@ -170,10 +200,7 @@ def _episode_summary_fields(
 ) -> tuple[Any, ...]:
     first, latest = episode[0], episode[-1]
     ownerships = [float(row[5]) for row in episode if row[5] is not None]
-    events = sorted(
-        (event for row in episode for event in events_by_filing[int(row[0])]),
-        key=lambda event: (str(event[3]), int(event[0])),
-    )
+    events = _sort_episode_events(episode, events_by_filing)
     ticker = _ticker_for_cusip(conn, latest[4]) or fallback_ticker
     filing_dates = _campaign_window_dates(first[6], latest[6])
     holding_days = (
@@ -914,17 +941,14 @@ def _materialize_activism_campaigns(
     for ep_key, filings in grouped.items():
         manager_id = ep_key[0]
         # Group members are collected across differing raw cusip/company spellings,
-        # so order inside the group by filing date rather than trusting the SQL sort.
-        filings.sort(key=lambda row: (str(row[6]), int(row[0])))
+        # so order inside the group by filing chronology rather than trusting the SQL sort.
+        filings.sort(key=_filing_chronology_key)
         first, latest = filings[0], filings[-1]
         opening_filing_id = int(first[0])
         identifier = _target_identifier(latest[4], latest[3])[0]
         assert identifier is not None
         ownerships = [float(row[5]) for row in filings if row[5] is not None]
-        events = sorted(
-            (event for row in filings for event in events_by_filing[int(row[0])]),
-            key=lambda event: (str(event[3]), int(event[0])),
-        )
+        events = _sort_episode_events(filings, events_by_filing)
         ticker = _ticker_for_cusip(conn, latest[4])
         filing_dates = _campaign_window_dates(first[6], latest[6])
         holding_days = (

@@ -18,13 +18,23 @@ from etl.activism_detection import (
 
 
 class _Cursor:
-    def __init__(self, row: tuple[Any, ...] | None = None, *, rowcount: int = 1) -> None:
+    def __init__(
+        self,
+        row: tuple[Any, ...] | None = None,
+        *,
+        rows: list[tuple[Any, ...]] | None = None,
+        rowcount: int = 1,
+    ) -> None:
         self._row = row
+        self._rows = rows or ([] if row is None else [row])
         self.rowcount = rowcount
         self.lastrowid = None
 
     def fetchone(self) -> tuple[Any, ...] | None:
         return self._row
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
 
 
 class _StrictPostgresConn:
@@ -49,10 +59,14 @@ class _StrictPostgresConn:
         if "?" in normalized:
             raise AssertionError("SQLite placeholder used for Postgres")
         self.executed.append((normalized, params))
+        if normalized.startswith("SELECT to_regclass"):
+            return _Cursor(("activism_campaign_timeline",))
         if normalized.startswith("SELECT filing_id FROM activism_filings"):
             return _Cursor(None, rowcount=0)
         if normalized.startswith("INSERT INTO activism_filings"):
             return _Cursor((42,))
+        if normalized.startswith("SELECT filing_id, event_id, event_date"):
+            return _Cursor(rows=[])
         return _Cursor()
 
 
@@ -212,6 +226,19 @@ def test_activism_timeline_needs_no_manager_join(activism_sqlite):
     entries = activism.query_activism_timeline(activism_sqlite, 7)
     assert [entry.type for entry in entries] == ["event", "filing"]
     assert all(entry.ownership_pct == 6.2 for entry in entries)
+
+
+def test_campaign_timeline_order_by_uses_postgres_placeholders() -> None:
+    conn = _StrictPostgresConn()
+
+    assert activism.query_activism_campaign_timeline(conn, 30) == []
+    query_sql = next(
+        sql for sql in conn.statements if sql.startswith("SELECT filing_id, event_id, event_date")
+    )
+    assert "%s" in query_sql
+    assert "?" not in query_sql
+    assert "'%/A'" not in query_sql
+    assert conn.params[-1] == (30, "%/A")
 
 
 _ACTIVISM_PG_DDL_PREFIXES = (
