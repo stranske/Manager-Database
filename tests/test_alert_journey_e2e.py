@@ -131,6 +131,16 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
     count_after = await _request("GET", "/api/alerts/unacknowledged/count")
     assert count_after.json() == {"count": 0}
 
+    history_after_ack = await _request(
+        "GET",
+        "/api/alerts/history",
+        params={"event_type": "large_delta"},
+    )
+    assert history_after_ack.status_code == 200
+    acked_rows = [row for row in history_after_ack.json() if int(row["alert_id"]) == alert_id]
+    assert len(acked_rows) == 1
+    assert acked_rows[0]["acknowledged"] is True
+
     update_response = await _request(
         "PUT",
         f"/api/alerts/rules/{high_rule_id}",
