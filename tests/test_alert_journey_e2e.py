@@ -302,6 +302,6 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
         _assert_only_matching_rule_in_history(history)
     with pytest.raises(AssertionError):
         _assert_first_event_journey_contract(fired_ids, history)
-    await _assert_inbox_statistics(unacknowledged=2)
+    await _assert_inbox_statistics(unacknowledged=2, delivery_unknown=0, delivery_skipped=0)
     with pytest.raises(AssertionError):
         await _assert_inbox_statistics(unacknowledged=1)
