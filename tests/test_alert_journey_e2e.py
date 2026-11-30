@@ -134,7 +134,7 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
         cusip="037833100", value_curr=SEEDED_DELTA_VALUE_USD, report_date="2024-06-01"
     )
     fired_ids = await _fire_large_delta_from_diff(db_path, row_one)
-    assert len(fired_ids) == 1
+    assert fired_ids == [1]
 
     history_response = await _request(
         "GET",
@@ -189,11 +189,18 @@ async def test_mdb8_alert_journey_e2e(tmp_path, monkeypatch):
         "value_usd_gt": LOWERED_HIGH_THRESHOLD_USD,
     }
 
+    persisted_rule = await _request("GET", f"/api/alerts/rules/{high_rule_id}")
+    assert persisted_rule.status_code == 200
+    assert persisted_rule.json()["condition_json"] == {
+        "delta_type": "buy",
+        "value_usd_gt": LOWERED_HIGH_THRESHOLD_USD,
+    }
+
     row_two = _diff_row(
         cusip="594918104", value_curr=SECOND_EVENT_VALUE_USD, report_date="2024-06-02"
     )
     second_fired = await _fire_large_delta_from_diff(db_path, row_two)
-    assert len(second_fired) == 2
+    assert second_fired == [2, 3]
 
     unacked = await _request(
         "GET",
