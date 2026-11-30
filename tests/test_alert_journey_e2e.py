@@ -297,6 +297,9 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
     )
     history = history_response.json()
     assert len(history) == 2
+    assert _history_rule_names(history) == {MATCHING_RULE_NAME, HIGH_THRESHOLD_RULE_NAME}
+    with pytest.raises(AssertionError):
+        _assert_only_matching_rule_in_history(history)
     with pytest.raises(AssertionError):
         _assert_first_event_journey_contract(fired_ids, history)
     await _assert_inbox_statistics(unacknowledged=2)
