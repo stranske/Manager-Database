@@ -10,6 +10,7 @@ from alerts.db import (
     claim_delivery,
     insert_pending_alert,
     record_delivery_error,
+    record_delivery_skipped,
     record_delivery_success,
 )
 from alerts.models import FiredAlert
@@ -60,6 +61,12 @@ class AlertDispatcher:
             record_delivery_success(self.db, alert_id, result.channel)
             return
         if result.success:
+            record_delivery_skipped(
+                self.db,
+                alert_id,
+                result.channel,
+                result.error_message or "channel skipped delivery",
+            )
             return
 
         record_delivery_error(

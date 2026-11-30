@@ -125,6 +125,67 @@ async def test_email_channel_skips_when_unconfigured():
 
 
 @pytest.mark.asyncio
+async def test_dispatch_to_unconfigured_email_records_skipped_outcome(tmp_path):
+    conn = _setup_db(tmp_path / "skipped.db")
+    sends: list[str] = []
+
+    class CountingEmail(EmailChannel):
+        async def deliver(self, alert):
+            result = await super().deliver(alert)
+            if not result.skipped:
+                sends.append("email")
+            return result
+
+    def fired() -> FiredAlert:
+        return FiredAlert(
+            rule=_build_rule(channels=["email", "slack"]),
+            event=AlertEvent(event_type="new_filing", manager_id=1, payload={"filing_id": 7}),
+            channels=["email", "slack"],
+        )
+
+    dispatcher = AlertDispatcher(conn, {"email": CountingEmail(sender="", recipients=[])})
+    try:
+        alert_id = await dispatcher.dispatch_single(fired())
+        # Simulate a claim whose outcome was never recorded (crash after claiming).
+        conn.execute(
+            "INSERT INTO alert_delivery_attempts(alert_id, channel) VALUES (?, 'slack')",
+            (alert_id,),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+        errors = deserialize_json_object(row[1])
+        assert deserialize_json_array(row[0]) == []
+        assert errors["email"].startswith("skipped: ")
+        assert "ALERT_EMAIL_FROM" in errors["email"]
+        # The unknown claim stores no outcome, so it stays distinguishable from skipped.
+        assert "slack" not in errors
+
+        from api.alerts import _channel_outcomes
+
+        assert _channel_outcomes([], errors, ["email", "slack"]) == {
+            "email": "skipped",
+            "slack": "unknown",
+        }
+
+        # Re-dispatching the skipped claim makes zero external channel calls.
+        class ExplodingChannel(NotificationChannel):
+            channel_name = "email"
+
+            async def deliver(self, alert):
+                sends.append("retry")
+                raise AssertionError("claimed channel must not be re-sent")
+
+        retry = AlertDispatcher(conn, {"email": ExplodingChannel()})
+        assert await retry.dispatch_single(fired()) == alert_id
+        assert sends == []
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
 async def test_slack_channel_posts_blocks(monkeypatch):
     calls: list[tuple[str, dict[str, object]]] = []
 
@@ -198,7 +259,10 @@ async def test_dispatcher_records_successes_and_failures(tmp_path):
         conn.close()
 
     assert deserialize_json_array(row[0]) == ["streamlit"]
-    assert deserialize_json_object(row[1]) == {"slack": "HTTP 500"}
+    assert deserialize_json_object(row[1]) == {
+        "slack": "HTTP 500",
+        "email": "skipped: channel skipped delivery",
+    }
 
 
 def test_build_configured_channels_reads_env(monkeypatch):

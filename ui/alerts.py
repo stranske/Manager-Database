@@ -130,10 +130,24 @@ def _load_alerts(
     return payload or []
 
 
+@st.cache_data(show_spinner=False)
+def _load_delivery_outcome_counts() -> dict[str, int] | None:
+    ok, payload = _api_request("GET", "/api/alerts/delivery-outcomes/count")
+    if not ok or not isinstance(payload, dict):
+        return None
+    return {key: int(payload.get(key) or 0) for key in ("unknown", "skipped")}
+
+
+def _channel_outcome_summary(alert: dict[str, Any]) -> str:
+    outcomes = alert.get("channel_outcomes") or {}
+    return ", ".join(f"{channel}: {outcome}" for channel, outcome in sorted(outcomes.items()))
+
+
 def _clear_alert_caches() -> None:
     cast(Any, _load_managers).clear()
     cast(Any, _load_rules).clear()
     cast(Any, _load_alerts).clear()
+    cast(Any, _load_delivery_outcome_counts).clear()
 
 
 def _condition_inputs(event_type: str, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -433,6 +447,7 @@ def _render_alert_inbox() -> None:
             "rule": alert["rule_name"],
             "event_type": alert["event_type"],
             "payload": _payload_summary(alert.get("payload_json") or {}),
+            "delivery": _channel_outcome_summary(alert),
             "status": "acknowledged" if alert["acknowledged"] else "unacknowledged",
         }
         for alert in filtered
@@ -462,6 +477,14 @@ def _render_alert_inbox() -> None:
 
 def _render_alert_stats() -> None:
     st.subheader("Alert Stats")
+    outcome_counts = _load_delivery_outcome_counts()
+    if outcome_counts is None:
+        st.markdown("Delivery outcomes: unavailable")
+    else:
+        st.markdown(
+            f"Delivery outcomes needing reconciliation: "
+            f"unknown {outcome_counts['unknown']} · skipped {outcome_counts['skipped']}"
+        )
     since = datetime.combine(date.today() - timedelta(days=30), datetime.min.time())
     alerts = _load_alerts(since.isoformat(), None, None, 1000)
     if not alerts:

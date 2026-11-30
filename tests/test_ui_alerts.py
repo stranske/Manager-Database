@@ -281,6 +281,65 @@ def test_render_alert_inbox_acknowledges_all(monkeypatch):
     assert cleared["value"] is True
 
 
+def test_render_alert_stats_shows_unknown_and_skipped_counts(monkeypatch):
+    fake_st = _FakeStreamlit()
+    monkeypatch.setattr(alerts_ui, "st", fake_st)
+    monkeypatch.setattr(alerts_ui, "_load_alerts", lambda *_args, **_kwargs: [])
+    calls: list[tuple[str, str]] = []
+
+    def _fake_api_request(method: str, path: str, *, params=None, json_body=None):
+        del params, json_body
+        calls.append((method, path))
+        return True, {"unknown": 3, "skipped": 2}
+
+    monkeypatch.setattr(alerts_ui, "_api_request", _fake_api_request)
+
+    alerts_ui._render_alert_stats()
+
+    assert calls == [("GET", "/api/alerts/delivery-outcomes/count")]
+    assert fake_st.markdowns == ["Delivery outcomes needing reconciliation: unknown 3 · skipped 2"]
+
+
+def test_render_alert_stats_reports_unavailable_counts_on_api_error(monkeypatch):
+    fake_st = _FakeStreamlit()
+    monkeypatch.setattr(alerts_ui, "st", fake_st)
+    monkeypatch.setattr(alerts_ui, "_load_alerts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(alerts_ui, "_api_request", lambda *args, **kwargs: (False, "down"))
+
+    alerts_ui._render_alert_stats()
+
+    assert fake_st.markdowns == ["Delivery outcomes: unavailable"]
+
+
+def test_render_alert_inbox_shows_per_channel_outcome(monkeypatch):
+    fake_st = _FakeStreamlit(date_range=(date(2026, 3, 1), date(2026, 3, 2)))
+    monkeypatch.setattr(alerts_ui, "st", fake_st)
+    monkeypatch.setattr(
+        alerts_ui,
+        "_load_alerts",
+        lambda *_args, **_kwargs: [
+            {
+                "alert_id": 30,
+                "rule_name": "Rule 30",
+                "event_type": "large_delta",
+                "payload_json": {},
+                "fired_at": "2026-03-01T09:00:00+00:00",
+                "acknowledged": True,
+                "channel_outcomes": {
+                    "streamlit": "delivered",
+                    "email": "skipped",
+                    "slack": "unknown",
+                },
+            }
+        ],
+    )
+
+    alerts_ui._render_alert_inbox()
+
+    df, _ = fake_st.dataframes[0]
+    assert df.loc[0, "delivery"] == "email: skipped, slack: unknown, streamlit: delivered"
+
+
 # ---------------------------------------------------------------------------
 # _api_base_url: env var precedence + trailing slash normalization
 # ---------------------------------------------------------------------------
@@ -437,7 +496,7 @@ def test_load_rules_omits_filters_when_not_provided(monkeypatch):
     monkeypatch.setattr(
         alerts_ui,
         "_api_request",
-        lambda method, path, *, params=None, json_body=None: (calls.append(params) or (True, [])),
+        lambda method, path, *, params=None, json_body=None: calls.append(params) or (True, []),
     )
 
     alerts_ui._load_rules()
@@ -453,7 +512,7 @@ def test_load_rules_enabled_false_is_not_confused_with_unset(monkeypatch):
     monkeypatch.setattr(
         alerts_ui,
         "_api_request",
-        lambda method, path, *, params=None, json_body=None: (calls.append(params) or (True, [])),
+        lambda method, path, *, params=None, json_body=None: calls.append(params) or (True, []),
     )
 
     alerts_ui._load_rules(enabled=False)
@@ -495,7 +554,7 @@ def test_load_alerts_acknowledged_false_is_a_real_filter_not_a_missing_one(monke
     monkeypatch.setattr(
         alerts_ui,
         "_api_request",
-        lambda method, path, *, params=None, json_body=None: (calls.append(params) or (True, [])),
+        lambda method, path, *, params=None, json_body=None: calls.append(params) or (True, []),
     )
 
     alerts_ui._load_alerts(None, False, None, 100)
@@ -519,10 +578,13 @@ def test_clear_alert_caches_clears_all_three_loaders(monkeypatch):
     monkeypatch.setattr(alerts_ui._load_managers, "clear", lambda: cleared.append("managers"))
     monkeypatch.setattr(alerts_ui._load_rules, "clear", lambda: cleared.append("rules"))
     monkeypatch.setattr(alerts_ui._load_alerts, "clear", lambda: cleared.append("alerts"))
+    monkeypatch.setattr(
+        alerts_ui._load_delivery_outcome_counts, "clear", lambda: cleared.append("outcomes")
+    )
 
     alerts_ui._clear_alert_caches()
 
-    assert set(cleared) == {"managers", "rules", "alerts"}
+    assert set(cleared) == {"managers", "rules", "alerts", "outcomes"}
 
 
 # ---------------------------------------------------------------------------
@@ -1041,8 +1103,9 @@ def test_supported_new_filing_rule_creation_via_ui(monkeypatch):
     monkeypatch.setattr(
         alerts_ui,
         "_api_request",
-        lambda method, path, **k: bodies.append((method, path, k.get("json_body")))
-        or (True, {"rule_id": 9}),
+        lambda method, path, **k: (
+            bodies.append((method, path, k.get("json_body"))) or (True, {"rule_id": 9})
+        ),
     )
 
     with pytest.raises(_RerunTriggered):

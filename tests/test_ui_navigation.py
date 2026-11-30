@@ -119,6 +119,8 @@ def test_alerts_destination_renders_rule_and_inbox_controls_with_synthetic_api(m
             return True, {"items": [], "total": 0}
         if path in {"/api/alerts/rules", "/api/alerts/history"}:
             return True, []
+        if path == "/api/alerts/delivery-outcomes/count":
+            return True, {"unknown": 0, "skipped": 0}
         raise AssertionError(f"Unexpected API path: {path}")
 
     monkeypatch.setattr(alerts_ui, "_api_request", fake_api)

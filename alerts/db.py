@@ -17,6 +17,10 @@ except ImportError:  # pragma: no cover - psycopg not installed for SQLite-only 
     psycopg = None  # type: ignore[assignment]
 
 
+# delivery_errors values with this prefix record a skipped (never sent) channel.
+SKIPPED_OUTCOME_PREFIX = "skipped: "
+
+
 def serialize_json(value: Any) -> str:
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
 
@@ -212,7 +216,7 @@ def fetch_alert_by_id(conn: Any, alert_id: int) -> tuple[Any, ...] | None:
     ph = get_placeholder(conn)
     cursor = conn.execute(
         f"""SELECT ah.alert_id, ar.name AS rule_name, ah.event_type, ah.payload_json, ah.fired_at,
-                   ah.delivered_channels, ah.acknowledged
+                   ah.delivered_channels, ah.acknowledged, ah.delivery_errors
               FROM alert_history AS ah
               JOIN alert_rules AS ar ON ar.rule_id = ah.rule_id
               WHERE ah.alert_id = {ph}""",
@@ -377,6 +381,11 @@ def record_delivery_success(conn: Any, alert_id: int, channel: str) -> None:
             WHERE alert_id = {ph}""",
         (channels, serialize_json(errors), alert_id),
     )
+
+
+def record_delivery_skipped(conn: Any, alert_id: int, channel: str, reason: str) -> None:
+    """Persist a claimed-but-skipped channel distinctly from an unknown outcome."""
+    record_delivery_error(conn, alert_id, channel, f"{SKIPPED_OUTCOME_PREFIX}{reason}")
 
 
 def record_delivery_error(conn: Any, alert_id: int, channel: str, error_message: str) -> None:
