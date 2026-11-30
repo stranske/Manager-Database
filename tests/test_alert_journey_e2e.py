@@ -289,9 +289,8 @@ async def test_deliberate_break_evaluate_without_condition_check_fails_invariant
     )
     history = history_response.json()
     assert len(history) == 2
-    count_response = await _request("GET", "/api/alerts/unacknowledged/count")
-    assert count_response.json() == {"count": 2}
+    await _assert_inbox_statistics(unacknowledged=2)
     with pytest.raises(AssertionError):
-        assert count_response.json() == {"count": 1}
+        await _assert_inbox_statistics(unacknowledged=1)
     with pytest.raises(AssertionError):
         _assert_only_matching_rule_in_history(history)
