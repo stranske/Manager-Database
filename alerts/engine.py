@@ -38,7 +38,8 @@ class AlertEngine:
 
     def __init__(self, db_conn: Any):
         self.db = db_conn
-        ensure_alert_tables(self.db)
+        if is_sqlite(self.db):
+            ensure_alert_tables(self.db)
 
     def _load_rules(self, event_type: str) -> list[AlertRule]:
         ph = get_placeholder(self.db)

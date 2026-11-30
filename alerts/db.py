@@ -8,7 +8,7 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from adapters.base import get_placeholder, get_table_columns, is_sqlite
+from adapters.base import get_placeholder, get_table_columns, is_sqlite, table_exists
 from alerts.models import AlertRule, FiredAlert
 
 try:  # pragma: no cover - optional dependency
@@ -292,22 +292,38 @@ def _delivery_event_key(fired: FiredAlert) -> str:
     return hashlib.sha256(serialize_json(identity).encode()).hexdigest()
 
 
+def _require_postgres_alert_claim_schema(conn: Any) -> None:
+    """Verify PostgreSQL alert claim objects exist without running runtime DDL."""
+    missing: list[str] = []
+    if "event_key" not in get_table_columns(conn, "alert_history"):
+        missing.append("alert_history.event_key")
+    if not table_exists(conn, "alert_delivery_attempts"):
+        missing.append("alert_delivery_attempts")
+    if missing:
+        missing_objects = ", ".join(missing)
+        raise RuntimeError(
+            f"Missing PostgreSQL alert delivery schema objects ({missing_objects}); "
+            "run `alembic upgrade head` (or apply schema.sql) before dispatching alerts."
+        )
+
+
 def insert_pending_alert(conn: Any, fired_alert: FiredAlert) -> int:
     """Get or create the durable history/outbox record for a rule/event pair."""
-    ensure_alert_tables(conn)
     if is_sqlite(conn):
+        ensure_alert_tables(conn)
         _sqlite_add_column_if_missing(conn, "alert_history", "event_key", "TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_history_event_key "
+            "ON alert_history(event_key)"
+        )
+        conn.execute("""CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
+            alert_id bigint NOT NULL REFERENCES alert_history(alert_id) ON DELETE CASCADE,
+            channel text NOT NULL,
+            claimed_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (alert_id, channel)
+        )""")
     else:
-        conn.execute("ALTER TABLE alert_history ADD COLUMN IF NOT EXISTS event_key text")
-    conn.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_history_event_key ON alert_history(event_key)"
-    )
-    conn.execute("""CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
-        alert_id bigint NOT NULL REFERENCES alert_history(alert_id) ON DELETE CASCADE,
-        channel text NOT NULL,
-        claimed_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        PRIMARY KEY (alert_id, channel)
-    )""")
+        _require_postgres_alert_claim_schema(conn)
     ph = get_placeholder(conn)
     payload_placeholder = ph if is_sqlite(conn) else f"{ph}::jsonb"
     row = conn.execute(

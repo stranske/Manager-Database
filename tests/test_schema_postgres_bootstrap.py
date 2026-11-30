@@ -58,6 +58,7 @@ EXPECTED_TABLES = {
     # alerts
     "alert_rules",
     "alert_history",
+    "alert_delivery_attempts",
     # signals / computed
     "conviction_scores",
     "crowded_trades",
@@ -631,3 +632,162 @@ def test_backtest_provenance_postgres_parity(pg_url, psycopg_module, bootstrap):
             reader.execute("SELECT * FROM backtest_results ORDER BY result_id").fetchall()
             == saved_results
         )
+
+
+def _alert_claim_catalog(conn) -> dict[str, Any]:
+    """Read catalog metadata for alert_history.event_key, its index, and alert_delivery_attempts."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT current_schema()")
+        schema_name = cur.fetchone()[0]
+
+        cur.execute("""
+            SELECT column_name, data_type, is_nullable, column_default
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'alert_history'
+               AND column_name = 'event_key'
+            """)
+        event_key_column = cur.fetchone()
+
+        cur.execute("""
+            SELECT i.relname AS indexname, ix.indisunique, pg_get_indexdef(ix.indexrelid)
+              FROM pg_index ix
+              JOIN pg_class i ON i.oid = ix.indexrelid
+              JOIN pg_class t ON t.oid = ix.indrelid
+              JOIN pg_namespace n ON n.oid = t.relnamespace
+             WHERE n.nspname = current_schema()
+               AND t.relname = 'alert_history'
+               AND i.relname = 'idx_alert_history_event_key'
+            """)
+        raw_index = cur.fetchone()
+        event_key_index = (
+            (
+                raw_index[0],
+                bool(raw_index[1]),
+                raw_index[2]
+                .replace(f'"{schema_name}".', "")
+                .replace(f"{schema_name}.", "")
+                .replace("public.", ""),
+            )
+            if raw_index is not None
+            else None
+        )
+
+        cur.execute("""
+            SELECT column_name, data_type, is_nullable, column_default
+              FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'alert_delivery_attempts'
+             ORDER BY ordinal_position
+            """)
+        attempt_columns = cur.fetchall()
+
+        cur.execute("""
+            SELECT con.contype, pg_get_constraintdef(con.oid, true)
+              FROM pg_constraint con
+              JOIN pg_class c ON c.oid = con.conrelid
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = current_schema()
+               AND c.relname = 'alert_delivery_attempts'
+            """)
+        attempt_constraints = {
+            (
+                row[0],
+                row[1]
+                .replace(f'"{schema_name}".', "")
+                .replace(f"{schema_name}.", "")
+                .replace("public.", ""),
+            )
+            for row in cur.fetchall()
+        }
+
+    return {
+        "event_key_column": event_key_column,
+        "event_key_index": event_key_index,
+        "attempt_columns": attempt_columns,
+        "attempt_constraints": attempt_constraints,
+    }
+
+
+def _assert_alert_claim_catalog(catalog: dict[str, Any]) -> None:
+    assert catalog["event_key_column"] == ("event_key", "text", "YES", None)
+    assert catalog["event_key_index"] == (
+        "idx_alert_history_event_key",
+        True,
+        "CREATE UNIQUE INDEX idx_alert_history_event_key ON alert_history USING btree (event_key)",
+    )
+    assert catalog["attempt_columns"] == [
+        ("alert_id", "bigint", "NO", None),
+        ("channel", "text", "NO", None),
+        ("claimed_at", "timestamp without time zone", "NO", "CURRENT_TIMESTAMP"),
+    ]
+    assert catalog["attempt_constraints"] == {
+        ("p", "PRIMARY KEY (alert_id, channel)"),
+        ("f", "FOREIGN KEY (alert_id) REFERENCES alert_history(alert_id) ON DELETE CASCADE"),
+    }
+
+
+def test_alert_claim_migration_postgres_catalog(pg_url, psycopg_module, monkeypatch):
+    """Both schema.sql and alembic upgrade head create identical alert claim catalog objects."""
+    monkeypatch.delenv("DB_URL", raising=False)
+    catalogs: dict[str, dict[str, Any]] = {}
+
+    for bootstrap in ("schema_sql", "alembic"):
+        with psycopg_module.connect(pg_url, autocommit=False) as conn:
+            _reset_public_schema(conn)
+            if bootstrap == "schema_sql":
+                _apply_schema_sql(conn)
+                catalogs[bootstrap] = _alert_claim_catalog(conn)
+
+        if bootstrap == "alembic":
+            alembic_url = (
+                make_url(pg_url)
+                .set(drivername="postgresql+psycopg")
+                .render_as_string(hide_password=False)
+            )
+            command.upgrade(_alembic_config(alembic_url), "head")
+            with psycopg_module.connect(pg_url, autocommit=False) as conn:
+                catalogs[bootstrap] = _alert_claim_catalog(conn)
+
+        _assert_alert_claim_catalog(catalogs[bootstrap])
+
+        # Verify ON DELETE CASCADE and unique constraints are live in Postgres.
+        with psycopg_module.connect(pg_url, autocommit=False) as conn:
+            rule_id = conn.execute(
+                "INSERT INTO alert_rules(name, event_type) VALUES ('Cascade Test', 'new_filing') "
+                "RETURNING rule_id"
+            ).fetchone()[0]
+            alert_id = conn.execute(
+                "INSERT INTO alert_history(rule_id, event_type, payload_json, event_key) "
+                "VALUES (%s, 'new_filing', '{}'::jsonb, 'evt-key-1') RETURNING alert_id",
+                (rule_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO alert_delivery_attempts(alert_id, channel) VALUES (%s, 'email')",
+                (alert_id,),
+            )
+            conn.commit()
+            with pytest.raises(psycopg_module.errors.UniqueViolation):
+                conn.execute(
+                    "INSERT INTO alert_history(rule_id, event_type, payload_json, event_key) "
+                    "VALUES (%s, 'new_filing', '{}'::jsonb, 'evt-key-1')",
+                    (rule_id,),
+                )
+            conn.rollback()
+            with pytest.raises(psycopg_module.errors.UniqueViolation):
+                conn.execute(
+                    "INSERT INTO alert_delivery_attempts(alert_id, channel) VALUES (%s, 'email')",
+                    (alert_id,),
+                )
+            conn.rollback()
+            conn.execute("DELETE FROM alert_history WHERE alert_id = %s", (alert_id,))
+            conn.commit()
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM alert_delivery_attempts WHERE alert_id = %s",
+                    (alert_id,),
+                ).fetchone()[0]
+                == 0
+            )
+
+    assert catalogs["schema_sql"] == catalogs["alembic"]
