@@ -92,10 +92,10 @@ def test_migration_graph_has_exactly_one_head():
         "A new migration must set down_revision to the current head; rebase and "
         "renumber if another migration landed first."
     )
-    assert heads == ["027"], f"expected alembic head '027', got {heads}"
-    head_script = script_directory.get_revision("027")
+    assert heads == ["028"], f"expected alembic head '028', got {heads}"
+    head_script = script_directory.get_revision("028")
     assert head_script is not None
-    assert head_script.down_revision == "026"
+    assert head_script.down_revision == "027"
 
 
 def test_every_migration_reaches_the_base():

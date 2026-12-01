@@ -15,8 +15,8 @@ CREATE TABLE IF NOT EXISTS managers (
     registry_ids jsonb DEFAULT '{}',
     tags text[] DEFAULT '{}',
     quality_flags jsonb DEFAULT '{}',
-    created_at timestamptz NOT NULL DEFAULT now(),
-    updated_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_managers_cik_unique
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS filings (
     storage_key text,
     parsed_payload jsonb,
     schema_version int DEFAULT 1,
-    created_at timestamptz DEFAULT now()
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_filings_raw_key_unique
@@ -75,8 +75,9 @@ CREATE TABLE IF NOT EXISTS activism_filings (
     filed_date date NOT NULL,
     url text NOT NULL,
     raw_key text,
-    created_at timestamptz DEFAULT now(),
-    UNIQUE (manager_id, filing_type, subject_cusip, filed_date)
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_activism_filings_manager_type_cusip_filed_date
+        UNIQUE (manager_id, filing_type, subject_cusip, filed_date)
 );
 
 CREATE INDEX IF NOT EXISTS idx_activism_manager
@@ -110,7 +111,7 @@ CREATE TABLE IF NOT EXISTS activism_events (
     previous_pct numeric(8,4),
     delta_pct numeric(8,4),
     threshold_crossed numeric(8,4),
-    detected_at timestamptz DEFAULT now()
+    detected_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_activism_events_manager
@@ -152,7 +153,7 @@ CREATE TABLE IF NOT EXISTS activism_campaigns (
     return_computed_at timestamptz,
     source_forms text NOT NULL DEFAULT '[]',
     data_quality_flags text NOT NULL DEFAULT '[]',
-    computed_at timestamptz NOT NULL DEFAULT now(),
+    computed_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     opening_filing_id bigint NOT NULL REFERENCES activism_filings(filing_id),
     CONSTRAINT uq_activism_campaign_episode UNIQUE (manager_id, target_identifier, opening_filing_id),
     CONSTRAINT ck_activism_campaigns_status
@@ -172,7 +173,8 @@ CREATE TABLE IF NOT EXISTS activism_campaign_timeline (
     ownership_pct numeric(8,4),
     summary text NOT NULL,
     source_url text,
-    UNIQUE (campaign_id, filing_id, event_id)
+    CONSTRAINT uq_activism_campaign_timeline_source
+        UNIQUE (campaign_id, filing_id, event_id)
 );
 CREATE INDEX IF NOT EXISTS idx_activism_campaign_timeline_campaign
     ON activism_campaign_timeline(campaign_id, event_date);
@@ -206,10 +208,10 @@ CREATE TABLE IF NOT EXISTS holdings (
     resolved_lei text,
     resolution_source text,
     content_hash text,
-    knowledge_time timestamptz NOT NULL DEFAULT now(),
+    knowledge_time timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     superseded_at timestamptz,
     version integer NOT NULL DEFAULT 1,
-    created_at timestamptz DEFAULT now()
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_holdings_filing_id
@@ -237,7 +239,7 @@ CREATE TABLE IF NOT EXISTS manager_similarity (
     cosine real,
     overlap_count integer NOT NULL,
     union_count integer NOT NULL,
-    computed_at timestamptz NOT NULL DEFAULT now(),
+    computed_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (manager_id_a, manager_id_b),
     CHECK (manager_id_a < manager_id_b)
 );
@@ -254,8 +256,9 @@ CREATE TABLE IF NOT EXISTS insider_transactions (
     txn_date date,
     acquired_disposed text,
     cusip text,
-    ingested_at timestamptz DEFAULT now(),
-    UNIQUE (issuer_cik, ticker, insider_name, txn_code, shares, txn_date, acquired_disposed)
+    ingested_at timestamptz DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_insider_transactions_natural_key
+        UNIQUE (issuer_cik, ticker, insider_name, txn_code, shares, txn_date, acquired_disposed)
 );
 CREATE INDEX IF NOT EXISTS idx_insider_issuer_date ON insider_transactions (issuer_cik, txn_date);
 CREATE INDEX IF NOT EXISTS idx_insider_ticker_date ON insider_transactions (ticker, txn_date);
@@ -271,8 +274,9 @@ CREATE TABLE IF NOT EXISTS short_interest (
     short_interest_pct numeric,
     report_date date NOT NULL,
     source text NOT NULL DEFAULT 'finra',
-    ingested_at timestamptz DEFAULT now(),
-    UNIQUE (ticker, report_date, source)
+    ingested_at timestamptz DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_short_interest_ticker_date_source
+        UNIQUE (ticker, report_date, source)
 );
 CREATE INDEX IF NOT EXISTS idx_short_interest_ticker_date ON short_interest (ticker, report_date DESC);
 CREATE INDEX IF NOT EXISTS idx_short_interest_cusip_date ON short_interest (cusip, report_date DESC);
@@ -284,13 +288,13 @@ CREATE TABLE IF NOT EXISTS price_cache (
     price_date date NOT NULL,
     source text NOT NULL DEFAULT 'stooq',
     close_usd numeric,
-    fetched_at timestamptz DEFAULT now(),
+    fetched_at timestamptz DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (ticker, price_date, source)
 );
 CREATE INDEX IF NOT EXISTS idx_price_cache_ticker_date ON price_cache (ticker, price_date);
 
 CREATE TABLE IF NOT EXISTS backtest_runs (
-    run_id bigserial PRIMARY KEY,
+    run_id bigserial CONSTRAINT pk_backtest_runs PRIMARY KEY,
     strategy text NOT NULL,
     manager_id bigint,
     start_date date NOT NULL,
@@ -302,31 +306,31 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     periods integer NOT NULL DEFAULT 0,
     positions integer NOT NULL DEFAULT 0,
     positions_skipped integer NOT NULL DEFAULT 0,
-    total_return real,
-    annualized_return real,
-    sharpe real,
-    hit_rate real,
-    benchmark_total_return real,
-    excess_return real,
+    total_return double precision,
+    annualized_return double precision,
+    sharpe double precision,
+    hit_rate double precision,
+    benchmark_total_return double precision,
+    excess_return double precision,
     params_json text,
-    created_at timestamptz DEFAULT now()
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_backtest_runs_strategy ON backtest_runs (strategy, created_at);
 
 CREATE TABLE IF NOT EXISTS backtest_results (
-    result_id bigserial PRIMARY KEY,
+    result_id bigserial CONSTRAINT pk_backtest_results PRIMARY KEY,
     run_id bigint NOT NULL REFERENCES backtest_runs(run_id) ON DELETE CASCADE,
     decision_date date NOT NULL,
     entry_date date NOT NULL,
     exit_date date NOT NULL,
     ticker text,
     cusip text,
-    entry_price real,
-    exit_price real,
-    position_return real,
-    benchmark_return real,
-    excess_return real,
-    weight real,
+    entry_price double precision,
+    exit_price double precision,
+    position_return double precision,
+    benchmark_return double precision,
+    excess_return double precision,
+    weight double precision,
     status text NOT NULL DEFAULT 'filled',
     skip_reason text,
     source_filing_id bigint,
@@ -340,7 +344,7 @@ CREATE INDEX IF NOT EXISTS idx_backtest_results_run ON backtest_results (run_id)
 -- Position-level performance attribution since disclosure (#1465 / design #1402).
 -- Derived returns may be surfaced via the signals API; raw prices are internal-use only.
 CREATE TABLE IF NOT EXISTS manager_attribution (
-    attribution_id bigserial PRIMARY KEY,
+    attribution_id bigserial CONSTRAINT pk_manager_attribution PRIMARY KEY,
     manager_id bigint NOT NULL,
     filing_id bigint,
     disclosure_date date NOT NULL,
@@ -355,8 +359,9 @@ CREATE TABLE IF NOT EXISTS manager_attribution (
     value_usd double precision,
     status text NOT NULL DEFAULT 'filled',
     skip_reason text,
-    computed_at timestamptz DEFAULT now(),
-    UNIQUE (manager_id, filing_id, security_key, as_of_date)
+    computed_at timestamptz DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_manager_attribution_period_security
+        UNIQUE (manager_id, filing_id, security_key, as_of_date)
 );
 CREATE INDEX IF NOT EXISTS idx_manager_attribution_manager
     ON manager_attribution (manager_id, as_of_date);
@@ -374,7 +379,7 @@ CREATE TABLE IF NOT EXISTS identifier_resolution_cache (
     lei text,
     name text,
     source text NOT NULL DEFAULT 'openfigi',
-    resolved_at timestamptz DEFAULT now()
+    resolved_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS identifier_resolution_metrics (
@@ -383,8 +388,8 @@ CREATE TABLE IF NOT EXISTS identifier_resolution_metrics (
     filing_id bigint,
     total_cusips integer NOT NULL,
     unmapped_cusips integer NOT NULL,
-    unmapped_cusip_rate real NOT NULL,
-    created_at timestamptz DEFAULT now()
+    unmapped_cusip_rate double precision NOT NULL,
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS news_items (
@@ -396,8 +401,8 @@ CREATE TABLE IF NOT EXISTS news_items (
     url text,
     body_snippet text,
     topics text[] DEFAULT '{}',
-    confidence real,
-    created_at timestamptz DEFAULT now()
+    confidence double precision,
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_news_items_manager_published_at
@@ -414,7 +419,7 @@ CREATE TABLE IF NOT EXISTS documents (
     sha256 text,
     text text,
     embedding vector(384),
-    created_at timestamptz DEFAULT now()
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_sha256_unique
@@ -424,7 +429,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_sha256_unique
 CREATE TABLE IF NOT EXISTS document_managers (
     doc_id bigint NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
     manager_id bigint NOT NULL REFERENCES managers(manager_id) ON DELETE CASCADE,
-    PRIMARY KEY (doc_id, manager_id)
+    CONSTRAINT pk_document_managers PRIMARY KEY (doc_id, manager_id)
 );
 CREATE INDEX IF NOT EXISTS idx_document_managers_manager
     ON document_managers (manager_id, doc_id);
@@ -468,7 +473,7 @@ CREATE TABLE IF NOT EXISTS daily_diffs (
     value_prev numeric(18,2),
     value_curr numeric(18,2),
     value_delta numeric(18,2) GENERATED ALWAYS AS (value_curr - value_prev) STORED,
-    created_at timestamptz DEFAULT now()
+    created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_daily_diffs_report_date_manager
@@ -495,8 +500,8 @@ CREATE TABLE IF NOT EXISTS alert_rules (
     enabled boolean NOT NULL DEFAULT true,
     manager_id bigint REFERENCES managers(manager_id),
     created_by text,
-    created_at timestamptz DEFAULT now(),
-    updated_at timestamptz DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_alert_rules_event
@@ -506,7 +511,7 @@ CREATE INDEX IF NOT EXISTS idx_alert_rules_event
 CREATE TABLE IF NOT EXISTS alert_history (
     alert_id bigserial PRIMARY KEY,
     rule_id bigint NOT NULL REFERENCES alert_rules(rule_id),
-    fired_at timestamptz NOT NULL DEFAULT now(),
+    fired_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
     event_type text NOT NULL,
     payload_json jsonb NOT NULL,
     delivered_channels text[] NOT NULL DEFAULT ARRAY[]::text[],
@@ -539,7 +544,7 @@ CREATE TABLE IF NOT EXISTS chat_feedback (
     response_id text NOT NULL,
     rating int NOT NULL CHECK (rating BETWEEN 1 AND 5),
     comment text,
-    created_at timestamptz NOT NULL DEFAULT now()
+    created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_feedback_response_id
@@ -547,7 +552,7 @@ CREATE INDEX IF NOT EXISTS idx_chat_feedback_response_id
 
 CREATE TABLE IF NOT EXISTS api_usage (
     id bigserial PRIMARY KEY,
-    ts timestamptz DEFAULT now(),
+    ts timestamptz DEFAULT CURRENT_TIMESTAMP,
     source text,
     endpoint text,
     status int,
@@ -586,8 +591,8 @@ CREATE TABLE IF NOT EXISTS conviction_scores (
     value_usd numeric(16,2),
     conviction_pct numeric(8,4),
     portfolio_weight numeric(8,6),
-    computed_at timestamptz DEFAULT now(),
-    UNIQUE (filing_id, cusip)
+    computed_at timestamptz DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_conviction_scores_filing_cusip UNIQUE (filing_id, cusip)
 );
 
 CREATE INDEX IF NOT EXISTS idx_conviction_manager ON conviction_scores(manager_id);
@@ -604,8 +609,8 @@ CREATE TABLE IF NOT EXISTS crowded_trades (
     avg_conviction_pct numeric(8,4),
     max_conviction_pct numeric(8,4),
     report_date date NOT NULL,
-    computed_at timestamptz DEFAULT now(),
-    UNIQUE (cusip, report_date)
+    computed_at timestamptz DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_crowded_trades_cusip_report_date UNIQUE (cusip, report_date)
 );
 
 CREATE INDEX IF NOT EXISTS idx_crowded_date ON crowded_trades(report_date DESC);
@@ -624,8 +629,9 @@ CREATE TABLE IF NOT EXISTS contrarian_signals (
     manager_delta_value numeric(16,2),
     consensus_count int,
     report_date date NOT NULL,
-    detected_at timestamptz DEFAULT now(),
-    UNIQUE (manager_id, cusip, report_date)
+    detected_at timestamptz DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_contrarian_signals_manager_cusip_report_date
+        UNIQUE (manager_id, cusip, report_date)
 );
 
 CREATE INDEX IF NOT EXISTS idx_contrarian_manager ON contrarian_signals(manager_id);

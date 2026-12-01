@@ -234,7 +234,8 @@ def _apply_schema_sql(conn) -> None:
 def _alembic_config(db_url: str) -> Config:
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "alembic"))
-    config.set_main_option("sqlalchemy.url", db_url)
+    # ConfigParser interprets bare '%' as interpolation syntax; escape percent-encoded URLs.
+    config.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
     return config
 
 
@@ -279,12 +280,15 @@ def _catalog_snapshot(conn) -> dict[str, set[tuple[str, ...]]]:
         )
         tables = {row_tuple(row) for row in cur.fetchall()}
 
+        # Compare logical column contract (name, type, nullability, default) rather than
+        # physical pg_attribute.attnum: Postgres preserves dropped-column tombstones (e.g.
+        # revision 008 dropping alert_history.rule_name) and appends ALTER TABLE ADD COLUMN
+        # columns at the end, so physical attnum cannot match a single CREATE TABLE DDL.
         cur.execute(
             """
             SELECT
                 c.relname AS table_name,
                 a.attname AS column_name,
-                a.attnum::text AS ordinal_position,
                 format_type(a.atttypid, a.atttypmod) AS column_type,
                 CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
                 pg_get_expr(d.adbin, d.adrelid) AS column_default
@@ -297,12 +301,12 @@ def _catalog_snapshot(conn) -> dict[str, set[tuple[str, ...]]]:
               AND c.relname <> ALL(%s)
               AND a.attnum > 0
               AND NOT a.attisdropped
-            ORDER BY c.relname, a.attnum
+            ORDER BY c.relname, a.attname
             """,
             (list(IGNORED_PARITY_TABLES),),
         )
         columns = {
-            row_tuple((*row[:5], normalize_sql(cast(str | None, row[5]), schema_name)))
+            row_tuple((*row[:4], normalize_sql(cast(str | None, row[4]), schema_name)))
             for row in cur.fetchall()
         }
 
@@ -406,21 +410,20 @@ def test_schema_sql_bootstraps_clean_postgres(pg_url, psycopg_module):
 def test_schema_sql_and_alembic_postgres_parity(pg_url, psycopg_module, monkeypatch):
     """schema.sql and Alembic must produce the same Postgres structural contract."""
     monkeypatch.delenv("DB_URL", raising=False)
-    schema_sql_schema = "mgr_schema_sql_parity"
-    alembic_schema = "mgr_alembic_parity"
 
     with psycopg_module.connect(pg_url, autocommit=False) as conn:
-        _reset_schema(conn, schema_sql_schema)
+        _reset_public_schema(conn)
         _apply_schema_sql(conn)
         schema_sql_snapshot = _catalog_snapshot(conn)
 
-        _reset_schema(conn, alembic_schema)
+        _reset_public_schema(conn)
 
-    command.upgrade(_alembic_config(_url_with_search_path(pg_url, alembic_schema)), "head")
+    alembic_url = (
+        make_url(pg_url).set(drivername="postgresql+psycopg").render_as_string(hide_password=False)
+    )
+    command.upgrade(_alembic_config(alembic_url), "head")
 
     with psycopg_module.connect(pg_url, autocommit=False) as conn:
-        with conn.cursor() as cur:
-            cur.execute(f'SET search_path TO "{alembic_schema}"')
         alembic_snapshot = _catalog_snapshot(conn)
         _assert_snapshots_match(schema_sql_snapshot, alembic_snapshot)
 
