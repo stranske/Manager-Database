@@ -1,0 +1,11 @@
+{
+  "schema": "dashboard-renovate-runtime-pin-successor/v1",
+  "source_issue": 1980,
+  "previous_validator_sha256": "a75ef95ebc44129c685422014896438586e7a5170cceaa1fb4be8e9896155799",
+  "current_validator_sha256": "0056ea234ff6fc4de0b0d703199e0e9fe330b711f8e7c21900638165861a585d",
+  "dependency_replacements": [
+    ["edgartools>=5.44,<5.45", "edgartools>=5.62,<5.63"],
+    ["streamlit==1.60.0", "streamlit==1.67.0"]
+  ],
+  "note": "Renovate non-major runtime pin bumps only; every archived byte and all other project/config fields remain bound by the predecessor validation."
+}

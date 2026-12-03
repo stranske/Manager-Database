@@ -159,6 +159,7 @@ def test_real_streamlit_navigation_constructs_without_exception(tmp_path, monkey
     monkeypatch.delenv("DB_URL", raising=False)
     monkeypatch.setenv("DB_PATH", str(db_path))
 
-    at = AppTest.from_file("ui/app.py").run(timeout=5)
+    app_py = Path(__file__).resolve().parents[1] / "ui" / "app.py"
+    at = AppTest.from_file(str(app_py)).run(timeout=5)
 
     assert not at.exception
