@@ -1,4 +1,11 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>stranske/Workflows//renovate-presets/fleet"]
+  "extends": ["github>stranske/Workflows//renovate-presets/fleet"],
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["actions/python-versions", "python"],
+      "allowedVersions": "<3.15"
+    }
+  ]
 }
