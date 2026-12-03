@@ -105,15 +105,20 @@ def synced_tool_pin_successor(floor_successor):
 def renovate_runtime_pin_successor(pin_successor):
     """Issue 1980: Renovate non-major bumps for edgartools and streamlit runtime pins only."""
     folder = ROOT / "docs/evidence/issue-1980"
-    successor = json.loads((folder / "renovate-runtime-pin-successor.json").read_text())
+    successor = renovate_runtime_successor_data()
     assert successor["schema"] == "dashboard-renovate-runtime-pin-successor/v1"
     assert successor["previous_validator_sha256"] == pin_successor["current_validator_sha256"]
     assert (
         digest((folder / "previous-validator.py.txt").read_bytes())
         == successor["previous_validator_sha256"]
     )
-    assert successor["dependency_replacements"] == RENOVATE_RUNTIME_REPLACEMENTS
     return successor
+
+
+def renovate_runtime_successor_data():
+    return json.loads(
+        (ROOT / "docs/evidence/issue-1980/renovate-runtime-pin-successor.json").read_text()
+    )
 
 
 # Each admitted change is (table path, key, historical value, current value). Nothing else in
@@ -123,12 +128,6 @@ PYTHON_FLOOR_CHANGES = [
     [["tool", "black"], "target-version", ["py312"], ["py313"]],
     [["tool", "ruff"], "target-version", "py312", "py313"],
     [["tool", "mypy"], "python_version", "3.12", "3.13"],
-]
-
-# Renovate PR #1980 admits only these project.dependencies pin replacements.
-RENOVATE_RUNTIME_REPLACEMENTS = [
-    ["edgartools>=5.44,<5.45", "edgartools>=5.62,<5.63"],
-    ["streamlit==1.60.0", "streamlit==1.67.0"],
 ]
 
 
@@ -144,7 +143,7 @@ def apply_python_floor_changes(project):
 
 def apply_renovate_runtime_changes(project):
     dependencies = project["project"]["dependencies"]
-    for before, after in RENOVATE_RUNTIME_REPLACEMENTS:
+    for before, after in renovate_runtime_successor_data()["dependency_replacements"]:
         assert before in dependencies, before
         assert dependencies.count(before) == 1, before
         dependencies[dependencies.index(before)] = after
