@@ -206,11 +206,14 @@ def _knowledge_time(row: dict[str, Any]) -> datetime | None:
 
 
 def decision_cutoff(decision_date: date) -> datetime:
-    """End of the decision day in UTC.
+    """End of the decision day in UTC at second resolution (23:59:59).
 
-    A decision dated ``D`` may act on everything disclosed during ``D``. Both the
-    as-of query and the guard below use this single cutoff, so the harness cannot
-    query one boundary and validate against another.
+    A bare ``date`` decision uses this instant as the visibility cutoff. Any
+    ``knowledge_time`` strictly after ``23:59:59`` UTC on day ``D`` is invisible
+    to date-based ``visible_reporting_filings`` and ``visible_holdings`` (see
+    ``tests/test_backtest_flow.py::test_fractional_second_knowledge_excluded_from_visible_filings_and_holdings``).
+    Both the as-of query and the guard below use this single cutoff, so the harness
+    cannot query one boundary and validate against another.
     """
     return datetime(
         decision_date.year, decision_date.month, decision_date.day, 23, 59, 59, tzinfo=UTC

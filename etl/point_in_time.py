@@ -26,7 +26,11 @@ def _as_of_literal(as_of: datetime) -> str:
 def _instant_compare_sql(
     conn: Any, column: str, op: str, table_alias: str | None = None
 ) -> tuple[str, str]:
-    """SQL fragment comparing a timestamp column to a bound parameter."""
+    """SQL fragment comparing a timestamp column to a bound parameter.
+
+    On SQLite, comparisons use ``julianday`` with millisecond-scale precision
+    (issue #1994 ``.100000``/``.500000`` AC), not sub-microsecond exactness.
+    """
     col = f"{table_alias}.{column}" if table_alias else column
     marker = get_placeholder(conn)
     if is_sqlite(conn):
