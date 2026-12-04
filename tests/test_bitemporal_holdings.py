@@ -111,6 +111,19 @@ def _assert_equivalent_instant_forms_agree(
     assert supersede_id_sets[0] == {holding_id}
 
 
+_SUBSECOND_KNOWLEDGE_TIME = "2026-05-01T10:30:00.500000Z"
+_CUTOFF_BEFORE_SUBSECOND_KNOWLEDGE = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
+_CUTOFF_EXACT_SUBSECOND_KNOWLEDGE = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+
+
+def _assert_holdings_as_of_subsecond_knowledge_cutoff(conn, *, manager_id: int = 1) -> None:
+    """Knowledge at .500000Z is not visible before .100000Z and is visible at the exact instant."""
+    assert point_in_time.holdings_as_of(conn, manager_id, _CUTOFF_BEFORE_SUBSECOND_KNOWLEDGE) == []
+    visible = point_in_time.holdings_as_of(conn, manager_id, _CUTOFF_EXACT_SUBSECOND_KNOWLEDGE)
+    assert len(visible) == 1
+    assert visible[0]["cusip"] == "594918104"
+
+
 def _connect(tmp_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(tmp_path / "bitemporal.db")
     conn.row_factory = sqlite3.Row
@@ -250,15 +263,8 @@ def test_holdings_as_of_subsecond_knowledge_cutoff(tmp_path):
         parsed_rows=rows,
         jurisdiction="us",
     )
-    _stamp_filing_knowledge(conn, filing_id=50, knowledge_time="2026-05-01T10:30:00.500000Z")
-
-    cutoff_before_known = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
-    cutoff_exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
-
-    assert point_in_time.holdings_as_of(conn, 1, cutoff_before_known) == []
-    visible = point_in_time.holdings_as_of(conn, 1, cutoff_exact)
-    assert len(visible) == 1
-    assert visible[0]["cusip"] == "594918104"
+    _stamp_filing_knowledge(conn, filing_id=50, knowledge_time=_SUBSECOND_KNOWLEDGE_TIME)
+    _assert_holdings_as_of_subsecond_knowledge_cutoff(conn)
 
 
 def test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff(
@@ -279,13 +285,13 @@ def test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff
     conn.execute(
         "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
         "content_hash, knowledge_time, version) "
-        "VALUES (53, '594918104', 'MICROSOFT', 10, 50.0, 'hash', "
-        "'2026-05-01T10:30:00.500000Z', 1)"
+        f"VALUES (53, '594918104', 'MICROSOFT', 10, 50.0, 'hash', "
+        f"'{_SUBSECOND_KNOWLEDGE_TIME}', 1)"
     )
     conn.commit()
 
-    cutoff_exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
-    assert point_in_time.holdings_as_of(conn, 1, cutoff_exact) == []
+    with pytest.raises(AssertionError):
+        _assert_holdings_as_of_subsecond_knowledge_cutoff(conn)
 
 
 def test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql(tmp_path):
@@ -788,16 +794,11 @@ def test_original_replay_after_amendment_postgres():
                 "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
                 "content_hash, knowledge_time, version) "
                 "VALUES (50, '594918104', 'MICROSOFT', 10, 50.0, 'hash', %s, 1)",
-                ("2026-05-01T10:30:00.500000Z",),
+                (_SUBSECOND_KNOWLEDGE_TIME,),
             )
         conn.commit()
 
-        cutoff_before = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
-        cutoff_exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
-        assert point_in_time.holdings_as_of(conn, manager_id, cutoff_before) == []
-        visible = point_in_time.holdings_as_of(conn, manager_id, cutoff_exact)
-        assert len(visible) == 1
-        assert visible[0]["cusip"] == "594918104"
+        _assert_holdings_as_of_subsecond_knowledge_cutoff(conn, manager_id=manager_id)
 
         with conn.cursor() as cur:
             cur.execute(
