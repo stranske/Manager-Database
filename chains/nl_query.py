@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ from sqlglot.optimizer.scope import Scope, traverse_scope
 
 from adapters.base import is_sqlite
 from chains.utils import acquire_connection, guard_context_values
+from config import load_runtime_config
 from llm.cost_tracking import (
     _ACTIVE_CAPTURE,
     extract_provider_usage,
@@ -52,6 +55,130 @@ _SQLITE_UNSUPPORTED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "to_* date functions are PostgreSQL-only",
     ),
 )
+
+# SQLGlot uses Func nodes for SQL constructs such as CASE, CAST and EXISTS as well
+# as routine calls. Allow the exact node types used for analyst queries. In particular,
+# an unknown function or an arbitrary aggregate never inherits approval from Func.
+_SUPPORTED_QUERY_FUNCTIONS = frozenset(
+    {
+        exp.Abs,
+        exp.Avg,
+        exp.Case,
+        exp.Cast,
+        exp.Ceil,
+        exp.Coalesce,
+        exp.Concat,
+        exp.Count,
+        exp.CurrentDate,
+        exp.CurrentTime,
+        exp.CurrentTimestamp,
+        exp.DenseRank,
+        exp.Exists,
+        exp.Floor,
+        exp.Greatest,
+        exp.GroupConcat,
+        exp.If,
+        exp.Lag,
+        exp.Lead,
+        exp.Least,
+        exp.Length,
+        exp.Lower,
+        exp.Max,
+        exp.Min,
+        exp.Nullif,
+        exp.Rank,
+        exp.Replace,
+        exp.Round,
+        exp.RowNumber,
+        exp.Substring,
+        exp.Sum,
+        exp.Trim,
+        exp.Upper,
+    }
+)
+_DIALECT_QUERY_FUNCTIONS = {
+    "sqlite": frozenset({exp.Date, exp.TimeToStr, exp.TsOrDsToTimestamp}),
+    "postgres": frozenset(
+        {
+            exp.Extract,
+            exp.StrToDate,
+            exp.StrToTime,
+            exp.TimestampTrunc,
+            exp.TimeToStr,
+            exp.UnixToTime,
+        }
+    ),
+}
+# These SQLite built-ins can parse as Anonymous, including STRFTIME with modifiers.
+_SQLITE_NATIVE_DATE_FUNCTIONS = frozenset(
+    {"DATETIME", "JULIANDAY", "STRFTIME", "TIME", "UNIXEPOCH"}
+)
+_SQLITE_BUILTIN_COLLATIONS = frozenset({"BINARY", "NOCASE", "RTRIM"})
+_SUPPORTED_CAST_TYPES = frozenset(
+    {
+        exp.DataType.Type.BIGINT,
+        exp.DataType.Type.BOOLEAN,
+        exp.DataType.Type.CHAR,
+        exp.DataType.Type.DATE,
+        exp.DataType.Type.DATETIME,
+        exp.DataType.Type.DECIMAL,
+        exp.DataType.Type.DOUBLE,
+        exp.DataType.Type.FLOAT,
+        exp.DataType.Type.INT,
+        exp.DataType.Type.SMALLINT,
+        exp.DataType.Type.TEXT,
+        exp.DataType.Type.TIME,
+        exp.DataType.Type.TIMESTAMP,
+        exp.DataType.Type.TIMESTAMPTZ,
+        exp.DataType.Type.VARCHAR,
+    }
+)
+
+
+def _validate_query_function(node: exp.Func, dialect: str) -> None:
+    # Qualified calls can resolve to application routines even with a built-in name.
+    if isinstance(node.parent, (exp.Column, exp.Dot)):
+        raise ValueError("Qualified SQL functions are not allowed")
+    if (
+        isinstance(node, exp.Collate)
+        and dialect == "sqlite"
+        and isinstance(node.expression, (exp.Identifier, exp.Var))
+        and node.expression.name.upper() in _SQLITE_BUILTIN_COLLATIONS
+    ):
+        return
+    if type(node) in _SUPPORTED_QUERY_FUNCTIONS or type(node) in _DIALECT_QUERY_FUNCTIONS[dialect]:
+        return
+    if type(node) is exp.Anonymous:
+        if (
+            dialect == "sqlite"
+            and isinstance(node.this, str)
+            and node.name.upper() in _SQLITE_NATIVE_DATE_FUNCTIONS
+        ):
+            return
+        name = node.name
+    else:
+        name = node.sql_name()
+    raise ValueError(f"Unsupported SQL function: {name}")
+
+
+@contextmanager
+def _read_only_query(conn: Any) -> Iterator[None]:
+    if is_sqlite(conn):
+        was_read_only = conn.execute("PRAGMA query_only").fetchone()[0]
+        if not was_read_only:
+            conn.execute("PRAGMA query_only = ON")
+        try:
+            yield
+        finally:
+            if not was_read_only:
+                conn.execute("PRAGMA query_only = OFF")
+    else:
+        # Psycopg creates a savepoint when the caller already owns a transaction.
+        # Rolling back this scope restores both GUCs and preserves earlier writes.
+        with conn.transaction(force_rollback=True):
+            conn.execute("SET LOCAL transaction_read_only TO on")
+            conn.execute("SET LOCAL statement_timeout TO 10000")
+            yield
 
 
 class NLQueryResult(BaseModel):
@@ -106,8 +233,9 @@ class NLQueryChain:
 
     def _parse_query(self, sql: str) -> exp.Query:
         """Parse exactly one analyzable, read-only query in the active dialect."""
+        dialect = self._connection_dialect()
         try:
-            statements = parse(sql, read=self._connection_dialect())
+            statements = parse(sql, read=dialect)
         except ParseError as exc:
             raise ValueError("SQL could not be structurally analyzed") from exc
         if len(statements) != 1 or not isinstance(statements[0], (exp.Select, exp.SetOperation)):
@@ -118,6 +246,12 @@ class NLQueryChain:
                 raise ValueError("Only read-only SELECT queries are allowed")
             if node.args.get("locks"):
                 raise ValueError("Locking SELECT queries are not allowed")
+            if isinstance(node, exp.Func):
+                _validate_query_function(node, dialect)
+            if isinstance(node, exp.DataType) and node.this not in _SUPPORTED_CAST_TYPES:
+                raise ValueError("Unsupported SQL type conversion")
+            if isinstance(node, exp.Operator):
+                raise ValueError("Explicit SQL operators are not allowed")
         return query
 
     def _normalize_sql(self, sql: str) -> str:
@@ -143,7 +277,7 @@ class NLQueryChain:
         return query.sql(dialect=self._connection_dialect())
 
     def _validate_sql(self, sql: str) -> tuple[bool, str | None]:
-        """Walk each relation in its lexical scope before any database execution."""
+        """Check functions throughout the tree and relations in their lexical scopes."""
         try:
             query = self._parse_query(self._normalize_sql(sql))
             table_refs: set[str] = set()
@@ -171,9 +305,10 @@ class NLQueryChain:
         return True, None
 
     def _connection_dialect(self, conn: Any | None = None) -> str:
-        if is_sqlite(conn if conn is not None else self.db):
-            return "sqlite"
-        return "postgres"
+        active_conn = conn if conn is not None else self.db
+        if active_conn is None:
+            return "postgres" if load_runtime_config().db_url else "sqlite"
+        return "sqlite" if is_sqlite(active_conn) else "postgres"
 
     def _dialect_prompt_label(self) -> str:
         if self._connection_dialect() == "sqlite":
@@ -198,13 +333,12 @@ class NLQueryChain:
                 raise ValueError(
                     dialect_error or "SQL dialect is incompatible with active database"
                 )
-            if self._connection_dialect(conn) != "sqlite":
-                conn.execute("SET statement_timeout TO 10000")
-            cursor = conn.execute(sql)
-            description = cursor.description or []
-            columns = [column[0] for column in description]
-            rows = cursor.fetchall()
-            return [dict(zip(columns, row, strict=False)) for row in rows]
+            with _read_only_query(conn):
+                cursor = conn.execute(sql)
+                description = cursor.description or []
+                columns = [column[0] for column in description]
+                rows = cursor.fetchall()
+                return [dict(zip(columns, row, strict=False)) for row in rows]
         finally:
             if should_close:
                 conn.close()

@@ -211,6 +211,9 @@ def test_daily_report_page_renders_under_500ms_with_ten_managers(monkeypatch):
             return None
 
     monkeypatch.setattr(daily_report, "require_login", lambda: True)
+    # Keep database lookups out of the render timing, including date helpers.
+    monkeypatch.setattr(daily_report, "latest_report_date", lambda: dt.date(2024, 5, 1))
+    monkeypatch.setattr(daily_report, "nearest_report_date", lambda _date: None)
     monkeypatch.setattr(daily_report, "load_diffs", lambda _date: pd.DataFrame(manager_rows))
     monkeypatch.setattr(
         daily_report,
@@ -243,6 +246,7 @@ def test_daily_report_page_renders_under_500ms_with_ten_managers(monkeypatch):
     monkeypatch.setattr(daily_report.st, "columns", lambda n: [_MetricColumn() for _ in range(n)])
     monkeypatch.setattr(daily_report.st, "markdown", lambda *args, **kwargs: None)
     monkeypatch.setattr(daily_report.st, "download_button", lambda *args, **kwargs: None)
+    monkeypatch.setattr(daily_report.st, "caption", lambda *args, **kwargs: None)
     monkeypatch.setattr(daily_report.st, "info", lambda *args, **kwargs: None)
     monkeypatch.setattr(daily_report.st, "selectbox", lambda *args, **kwargs: "All topics")
     monkeypatch.setattr(daily_report.st, "dataframe", lambda *args, **kwargs: None)
