@@ -952,6 +952,51 @@ def test_direct_query_structural_allowlist_and_outer_limit(
         assert "LIMIT 100" in response.json()["sql"]
 
 
+def test_direct_query_reads_aggregate_in_read_only_mode_and_records_usage(tmp_path, monkeypatch):
+    from langchain_core.runnables import RunnableLambda
+
+    db_path = tmp_path / "research-query.db"
+    sql = "SELECT COUNT(*) AS manager_count FROM managers WHERE LOWER(name) LIKE 'elliott%'"
+
+    class QueryConnection(sqlite3.Connection):
+        def execute(self, statement, parameters=(), /):
+            if statement == f"{sql} LIMIT 100":
+                with pytest.raises(sqlite3.OperationalError, match="readonly database"):
+                    super().execute("INSERT INTO managers (name) VALUES ('Test manager')")
+            return super().execute(statement, parameters)
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT)")
+    conn.executemany("INSERT INTO managers (name) VALUES (?)", [("Elliott",), ("Other",)])
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(
+        chat_api_module, "connect_db", lambda: sqlite3.connect(db_path, factory=QueryConnection)
+    )
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(client=RunnableLambda(lambda _: sql)),
+    )
+
+    response = asyncio.run(
+        _request("POST", "/api/chat/query", params={"question": "How many Elliott managers are there?"})
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["sql"] == f"{sql} LIMIT 100"
+    assert body["answer"].splitlines()[-1] == "1"
+    assert "manager_count" in body["answer"]
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute("SELECT source FROM api_usage").fetchall() == [("langchain",)]
+        assert conn.execute("SELECT COUNT(*) FROM managers").fetchone() == (2,)
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_chat_real_campaign_chain_preserves_citations_and_missing_snapshot(
     tmp_path, monkeypatch, missing

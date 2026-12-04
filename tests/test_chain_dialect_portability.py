@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any
 
 from langchain_core.runnables import RunnableLambda
 
 from chains.filing_summary import FilingSummaryChain
 from chains.holdings_analysis import HoldingsAnalysisChain
+from chains.nl_query import NLQueryChain
 from llm.cost_tracking import record_provider_invocation
 from tests._pg_fakes import StrictPostgresConn
 from tools.langchain_client import ClientInfo
@@ -105,3 +108,53 @@ def test_holdings_analysis_usage_log_uses_sqlite_schema_and_placeholders() -> No
         "SELECT source, endpoint, status, bytes, cost_usd FROM api_usage"
     ).fetchall()
     assert rows == [("langchain", "test-provider/test-model", 200, -1, None)]
+
+
+def test_nl_query_postgres_scopes_read_only_to_generated_sql() -> None:
+    sql = (
+        "SELECT DATE_TRUNC('MONTH', filed_date) AS month, COUNT(*) AS filing_count "
+        "FROM filings WHERE type ILIKE '13f%' GROUP BY 1"
+    )
+
+    class QueryConnection(StrictPostgresConn):
+        in_query_scope = False
+        query_read_only = False
+
+        @contextmanager
+        def transaction(self, *, force_rollback: bool):
+            assert force_rollback
+            self.in_query_scope = True
+            try:
+                yield
+            finally:
+                self.in_query_scope = False
+                self.query_read_only = False
+
+        def execute(self, statement: str, params: Any = None) -> Any:
+            super().execute(statement, params)
+            if statement == "SET LOCAL transaction_read_only TO on":
+                assert self.in_query_scope
+                self.query_read_only = True
+            elif statement.startswith("INSERT INTO api_usage"):
+                assert not self.in_query_scope
+            elif statement.startswith("SELECT DATE_TRUNC"):
+                assert self.query_read_only
+                return SimpleNamespace(
+                    description=[("month",), ("filing_count",)],
+                    fetchall=lambda: [("2026-03-01", 2)],
+                )
+            return None
+
+    conn = QueryConnection()
+    result = NLQueryChain(llm=lambda _prompt: sql, db_conn=conn).run("Count 13F filings by month")
+
+    assert result["results"] == [{"month": "2026-03-01", "filing_count": 2}]
+    assert result["sql"].endswith("LIMIT 100")
+    assert any(statement.startswith("INSERT INTO api_usage") for statement in conn.statements)
+    assert conn.statements[-3:] == [
+        "SET LOCAL transaction_read_only TO on",
+        "SET LOCAL statement_timeout TO 10000",
+        result["sql"],
+    ]
+    assert not conn.query_read_only
+    assert not conn.committed and not conn.closed

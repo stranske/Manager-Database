@@ -87,14 +87,49 @@ def test_normalize_sql_supports_postgres_dialect():
     )
 
 
-def test_validate_sql_rejects_tableless_system_calls(sqlite_conn: sqlite3.Connection):
+def test_validate_sql_requires_an_application_table(sqlite_conn: sqlite3.Connection):
     chain = NLQueryChain(db_conn=sqlite_conn)
 
-    is_valid, error = chain._validate_sql("SELECT pg_sleep(20)")
+    is_valid, error = chain._validate_sql("SELECT 1")
 
     assert is_valid is False
     assert error is not None
     assert "known application table" in error
+
+
+@pytest.mark.parametrize(
+    "dialect,sql",
+    [
+        ("sqlite", "SELECT READFILE(NULL) FROM managers"),
+        ("sqlite", "SELECT LOAD_EXTENSION(NULL) FROM managers"),
+        ("sqlite", "SELECT name FROM managers ORDER BY ABS(RANDOM())"),
+        ("sqlite", "WITH m AS (SELECT sqlite_version() FROM managers) SELECT * FROM m"),
+        ("postgres", "SELECT name FROM managers WHERE CURRENT_SETTING('TimeZone') IS NOT NULL"),
+        ("postgres", "SELECT (SELECT NEXTVAL(NULL)) FROM managers"),
+        ("postgres", "SELECT CASE WHEN name IS NULL THEN PG_SLEEP(0) END FROM managers"),
+        ("postgres", 'SELECT "custom_function"(name) FROM managers'),
+        ("postgres", "SELECT app.LOWER(name) FROM managers"),
+    ],
+)
+def test_validate_sql_rejects_functions_outside_policy(sqlite_conn, dialect, sql):
+    chain = NLQueryChain(db_conn=sqlite_conn if dialect == "sqlite" else object())
+
+    valid, message = chain._validate_sql(sql)
+
+    assert valid is False
+    assert message is not None and "function" in message.lower()
+
+
+@pytest.mark.parametrize("query_only", [0, 1])
+def test_sqlite_read_only_state_restored_after_query_error(sqlite_conn, query_only):
+    sqlite_conn.execute(f"PRAGMA query_only = {query_only}")
+    chain = NLQueryChain(db_conn=sqlite_conn)
+
+    with pytest.raises(sqlite3.OperationalError, match="no such column"):
+        chain._execute_query("SELECT missing_column FROM managers")
+
+    assert sqlite_conn.execute("PRAGMA query_only").fetchone() == (query_only,)
+    assert sqlite_conn.in_transaction
 
 
 def test_validate_sql_still_allows_known_table_queries(sqlite_conn: sqlite3.Connection):
