@@ -20,7 +20,18 @@ def _normalize_as_of(as_of: date | datetime) -> datetime:
 
 
 def _as_of_literal(as_of: datetime) -> str:
-    return as_of.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _instant_compare_sql(
+    conn: Any, column: str, op: str, table_alias: str | None = None
+) -> tuple[str, str]:
+    """SQL fragment comparing a timestamp column to a bound parameter."""
+    col = f"{table_alias}.{column}" if table_alias else column
+    marker = get_placeholder(conn)
+    if is_sqlite(conn):
+        return f"julianday({col}) {op} julianday({marker})", marker
+    return f"{col} {op} {marker}", marker
 
 
 def period_authority_sort_key(
@@ -173,9 +184,12 @@ def holdings_as_of(
     )
     filing_params: list[Any] = [manager_id, as_of_day]
     if has_knowledge:
+        visible_cutoff, visible_marker = _instant_compare_sql(
+            conn, "knowledge_time", "<=", table_alias="h_visible"
+        )
         filing_sql += (
             " AND EXISTS (SELECT 1 FROM holdings h_visible "
-            f"WHERE h_visible.filing_id = f.filing_id AND h_visible.knowledge_time <= {marker})"
+            f"WHERE h_visible.filing_id = f.filing_id AND {visible_cutoff})"
         )
         filing_params.append(as_of_text)
     filing_rows = conn.execute(filing_sql, tuple(filing_params)).fetchall()
@@ -206,10 +220,12 @@ def holdings_as_of(
     where = [f"h.filing_id IN ({placeholders})"]
     params: list[Any] = list(selected_ids)
     if has_knowledge:
-        where.append(f"h.knowledge_time <= {marker}")
+        knowledge_cutoff, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
+        where.append(knowledge_cutoff)
         params.append(as_of_text)
     if has_superseded:
-        where.append(f"(h.superseded_at IS NULL OR h.superseded_at > {marker})")
+        superseded_cutoff, _ = _instant_compare_sql(conn, "superseded_at", ">", table_alias="h")
+        where.append(f"(h.superseded_at IS NULL OR {superseded_cutoff})")
         params.append(as_of_text)
 
     sql = (
