@@ -981,7 +981,9 @@ def test_direct_query_reads_aggregate_in_read_only_mode_and_records_usage(tmp_pa
     )
 
     response = asyncio.run(
-        _request("POST", "/api/chat/query", params={"question": "How many Elliott managers are there?"})
+        _request(
+            "POST", "/api/chat/query", params={"question": "How many Elliott managers are there?"}
+        )
     )
 
     assert response.status_code == 200, response.text

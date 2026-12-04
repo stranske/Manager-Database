@@ -120,6 +120,50 @@ def test_validate_sql_rejects_functions_outside_policy(sqlite_conn, dialect, sql
     assert message is not None and "function" in message.lower()
 
 
+@pytest.mark.parametrize(
+    "collation,comparison",
+    [("nocase", "'elliott'"), ('"BINARY"', "'Elliott'"), ("RTRIM", "'Elliott '")],
+)
+def test_run_executes_sqlite_builtin_collations(sqlite_conn, collation, comparison):
+    sql = f"SELECT name FROM managers WHERE name = {comparison} COLLATE {collation}"
+    chain = NLQueryChain(llm=lambda _prompt: sql, db_conn=sqlite_conn)
+
+    assert chain.run("Find Elliott")["results"] == [{"name": "Elliott"}]
+
+
+@pytest.mark.parametrize("dialect,collation", [("sqlite", "custom"), ("postgres", "NOCASE")])
+def test_validate_sql_rejects_collations_outside_policy(sqlite_conn, dialect, collation):
+    chain = NLQueryChain(db_conn=sqlite_conn if dialect == "sqlite" else object())
+
+    assert chain._validate_sql(f"SELECT name FROM managers ORDER BY name COLLATE {collation}") == (
+        False,
+        "Unsupported SQL function: COLLATE",
+    )
+
+
+@pytest.mark.parametrize(
+    "dialect,sql,expected",
+    [
+        ("sqlite", "SELECT CAST(name AS TEXT) FROM managers", (True, None)),
+        ("postgres", "SELECT CAST(name AS TEXT) FROM managers", (True, None)),
+        (
+            "postgres",
+            "SELECT CAST(name AS app.custom_type) FROM managers",
+            (False, "Unsupported SQL type conversion"),
+        ),
+        (
+            "postgres",
+            "SELECT name FROM managers WHERE manager_id OPERATOR(pg_catalog.=) 1",
+            (False, "Explicit SQL operators are not allowed"),
+        ),
+    ],
+)
+def test_validate_sql_checks_cast_types_and_explicit_operators(sqlite_conn, dialect, sql, expected):
+    chain = NLQueryChain(db_conn=sqlite_conn if dialect == "sqlite" else object())
+
+    assert chain._validate_sql(sql) == expected
+
+
 @pytest.mark.parametrize("query_only", [0, 1])
 def test_sqlite_read_only_state_restored_after_query_error(sqlite_conn, query_only):
     sqlite_conn.execute(f"PRAGMA query_only = {query_only}")

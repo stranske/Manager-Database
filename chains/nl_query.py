@@ -99,11 +99,21 @@ _SUPPORTED_QUERY_FUNCTIONS = frozenset(
 _DIALECT_QUERY_FUNCTIONS = {
     "sqlite": frozenset({exp.Date, exp.TimeToStr, exp.TsOrDsToTimestamp}),
     "postgres": frozenset(
-        {exp.Extract, exp.StrToDate, exp.StrToTime, exp.TimestampTrunc, exp.TimeToStr, exp.UnixToTime}
+        {
+            exp.Extract,
+            exp.StrToDate,
+            exp.StrToTime,
+            exp.TimestampTrunc,
+            exp.TimeToStr,
+            exp.UnixToTime,
+        }
     ),
 }
 # These SQLite built-ins can parse as Anonymous, including STRFTIME with modifiers.
-_SQLITE_NATIVE_DATE_FUNCTIONS = frozenset({"DATETIME", "JULIANDAY", "STRFTIME", "TIME", "UNIXEPOCH"})
+_SQLITE_NATIVE_DATE_FUNCTIONS = frozenset(
+    {"DATETIME", "JULIANDAY", "STRFTIME", "TIME", "UNIXEPOCH"}
+)
+_SQLITE_BUILTIN_COLLATIONS = frozenset({"BINARY", "NOCASE", "RTRIM"})
 _SUPPORTED_CAST_TYPES = frozenset(
     {
         exp.DataType.Type.BIGINT,
@@ -129,6 +139,13 @@ def _validate_query_function(node: exp.Func, dialect: str) -> None:
     # Qualified calls can resolve to application routines even with a built-in name.
     if isinstance(node.parent, (exp.Column, exp.Dot)):
         raise ValueError("Qualified SQL functions are not allowed")
+    if (
+        isinstance(node, exp.Collate)
+        and dialect == "sqlite"
+        and isinstance(node.expression, (exp.Identifier, exp.Var))
+        and node.expression.name.upper() in _SQLITE_BUILTIN_COLLATIONS
+    ):
+        return
     if type(node) in _SUPPORTED_QUERY_FUNCTIONS or type(node) in _DIALECT_QUERY_FUNCTIONS[dialect]:
         return
     if type(node) is exp.Anonymous:
