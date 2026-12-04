@@ -63,6 +63,8 @@ jobs:
           pytest tests/test_chain_postgres_integration.py tests/test_alert_postgres_integration.py -v
       - name: Run document manager migration association tests
         run: pytest tests/test_document_managers_migration.py -k document_association -v
+      - name: Run backtest acceptance against PostgreSQL
+        run: python -m pytest -q tests/test_backtest_flow.py tests/test_schema_postgres_bootstrap.py
 
   golden:
     name: Golden offline gate
