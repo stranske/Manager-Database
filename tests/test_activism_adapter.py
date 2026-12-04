@@ -180,6 +180,16 @@ async def test_reconstructed_activism_event_reuses_delivery_claims(
         assert conn.execute(
             "SELECT COUNT(*), COUNT(DISTINCT event_key) FROM alert_history"
         ).fetchone() == (1, 1)
+        from alerts.db import _delivery_event_key, rule_from_row
+
+        rule = rule_from_row(
+            conn.execute("""SELECT rule_id, name, description, event_type, condition_json, channels,
+                          enabled, manager_id, created_by, created_at, updated_at
+                   FROM alert_rules ORDER BY rule_id LIMIT 1""").fetchone()
+        )
+        fired = alert_models.FiredAlert(rule=rule, event=constructed[1], channels=rule.channels)
+        (stored_key,) = conn.execute("SELECT event_key FROM alert_history").fetchone()
+        assert _delivery_event_key(fired) == stored_key
         assert conn.execute(
             "SELECT channel, COUNT(*) FROM alert_delivery_attempts GROUP BY channel ORDER BY channel"
         ).fetchall() == [("email", 1), ("slack", 1)]
