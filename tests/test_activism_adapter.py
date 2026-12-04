@@ -334,6 +334,41 @@ async def test_refetch_activism_filing_does_not_create_events_or_send(activism_i
 
 
 @pytest.mark.asyncio
+async def test_activism_ingest_distinct_delivery_identities_per_domain_event(
+    monkeypatch, activism_ingest
+):
+    """Production dispatch at activism_flow must not collapse domain events to filing_id alone."""
+    import etl.activism_flow as activism_flow
+
+    db_path, _, attempts = activism_ingest
+    monkeypatch.setenv("ACTIVISM_THRESHOLDS", "5,10")
+    raw = Path("tests/data/sample_13d.txt").read_text().replace("5.1%", "11.0%")
+
+    async def download(_filing):
+        return raw
+
+    monkeypatch.setattr(activism_flow.edgar, "download", download)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("UPDATE alert_rules SET condition_json = '{}'")
+        conn.commit()
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    state = _read_ingest_state(db_path)
+    assert state["events"] == [
+        (1, "initial_stake", None),
+        (1, "threshold_crossing", 5.0),
+        (1, "threshold_crossing", 10.0),
+        (1, "group_formation", None),
+    ]
+    assert len(state["history"]) == 4
+    event_keys = [row[1] for row in state["history"]]
+    assert len(set(event_keys)) == 4
+    assert len({filing_id for filing_id, _, _ in state["events"]}) == 1
+    assert attempts == ["email", "slack"] * 4
+
+
+@pytest.mark.asyncio
 async def test_fetch_activism_filings_restart_skips_events_after_claim(
     monkeypatch, activism_ingest
 ):
