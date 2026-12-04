@@ -55,7 +55,7 @@ def test_uk_companies_house_parser_retained_cs01_pdf_snapshot_fixture():
     assert rows == [
         {
             "company_name": "Mersey Snapshot Trading Ltd",
-            "filing_date": "2024-03-22",
+            "filing_date": "2026-03-22",
             "filing_type": "confirmation_statement",
             "company_number": "NI654321",
             "errors": [],

@@ -1,15 +1,17 @@
-Retained parser regression input for Companies House CS01 (PDF).
+Source: Companies House public filing history, electronically filed CS01
+Confirmation Statement (CS01(ef)). Received 22 March 2026 for the statement
+dated 21 March 2026. Source PDF SHA-256:
+203de05b4334f485074b18d66c95e576237863c3b1346e7bd43cc53289610810
 
-Form type: CS01 Confirmation Statement (PDF text extracted via FlateDecode stream).
+Retained input: Page 1, with the original field labels, field placement,
+dates, and non-barcode graphics. The company name and number were replaced
+with Mersey Snapshot Trading Ltd and NI654321. The filing reference and
+barcode were removed, along with the later pages and original metadata.
 
-Source: Offline fixture retained under tests/fixtures/filing_snapshots/ for nightly
-parser regression. Layout follows label-on-one-line / value-on-next-line patterns
-seen on generated Companies House PDFs; it is not copied from a live filing download.
+The page text was converted from the source's embedded font encoding to
+standard PDF text in a FlateDecode stream. The snapshot exercises that
+redacted layout and encoding. The original embedded font encoding is
+outside this coverage.
 
-Redactions: Fictitious company name (Mersey Snapshot Trading Ltd), fictitious company
-number (NI654321), and registered office replaced with a redaction note. No signatures,
-credentials, or live filing URLs.
-
-Distinction: tests/test_uk_adapter.py builds minimal PDF bytes in test code
-(_make_pdf_bytes / _make_flate_pdf_bytes). This file is the retained on-disk snapshot
-read by tests/test_parser_snapshot_regression.py.
+The nightly regression reads this retained filing excerpt from disk.
+tests/test_uk_adapter.py also exercises minimal PDF bytes built in test code.

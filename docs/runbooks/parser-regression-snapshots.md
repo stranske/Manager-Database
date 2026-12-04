@@ -10,15 +10,16 @@ live EDGAR, Companies House, SEDAR, or other network calls.
   EDGAR 13F XML snapshot exercised nightly by
   `tests/test_parser_snapshot_regression.py::test_edgar_parser_retained_prior_snapshot_fixture`
   via `edgar.parse`.
-- `tests/fixtures/filing_snapshots/uk_companies_house_cs01_snapshot.pdf` is a
-  redacted Companies House CS01 PDF retained for parser regression, with
-  provenance in `uk_companies_house_cs01_snapshot.provenance.txt` (fictitious
-  company name and number; registered office redacted). The nightly test
+- `tests/fixtures/filing_snapshots/uk_companies_house_cs01_snapshot.pdf` retains
+  the first page of an electronically filed Companies House CS01 PDF.
+  `uk_companies_house_cs01_snapshot.provenance.txt` records the name and number
+  substitutions, the removed filing reference and barcode, and the conversion
+  from embedded font encoding to standard PDF text. The nightly test
   `test_uk_companies_house_parser_retained_cs01_pdf_snapshot_fixture` calls
   `uk.parse` on that file. This is separate from synthetic PDF bytes built in
   `tests/test_uk_adapter.py`.
-- HTML filing layouts and unsupported adapters (`adapters/canada.py`,
-  `adapters/mas.py`) have no retained snapshot corpus in this directory yet.
+- The corpus does not cover the original CS01 font encoding, AR01 PDFs, HTML
+  filing layouts, or unsupported adapters (`adapters/canada.py`, `adapters/mas.py`).
 - `.github/workflows/nightly.yml` runs `pytest -m nightly
   tests/test_parser_snapshot_regression.py -q` in the nightly lane.
 
