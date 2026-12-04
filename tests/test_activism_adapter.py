@@ -325,7 +325,12 @@ async def test_fetch_activism_filings_restart_skips_events_after_claim(
     restarted = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
 
     assert [row["filing_id"] for row in restarted] == [1]
-    assert _read_ingest_state(db_path) == before_restart
+    after_restart = _read_ingest_state(db_path)
+    assert after_restart == before_restart
+    # Recovery skips the whole filing (not just the first event); pending slack and two
+    # undispatched domain events stay locally unclaimed — external replay is unverified.
+    assert len(after_restart["history"]) == 1
+    assert after_restart["claims"] == [(alert_id, "email")]
     assert attempts == []
 
 
