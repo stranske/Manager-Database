@@ -162,6 +162,33 @@ def test_holdings_as_of_subsecond_knowledge_cutoff(tmp_path):
     assert visible[0]["cusip"] == "594918104"
 
 
+def test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff(
+    tmp_path, monkeypatch
+):
+    """#1994 deliberate break: second-resolution cutoffs hide holdings known within the same second."""
+
+    def truncate_as_of_literal(as_of: datetime) -> str:
+        return as_of.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    monkeypatch.setattr(point_in_time, "_as_of_literal", truncate_as_of_literal)
+
+    conn = _connect(tmp_path)
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (53, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-break-subsec')"
+    )
+    conn.execute(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, version) "
+        "VALUES (53, '594918104', 'MICROSOFT', 10, 50.0, 'hash', "
+        "'2026-05-01T10:30:00.500000Z', 1)"
+    )
+    conn.commit()
+
+    cutoff_exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+    assert point_in_time.holdings_as_of(conn, 1, cutoff_exact) == []
+
+
 def test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql(tmp_path):
     """#1994: 12:00+02:00 is the same instant as 10:00Z and must be visible at 10:30Z."""
     conn = _connect(tmp_path)
