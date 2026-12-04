@@ -200,7 +200,6 @@ async def test_reconstructed_activism_splits_history_when_occurred_at_in_deliver
     import alerts.db as alert_db
     import etl.activism_detection as activism_detection
     import etl.activism_flow as activism_flow
-
     from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
 
     monkeypatch.setattr(alert_db, "_delivery_event_key", pre_1998_activism_delivery_event_key)

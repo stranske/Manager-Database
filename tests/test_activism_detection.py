@@ -8,7 +8,6 @@ from pathlib import Path
 
 from alerts.db import _delivery_event_key
 from alerts.models import AlertRule, FiredAlert
-from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
 from etl.activism_detection import (
     ALERT_EVENT_TYPE,
     ActivismEvent,
@@ -20,6 +19,7 @@ from etl.activism_detection import (
     fire_alerts_for_event,
     insert_activism_events,
 )
+from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
 
 
 def _setup_db(db_path: Path) -> sqlite3.Connection:
