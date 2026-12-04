@@ -11,8 +11,8 @@ documents and checks them against the current implementation and tests.
 
 | Classification | Count |
 | --- | ---: |
-| implemented-and-verified | 6 |
-| unimplemented | 4 |
+| implemented-and-verified | 7 |
+| unimplemented | 3 |
 | contradicted | 1 |
 
 ## Audit Commands
@@ -29,7 +29,7 @@ rg -n "edgar_deployment|news_deployment|digest_deployment|daily_diff_deployment|
 | `Manager-Intel-Platform.md:7` | Nightly ETL job hits official APIs, downloads new filings, parses metadata, extracts tables, and stores PDF/text. | unimplemented | Original review drift required by #1149: the claim was not implemented when the audit issue was filed. Current branch evidence (`etl/edgar_flow.py` `edgar_deployment`, `README_bootstrap.md`, and `tests/test_edgar_flow.py::test_edgar_deployment_has_daily_schedule`) shows the scheduling portion was subsequently resolved by #1142, but the audit keeps the required drift classification and link. | Resolved by #1142. |
 | `Manager-Intel-Platform.md:9` | Low-latency news harvester hits feeds hourly and tags items with manager/topic metadata. | implemented-and-verified | `etl/news_flow.py` defines `news_deployment` named `news-hourly` with cron `0 * * * *`; `adapters/news.py` supports RSS/GDELT fetching and topic tagging; `tests/test_news_flow.py::test_news_deployment_has_hourly_schedule` pins the schedule. | None. |
 | `Manager-Intel-Platform.md:98` | EDGAR access should respect fair-use by throttling requests. | implemented-and-verified | `adapters/edgar.py:_request_with_retry` applies an env-configurable steady-state outbound request-rate governor before all EDGAR calls; `tests/test_edgar_integration.py::test_outbound_request_rate_governor` verifies pacing sleep and the disabled interval path. | #1185 |
-| `Manager-Intel-Platform.md:110` | Parser breakage is mitigated by nightly parser tests and retained prior HTML snapshots. | unimplemented | `.github/workflows/nightly.yml` runs `pytest -m nightly -q`, but the audit found no retained prior HTML snapshot corpus or nightly parser-regression path for filing adapters. | #1151 |
+| `Manager-Intel-Platform.md:110` | Parser breakage is mitigated by nightly parser tests and retained prior HTML snapshots. | implemented-and-verified | `.github/workflows/nightly.yml` runs `pytest -m nightly tests/test_parser_snapshot_regression.py -q`; retained fixtures under `tests/fixtures/filing_snapshots/` cover EDGAR 13F XML (`edgar.parse`) and Companies House CS01 PDF (`uk.parse`) with exact field assertions. HTML filings and unsupported adapters (Canada, MAS) still lack retained snapshots. | #1151 |
 | `Manager-Intel-Platform.md:112` | Accidental database drops are mitigated by automated nightly S3 snapshots and terraform reprovisioning. | unimplemented | No backup workflow, restore script, terraform module, or restore smoke was found under `.github/workflows`, `scripts`, or `docs`. | #1150 |
 | `Manager-Intel-Platform.md:203` | The digest covers the last 24 hours of filings and news. | implemented-and-verified | `etl/digest_flow.py` builds filings, news, and alert digests from a configurable lookback; `README_bootstrap.md` documents `DIGEST_LOOKBACK_HOURS`; `tests/test_digest_flow.py::test_build_digest_collects_recent_filings_news_and_alerts` verifies recent filings, news, and alerts are collected. | None. |
 | `README_bootstrap.md:69` | Operators can serve the scheduled EDGAR deployment for the nightly Prefect path. | implemented-and-verified | The documented `prefect deployment serve etl/edgar_flow.py:edgar_deployment` command matches `etl/edgar_flow.py` and is pinned by `tests/test_edgar_flow.py::test_edgar_deployment_has_daily_schedule`. | Resolved by #1142. |

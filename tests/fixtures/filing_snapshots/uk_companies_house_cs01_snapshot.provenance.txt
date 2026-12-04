@@ -1,0 +1,15 @@
+Retained parser regression input for Companies House CS01 (PDF).
+
+Form type: CS01 Confirmation Statement (PDF text extracted via FlateDecode stream).
+
+Source: Offline fixture retained under tests/fixtures/filing_snapshots/ for nightly
+parser regression. Layout follows label-on-one-line / value-on-next-line patterns
+seen on generated Companies House PDFs; it is not copied from a live filing download.
+
+Redactions: Fictitious company name (Mersey Snapshot Trading Ltd), fictitious company
+number (NI654321), and registered office replaced with a redaction note. No signatures,
+credentials, or live filing URLs.
+
+Distinction: tests/test_uk_adapter.py builds minimal PDF bytes in test code
+(_make_pdf_bytes / _make_flate_pdf_bytes). This file is the retained on-disk snapshot
+read by tests/test_parser_snapshot_regression.py.
