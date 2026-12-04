@@ -13,14 +13,10 @@ SNAPSHOT_DIR = Path(__file__).parent / "fixtures" / "filing_snapshots"
 def deny_network_access(monkeypatch):
     class DenyNetworkAsyncClient:
         def __init__(self, *args, **kwargs):
-            raise AssertionError(
-                "network access denied in parser snapshot regression tests"
-            )
+            raise AssertionError("network access denied in parser snapshot regression tests")
 
         async def __aenter__(self):
-            raise AssertionError(
-                "network access denied in parser snapshot regression tests"
-            )
+            raise AssertionError("network access denied in parser snapshot regression tests")
 
         async def __aexit__(self, exc_type, exc, tb):
             return False
