@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import http.server
+import json
 import socketserver
 import threading
 from collections.abc import Iterator
@@ -49,6 +50,15 @@ def test_wasm_demo_static_routes_serve_stlite_shell(tmp_path) -> None:
         status, bytes_body = _fetch_bytes(f"{base_url}/wasm_app.py")
         assert status == 200
         assert b"Offline stlite entrypoint" in bytes_body
+        status, manifest = _fetch_text(f"{base_url}/python-files.json")
+        assert status == 200
+        paths = json.loads(manifest)
+        assert {"wasm_app.py", "config.py", "utils/numeric.py"} <= set(paths)
+        assert len(paths) == len(set(paths))
+        for path in paths:
+            status, source = _fetch_text(f"{base_url}/{path}")
+            assert status == 200
+            compile(source, path, "exec")
 
 
 def test_wasm_demo_static_route_entrypoints_use_parent_base(tmp_path) -> None:
@@ -58,5 +68,6 @@ def test_wasm_demo_static_route_entrypoints_use_parent_base(tmp_path) -> None:
     for route in STATIC_ROUTE_PATHS:
         html = (web_dir / route / "index.html").read_text(encoding="utf-8")
         assert '<base href="../" />' in html
+        assert f'<meta name="demo-route" content="{route}" />' in html
         assert "./vendor/stlite/browser-" in html
         assert "/build/stlite.js" in html

@@ -87,16 +87,21 @@ def _render_result(result: SearchResult) -> None:
     st.divider()
 
 
-def main() -> None:
+def main(*, offline_lexical: bool = False) -> None:
     if not require_login():
         st.stop()
     st.header("Universal Search")
+    if offline_lexical:
+        st.caption("Searches the synthetic demo for matching text and identifiers.")
     q = st.text_input("Search managers, filings, holdings, news, and documents")
     limit = st.number_input("Result limit", min_value=1, max_value=100, value=20, step=1)
     if q:
         conn = connect_db()
         try:
-            results = universal_search(q, conn, int(limit))
+            if offline_lexical:
+                results = universal_search(q, conn, int(limit), sqlite_document_vectors=False)
+            else:
+                results = universal_search(q, conn, int(limit))
         finally:
             conn.close()
 

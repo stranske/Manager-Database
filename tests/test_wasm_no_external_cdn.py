@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from html.parser import HTMLParser
 from pathlib import Path
@@ -17,10 +19,10 @@ MODULE_IMPORT_URL = re.compile(
     re.IGNORECASE,
 )
 PYODIDE_URL = re.compile(
-    r"""pyodideUrl:\s*new URL\("(?P<url>[^"]+)"\s*,\s*window\.location\.href\)""",
+    r"""pyodideUrl:\s*assetUrl\("(?P<url>[^"]+)"\)""",
 )
 WHEEL_URL = re.compile(
-    r"""(?:stliteLib|streamlit):\s*new URL\("(?P<url>[^"']+)["']\s*,\s*window\.location\.href\)""",
+    r"""(?:stliteLib|streamlit):\s*assetUrl\("(?P<url>[^"]+)"\)""",
 )
 
 PYODIDE_CORE_FILES = (
@@ -125,8 +127,10 @@ def test_wasm_index_links_local_design_system_styles() -> None:
 def test_wasm_index_points_at_local_vendor_runtime() -> None:
     html = INDEX_HTML.read_text(encoding="utf-8")
 
+    assert "const assetBase = document.baseURI" in html
+    assert "new URL(path, assetBase)" in html
     pyodide_match = PYODIDE_URL.search(html)
-    assert pyodide_match is not None, "web/index.html must set pyodideUrl via new URL(...)"
+    assert pyodide_match is not None, "web/index.html must set pyodideUrl via assetUrl(...)"
     pyodide_path = pyodide_match.group("url")
     assert pyodide_path.startswith(
         "./vendor/"
@@ -164,3 +168,11 @@ def test_vendored_stlite_wheels_exist() -> None:
     for pattern in STLITE_WHEEL_GLOBS:
         wheel = _glob_one(STLITE_WHEELS, pattern)
         _assert_non_empty_file(wheel, label=f"stlite wheel {wheel.name}")
+
+
+def test_streamlit_extra_wheels_match_vendored_lock() -> None:
+    packages = json.loads((PYODIDE_VENDOR / "pyodide-lock.json").read_text())["packages"]
+    for name in ("blinker", "tenacity"):
+        record = packages[name]
+        wheel = PYODIDE_VENDOR / record["file_name"]
+        assert hashlib.sha256(wheel.read_bytes()).hexdigest() == record["sha256"]
