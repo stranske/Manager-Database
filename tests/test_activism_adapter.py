@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -9,6 +11,10 @@ import httpx
 import pytest
 
 import adapters.edgar as edgar
+import alerts.engine as alert_engine
+import alerts.integration as alert_integration
+import alerts.models as alert_models
+from alerts.channels import DeliveryResult, NotificationChannel
 from etl.logging_setup import reset_logging
 
 
@@ -42,7 +48,9 @@ def _seed_managers(db_path: Path) -> None:
     conn.close()
 
 
-def _seed_alert_rule(db_path: Path) -> None:
+def _seed_alert_rule(
+    db_path: Path, *, condition_json: str = "{}", channels: str = '["streamlit"]'
+) -> None:
     conn = sqlite3.connect(db_path)
     conn.execute("""CREATE TABLE IF NOT EXISTS alert_rules (
             rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,14 +79,350 @@ def _seed_alert_rule(db_path: Path) -> None:
         (
             "Activism Watch",
             "activism_event",
-            "{}",
-            '["streamlit"]',
+            condition_json,
+            channels,
             1,
             None,
         ),
     )
     conn.commit()
     conn.close()
+
+
+@pytest.fixture
+def activism_ingest(monkeypatch, tmp_path):
+    import etl.activism_flow as activism_flow
+
+    db_path = tmp_path / "activism.db"
+    _seed_managers(db_path)
+    _seed_alert_rule(
+        db_path,
+        condition_json='{"event_type":"initial_stake","time_window_hours":2}',
+        channels='["email","slack"]',
+    )
+    monkeypatch.setattr(activism_flow, "DB_PATH", str(db_path))
+    monkeypatch.setenv("ACTIVISM_THRESHOLDS", "5")
+    raw = Path("tests/data/sample_13d.txt").read_text()
+
+    async def list_filings(*args, **kwargs):
+        return [{"accession": "retained-filing", "filed": "2024-05-03", "form": "SC 13D"}]
+
+    async def download(filing):
+        return raw
+
+    monkeypatch.setattr(activism_flow.edgar, "list_new_filings", list_filings)
+    monkeypatch.setattr(activism_flow.edgar, "download", download)
+    monkeypatch.setattr(activism_flow.S3, "put_object", lambda **kwargs: None)
+
+    attempts: list[str] = []
+
+    class RecordingChannel(NotificationChannel):
+        def __init__(self, name: str):
+            self.channel_name = name
+
+        async def deliver(self, alert):
+            attempts.append(self.channel_name)
+            return DeliveryResult(channel=self.channel_name, success=True)
+
+    channels = {name: RecordingChannel(name) for name in ("email", "slack")}
+    monkeypatch.setattr(alert_integration, "build_configured_channels", lambda: channels)
+    return db_path, channels, attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite_alert_time", [False, True], ids=["retained-time", "new-time"])
+async def test_reconstructed_activism_event_reuses_delivery_claims(
+    monkeypatch, activism_ingest, rewrite_alert_time
+):
+    import etl.activism_detection as activism_detection
+    import etl.activism_flow as activism_flow
+
+    db_path, _, attempts = activism_ingest
+    start = datetime(2026, 1, 2, tzinfo=UTC)
+    current = start
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(alert_models, "datetime", Clock)
+    monkeypatch.setattr(alert_engine, "datetime", Clock)
+    monkeypatch.setattr(activism_detection, "datetime", Clock)
+    insert_events = activism_flow.insert_activism_events
+    dispatch = activism_flow.fire_alerts_for_event
+    constructed: list[alert_models.AlertEvent] = []
+
+    def repeat_retained_event(conn, events):
+        nonlocal current
+        persisted = insert_events(conn, events)
+        retained = next(event for event in persisted if event.event_type == "initial_stake")
+        yield retained
+        current = start + timedelta(hours=1)
+        yield retained
+
+    async def record_dispatch(conn, alert):
+        constructed.append(alert)
+        if rewrite_alert_time:
+            # Exercise key stability independently of the producer's retained timestamp.
+            alert = alert.model_copy(update={"occurred_at": current})
+        return await dispatch(conn, alert)
+
+    monkeypatch.setattr(activism_flow, "insert_activism_events", repeat_retained_event)
+    monkeypatch.setattr(activism_flow, "fire_alerts_for_event", record_dispatch)
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    assert len(constructed) == 2
+    assert constructed[0] is not constructed[1]
+    assert constructed[0].payload == constructed[1].payload
+    assert [alert.occurred_at for alert in constructed] == [start, start]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT event_key) FROM alert_history"
+        ).fetchone() == (1, 1)
+        from alerts.db import _delivery_event_key, rule_from_row
+
+        rule = rule_from_row(
+            conn.execute("""SELECT rule_id, name, description, event_type, condition_json, channels,
+                          enabled, manager_id, created_by, created_at, updated_at
+                   FROM alert_rules ORDER BY rule_id LIMIT 1""").fetchone()
+        )
+        fired = alert_models.FiredAlert(rule=rule, event=constructed[1], channels=rule.channels)
+        (stored_key,) = conn.execute("SELECT event_key FROM alert_history").fetchone()
+        assert _delivery_event_key(fired) == stored_key
+        assert conn.execute(
+            "SELECT channel, COUNT(*) FROM alert_delivery_attempts GROUP BY channel ORDER BY channel"
+        ).fetchall() == [("email", 1), ("slack", 1)]
+        retained_time = conn.execute(
+            "SELECT detected_at FROM activism_events WHERE event_type = 'initial_stake'"
+        ).fetchone()[0]
+        assert datetime.fromisoformat(retained_time).replace(tzinfo=UTC) == start
+        current = start + timedelta(hours=3)
+        assert alert_engine.AlertEngine(conn).evaluate(constructed[1]) == []
+    assert attempts == ["email", "slack"]
+
+
+@pytest.mark.asyncio
+async def test_reconstructed_activism_splits_history_when_occurred_at_in_delivery_key(
+    monkeypatch, activism_ingest
+):
+    """Falsification: pre-#1998 ``_delivery_event_key`` duplicates SQLite history on replay clocks."""
+    import alerts.db as alert_db
+    import etl.activism_detection as activism_detection
+    import etl.activism_flow as activism_flow
+    from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
+
+    monkeypatch.setattr(alert_db, "_delivery_event_key", pre_1998_activism_delivery_event_key)
+
+    db_path, _, attempts = activism_ingest
+    start = datetime(2026, 1, 2, tzinfo=UTC)
+    current = start
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(alert_models, "datetime", Clock)
+    monkeypatch.setattr(alert_engine, "datetime", Clock)
+    monkeypatch.setattr(activism_detection, "datetime", Clock)
+    insert_events = activism_flow.insert_activism_events
+    dispatch = activism_flow.fire_alerts_for_event
+
+    def repeat_retained_event(conn, events):
+        nonlocal current
+        persisted = insert_events(conn, events)
+        retained = next(event for event in persisted if event.event_type == "initial_stake")
+        yield retained
+        current = start + timedelta(hours=1)
+        yield retained
+
+    async def record_dispatch(conn, alert):
+        alert = alert.model_copy(update={"occurred_at": current})
+        return await dispatch(conn, alert)
+
+    monkeypatch.setattr(activism_flow, "insert_activism_events", repeat_retained_event)
+    monkeypatch.setattr(activism_flow, "fire_alerts_for_event", record_dispatch)
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT event_key) FROM alert_history"
+        ).fetchone() == (2, 2)
+        assert conn.execute(
+            "SELECT channel, COUNT(*) FROM alert_delivery_attempts GROUP BY channel ORDER BY channel"
+        ).fetchall() == [("email", 2), ("slack", 2)]
+    assert attempts == ["email", "slack", "email", "slack"]
+
+
+def test_production_activism_delivery_event_key_ignores_replay_occurred_at():
+    """Guards the production ``alerts.db._delivery_event_key`` activism branch."""
+    from alerts.db import _delivery_event_key
+    from alerts.models import AlertEvent, AlertRule, FiredAlert
+    from etl.activism_detection import ALERT_EVENT_TYPE
+    from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
+
+    anchor = datetime(2026, 1, 2, tzinfo=UTC)
+    rule = AlertRule(
+        rule_id=1,
+        name="Activism Watch",
+        event_type=ALERT_EVENT_TYPE,
+        channels=["email"],
+        created_at=anchor,
+        updated_at=anchor,
+    )
+    payload = {
+        "filing_id": 42,
+        "event_type": "initial_stake",
+        "threshold_crossed": None,
+        "subject_company": "Example Co",
+    }
+    evening = anchor + timedelta(hours=1)
+    fired_morning = FiredAlert(
+        rule=rule,
+        event=AlertEvent(
+            event_type=ALERT_EVENT_TYPE,
+            manager_id=1,
+            payload=payload,
+            occurred_at=anchor,
+        ),
+        channels=["email"],
+    )
+    fired_evening = fired_morning.model_copy(
+        update={"event": fired_morning.event.model_copy(update={"occurred_at": evening})}
+    )
+
+    production_keys = [_delivery_event_key(fired) for fired in (fired_morning, fired_evening)]
+    assert production_keys[0] == production_keys[1]
+
+    broken_keys = [
+        pre_1998_activism_delivery_event_key(fired) for fired in (fired_morning, fired_evening)
+    ]
+    assert broken_keys[0] != broken_keys[1]
+
+
+def _read_ingest_state(db_path: Path) -> dict[str, list[tuple]]:
+    with closing(sqlite3.connect(db_path)) as conn:
+        return {
+            "filings": conn.execute(
+                "SELECT filing_id, subject_cusip, filed_date FROM activism_filings ORDER BY filing_id"
+            ).fetchall(),
+            "events": conn.execute(
+                "SELECT filing_id, event_type, threshold_crossed FROM activism_events ORDER BY event_id"
+            ).fetchall(),
+            "history": conn.execute(
+                "SELECT alert_id, event_key, delivered_channels, delivery_errors "
+                "FROM alert_history ORDER BY alert_id"
+            ).fetchall(),
+            "claims": conn.execute(
+                "SELECT alert_id, channel FROM alert_delivery_attempts ORDER BY alert_id, channel"
+            ).fetchall(),
+        }
+
+
+@pytest.mark.asyncio
+async def test_refetch_activism_filing_does_not_create_events_or_send(activism_ingest):
+    import etl.activism_flow as activism_flow
+
+    db_path, _, attempts = activism_ingest
+    first_fetch = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    before_refetch = _read_ingest_state(db_path)
+    assert len(before_refetch["filings"]) == 1
+    assert len(before_refetch["events"]) == 3
+    assert len(before_refetch["history"]) == 1
+    assert before_refetch["claims"] == [(1, "email"), (1, "slack")]
+    history_key = before_refetch["history"][0][1]
+    assert attempts == ["email", "slack"]
+
+    refetch = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    assert refetch == first_fetch
+    after_refetch = _read_ingest_state(db_path)
+    assert after_refetch == before_refetch
+    assert after_refetch["history"][0][1] == history_key
+    assert attempts == ["email", "slack"]
+
+
+@pytest.mark.asyncio
+async def test_activism_ingest_distinct_delivery_identities_per_domain_event(
+    monkeypatch, activism_ingest
+):
+    """Production dispatch at activism_flow must not collapse domain events to filing_id alone."""
+    import etl.activism_flow as activism_flow
+
+    db_path, _, attempts = activism_ingest
+    monkeypatch.setenv("ACTIVISM_THRESHOLDS", "5,10")
+    raw = Path("tests/data/sample_13d.txt").read_text().replace("5.1%", "11.0%")
+
+    async def download(_filing):
+        return raw
+
+    monkeypatch.setattr(activism_flow.edgar, "download", download)
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("UPDATE alert_rules SET condition_json = '{}'")
+        conn.commit()
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    state = _read_ingest_state(db_path)
+    assert state["events"] == [
+        (1, "initial_stake", None),
+        (1, "threshold_crossing", 5.0),
+        (1, "threshold_crossing", 10.0),
+        (1, "group_formation", None),
+    ]
+    assert len(state["history"]) == 4
+    event_keys = [row[1] for row in state["history"]]
+    assert len(set(event_keys)) == 4
+    assert len({filing_id for filing_id, _, _ in state["events"]}) == 1
+    assert attempts == ["email", "slack"] * 4
+
+
+@pytest.mark.asyncio
+async def test_fetch_activism_filings_restart_skips_events_after_claim(
+    monkeypatch, activism_ingest
+):
+    import etl.activism_flow as activism_flow
+
+    db_path, channels, attempts = activism_ingest
+
+    async def interrupt_before_delivery(alert):
+        raise RuntimeError("interrupted after the email claim")
+
+    with monkeypatch.context() as interrupted:
+        # Closing this connection models the interrupted process's connection teardown.
+        with closing(activism_flow.connect_db(str(db_path))) as conn:
+            # Match every event so later events would produce history if replayed.
+            with conn:
+                conn.execute("UPDATE alert_rules SET condition_json = '{}'")
+            interrupted.setattr(activism_flow, "connect_db", lambda path: conn)
+            interrupted.setattr(channels["email"], "deliver", interrupt_before_delivery)
+            with pytest.raises(RuntimeError, match="interrupted after the email claim"):
+                await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    before_restart = _read_ingest_state(db_path)
+    assert before_restart["filings"] == [(1, "037833100", "2024-05-03")]
+    assert before_restart["events"] == [
+        (1, "initial_stake", None),
+        (1, "threshold_crossing", 5.0),
+        (1, "group_formation", None),
+    ]
+    [(alert_id, event_key, delivered, errors)] = before_restart["history"]
+    assert event_key
+    assert (delivered, errors) == ("[]", None)
+    assert before_restart["claims"] == [(alert_id, "email")]
+    assert attempts == []
+
+    restarted = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    assert [row["filing_id"] for row in restarted] == [1]
+    after_restart = _read_ingest_state(db_path)
+    assert after_restart == before_restart
+    # Recovery skips the whole filing (not just the first event); pending slack and two
+    # undispatched domain events stay locally unclaimed — external replay is unverified.
+    assert len(after_restart["history"]) == 1
+    assert after_restart["claims"] == [(alert_id, "email")]
+    assert attempts == []
 
 
 @pytest.mark.asyncio
