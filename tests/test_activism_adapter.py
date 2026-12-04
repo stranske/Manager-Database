@@ -274,12 +274,16 @@ async def test_refetch_activism_filing_does_not_create_events_or_send(activism_i
     assert len(before_refetch["filings"]) == 1
     assert len(before_refetch["events"]) == 3
     assert len(before_refetch["history"]) == 1
+    assert before_refetch["claims"] == [(1, "email"), (1, "slack")]
+    history_key = before_refetch["history"][0][1]
     assert attempts == ["email", "slack"]
 
     refetch = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
 
     assert refetch == first_fetch
-    assert _read_ingest_state(db_path) == before_refetch
+    after_refetch = _read_ingest_state(db_path)
+    assert after_refetch == before_refetch
+    assert after_refetch["history"][0][1] == history_key
     assert attempts == ["email", "slack"]
 
 
