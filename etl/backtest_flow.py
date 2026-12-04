@@ -1,8 +1,8 @@
 """Signal-alpha backtest harness over point-in-time holdings (#1464 / design #1401).
 
 Replays a strategy against ``holdings_as_of`` snapshots, enters each selected
-position after a disclosure lag, and reports return / annualized / Sharpe /
-hit-rate against a benchmark. Results land in ``backtest_runs`` and
+position after a disclosure lag, and reports return, risk, turnover and price
+coverage. Results land in ``backtest_runs`` and
 ``backtest_results``.
 
 INTERNAL USE ONLY: prices come from a free provider under the #1464 owner
@@ -18,6 +18,7 @@ import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from statistics import stdev
 from typing import Any
 
 from adapters.base import get_placeholder, get_table_columns
@@ -33,6 +34,13 @@ DEFAULT_HOLDING_PERIOD_DAYS = 91
 DEFAULT_TOP_N = 10
 DEFAULT_BENCHMARK = "SPY"
 PERIODS_PER_YEAR = 4.0
+RUN_METRIC_COLUMNS = (
+    "average_position_return",
+    "volatility",
+    "max_drawdown",
+    "turnover",
+    "coverage_rate",
+)
 
 
 def _is_missing_postgres_table_error(exc: Exception) -> bool:
@@ -66,6 +74,11 @@ def ensure_backtest_tables(conn: Any) -> None:
                 hit_rate REAL,
                 benchmark_total_return REAL,
                 excess_return REAL,
+                average_position_return REAL,
+                volatility REAL,
+                max_drawdown REAL,
+                turnover REAL,
+                coverage_rate REAL,
                 params_json TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )""")
@@ -92,6 +105,16 @@ def ensure_backtest_tables(conn: Any) -> None:
                 applied_cutoff TIMESTAMP
             )""")
         # CREATE TABLE does not evolve databases created by earlier harness versions.
+        run_columns = get_table_columns(conn, "backtest_runs")
+        for name in RUN_METRIC_COLUMNS:
+            if name in run_columns:
+                continue
+            try:
+                conn.execute(f"ALTER TABLE backtest_runs ADD COLUMN {name} REAL")
+            except sqlite3.OperationalError as exc:
+                # A concurrent writer may have added this column since introspection.
+                if not str(exc).startswith("duplicate column name:"):
+                    raise
         columns = get_table_columns(conn, "backtest_results")
         for name, column_type in (
             ("source_filing_id", "INTEGER"),
@@ -164,6 +187,11 @@ class BacktestReport:
     benchmark_total_return: float | None = None
     excess_return: float | None = None
     run_id: int | None = None
+    average_position_return: float | None = None
+    volatility: float | None = None
+    max_drawdown: float | None = None
+    turnover: float | None = None
+    coverage_rate: float | None = None
 
     @property
     def filled(self) -> list[Position]:
@@ -422,17 +450,27 @@ def derive_decision_dates(
     return [d for d in dates if d is not None]
 
 
-def _sharpe(returns: Sequence[float], *, risk_free_period: float = 0.0) -> float | None:
-    """Annualized Sharpe from per-period returns using the sample standard deviation."""
+def _annualized_risk(returns: Sequence[float]) -> tuple[float | None, float | None]:
+    """Return annualized volatility and Sharpe using the same sample deviation."""
     if len(returns) < 2:
+        return None, None
+    deviation = stdev(returns)
+    annualization = math.sqrt(PERIODS_PER_YEAR)
+    mean = sum(returns) / len(returns)
+    sharpe = (mean / deviation) * annualization if deviation else None
+    return deviation * annualization, sharpe
+
+
+def _max_drawdown(returns: Sequence[float]) -> float | None:
+    if not returns:
         return None
-    excess = [r - risk_free_period for r in returns]
-    mean = sum(excess) / len(excess)
-    variance = sum((value - mean) ** 2 for value in excess) / (len(excess) - 1)
-    stdev = math.sqrt(variance)
-    if stdev == 0:
-        return None
-    return (mean / stdev) * math.sqrt(PERIODS_PER_YEAR)
+    equity = peak = 1.0
+    drawdown = 0.0
+    for value in returns:
+        equity *= 1.0 + value
+        peak = max(peak, equity)
+        drawdown = max(drawdown, 1.0 - equity / peak)
+    return drawdown
 
 
 def _compound(returns: Sequence[float]) -> float | None:
@@ -471,8 +509,8 @@ def run_backtest(
     """Replay ``strategy`` over point-in-time holdings and report performance.
 
     Only holdings knowable at each decision date are eligible. A position whose
-    entry or exit price is unavailable is recorded as skipped and excluded from the
-    metrics rather than aborting the run.
+    entry or exit price is unavailable is recorded as skipped and contributes to
+    the coverage denominator.
     """
     report = BacktestReport(
         strategy=strategy,
@@ -488,6 +526,9 @@ def run_backtest(
 
     period_returns: list[float] = []
     benchmark_returns: list[float] = []
+    position_returns: list[float] = []
+    turnover_changes: list[float] = []
+    prior_priced_tickers: set[str] = set()
     prior_date: date | None = None
 
     for decision_date in dates:
@@ -500,7 +541,7 @@ def run_backtest(
         exit_date = entry_date + timedelta(days=max(1, int(holding_period_days)))
         benchmark_return = _benchmark_return(price_adapter, benchmark_ticker, entry_date, exit_date)
 
-        realized: list[float] = []
+        realized: dict[str, float] = {}
         for row in selected:
             position = _price_position(
                 row,
@@ -511,8 +552,20 @@ def run_backtest(
                 benchmark_return=benchmark_return,
             )
             report.positions.append(position)
-            if position.position_return is not None:
-                realized.append(position.position_return)
+            if position.ticker is not None and position.position_return is not None:
+                realized[position.ticker] = position.position_return
+
+        if realized:
+            position_returns.extend(realized.values())
+            priced_tickers = set(realized)
+            if prior_priced_tickers:
+                # One-way turnover is one minus the shared weight. A common
+                # ticker contributes the smaller of its two equal weights.
+                shared_weight = len(priced_tickers & prior_priced_tickers) / max(
+                    len(priced_tickers), len(prior_priced_tickers)
+                )
+                turnover_changes.append(1.0 - shared_weight)
+            prior_priced_tickers = priced_tickers
 
         # Excess return is meaningful only when the portfolio and benchmark
         # compound over the identical decision periods. Keep the individual
@@ -520,22 +573,27 @@ def run_backtest(
         # aggregate comparison metrics.
         if not realized or benchmark_return is None:
             continue
-        period_returns.append(sum(realized) / len(realized))
+        period_returns.append(sum(realized.values()) / len(realized))
         benchmark_returns.append(benchmark_return)
 
     report.periods = len(period_returns)
     report.period_returns = period_returns
     report.total_return = _compound(period_returns)
     report.annualized_return = _annualize(report.total_return, report.periods)
-    report.sharpe = _sharpe(period_returns)
+    report.volatility, report.sharpe = _annualized_risk(period_returns)
+    report.max_drawdown = _max_drawdown(period_returns)
     report.benchmark_total_return = _compound(benchmark_returns) if benchmark_returns else None
     if report.total_return is not None and report.benchmark_total_return is not None:
         report.excess_return = report.total_return - report.benchmark_total_return
 
-    filled = report.filled
-    if filled:
-        wins = sum(1 for p in filled if (p.position_return or 0.0) > 0)
-        report.hit_rate = wins / len(filled)
+    if position_returns:
+        wins = sum(1 for value in position_returns if value > 0)
+        report.hit_rate = wins / len(position_returns)
+        report.average_position_return = sum(position_returns) / len(position_returns)
+    if turnover_changes:
+        report.turnover = sum(turnover_changes) / len(turnover_changes)
+    if report.positions:
+        report.coverage_rate = len(position_returns) / len(report.positions)
 
     if persist:
         report.run_id = persist_backtest(
@@ -644,7 +702,8 @@ def persist_backtest(
     columns = (
         "strategy, manager_id, start_date, end_date, entry_lag_days, holding_period_days, "
         "benchmark_ticker, price_source, periods, positions, positions_skipped, total_return, "
-        "annualized_return, sharpe, hit_rate, benchmark_total_return, excess_return, params_json"
+        "annualized_return, sharpe, hit_rate, benchmark_total_return, excess_return, params_json, "
+        + ", ".join(RUN_METRIC_COLUMNS)
     )
     values = (
         report.strategy,
@@ -665,6 +724,7 @@ def persist_backtest(
         report.benchmark_total_return,
         report.excess_return,
         params_json,
+        *(getattr(report, name) for name in RUN_METRIC_COLUMNS),
     )
     placeholders = ", ".join([ph] * len(values))
     insert_sql = f"INSERT INTO backtest_runs({columns}) VALUES ({placeholders})"
@@ -733,7 +793,8 @@ def query_backtest_runs(
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     """Read-only accessor for stored run metrics (internal reporting surface)."""
-    if not get_table_columns(conn, "backtest_runs"):
+    run_columns = get_table_columns(conn, "backtest_runs")
+    if not run_columns:
         return []
     ph = get_placeholder(conn)
     where: list[str] = []
@@ -746,10 +807,22 @@ def query_backtest_runs(
         params.append(manager_id)
     where_sql = (" WHERE " + " AND ".join(where)) if where else ""
     params.append(max(1, int(limit)))
+    # The read-only report also works against databases that predate the new columns.
+    metric_sql = ", ".join(
+        name if name in run_columns else f"NULL AS {name}" for name in RUN_METRIC_COLUMNS
+    )
+    cutoff_sql = "NULL"
+    if "applied_cutoff" in get_table_columns(conn, "backtest_results"):
+        cutoff_sql = (
+            "(SELECT MAX(applied_cutoff) FROM backtest_results "
+            "WHERE backtest_results.run_id = backtest_runs.run_id)"
+        )
     rows = conn.execute(
         "SELECT run_id, strategy, manager_id, start_date, end_date, periods, positions, "
         "positions_skipped, total_return, annualized_return, sharpe, hit_rate, "
-        "benchmark_total_return, excess_return, created_at "
+        "benchmark_total_return, excess_return, created_at, strategy AS strategy_id, "
+        "entry_lag_days AS disclosure_lag_days, price_source, benchmark_ticker AS benchmark, "
+        f"{cutoff_sql} AS as_of_cutoff, {metric_sql} "
         f"FROM backtest_runs{where_sql} ORDER BY run_id DESC LIMIT {ph}",
         tuple(params),
     ).fetchall()
@@ -769,5 +842,11 @@ def query_backtest_runs(
         "benchmark_total_return",
         "excess_return",
         "created_at",
+        "strategy_id",
+        "disclosure_lag_days",
+        "price_source",
+        "benchmark",
+        "as_of_cutoff",
+        *RUN_METRIC_COLUMNS,
     )
     return [dict(zip(keys, row, strict=False)) for row in rows]

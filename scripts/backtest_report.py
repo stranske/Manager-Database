@@ -43,6 +43,7 @@ def render_rows(rows: list[dict[str, Any]]) -> str:
     header = (
         f"{'run':>5}  {'strategy':<26} {'mgr':>5} {'periods':>7} {'pos':>5} "
         f"{'skip':>5} {'total':>9} {'annual':>9} {'sharpe':>7} {'hit':>7} {'excess':>9}"
+        f" {'avg pos':>9} {'volatility':>10} {'max drawdown':>12} {'turnover':>9} {'coverage':>9}"
     )
     lines = [header, "-" * len(header)]
     for row in rows:
@@ -54,7 +55,12 @@ def render_rows(rows: list[dict[str, Any]]) -> str:
             f"{_format_pct(row['annualized_return']):>9} "
             f"{_format_ratio(row['sharpe']):>7} "
             f"{_format_pct(row['hit_rate']):>7} "
-            f"{_format_pct(row['excess_return']):>9}"
+            f"{_format_pct(row['excess_return']):>9} "
+            f"{_format_pct(row['average_position_return']):>9} "
+            f"{_format_pct(row['volatility']):>10} "
+            f"{_format_pct(row['max_drawdown']):>12} "
+            f"{_format_pct(row['turnover']):>9} "
+            f"{_format_pct(row['coverage_rate']):>9}"
         )
     return "\n".join(lines)
 

@@ -312,6 +312,11 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     hit_rate double precision,
     benchmark_total_return double precision,
     excess_return double precision,
+    average_position_return double precision,
+    volatility double precision,
+    max_drawdown double precision,
+    turnover double precision,
+    coverage_rate double precision,
     params_json text,
     created_at timestamptz DEFAULT CURRENT_TIMESTAMP
 );

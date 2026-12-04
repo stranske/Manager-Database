@@ -124,9 +124,33 @@ The harness should emit these first-slice metrics:
 - coverage rate for missing price data;
 - attribution by manager, signal bucket, and holding period.
 
+Average position return is the arithmetic mean across filled selections from
+entry (decision date plus disclosure lag) to exit (entry plus the configured
+holding period). Coverage is the number of filled selections divided by all
+selections after the strategy's eligibility and top-N filters, including
+unresolved tickers and selections missing an entry or exit price. Both measures
+are independent of benchmark coverage. A run with no selections has unknown
+coverage.
+
+Volatility is the sample standard deviation of the equal-weight portfolio
+returns in benchmark-matched periods, annualized by `sqrt(PERIODS_PER_YEAR)`
+with four periods per year. It needs at least two matched returns. Maximum
+drawdown is the largest percentage loss from a prior peak in the compounded
+matched-period equity series, starting at 1.0. It is measured at period
+boundaries and needs at least one matched return.
+
+Turnover averages the one-way changes between successive nonempty priced
+portfolios, using equal weights at formation. Each change is half the sum of
+absolute weight differences across the two portfolios, including entries and
+exits. It excludes initial funding and final liquidation, skips decisions with
+no filled positions, and needs at least two priced portfolios. Undefined
+metrics are stored as null.
+
 Every metric row should include `strategy_id`, `run_id`, `as_of_cutoff`,
 `disclosure_lag_days`, `price_source`, and `benchmark` so results are
-reproducible and comparable across runs.
+reproducible and comparable across runs. The run summary's `as_of_cutoff` is
+the latest recorded selection cutoff, including skipped selections. It is null
+when no selection cutoff was recorded.
 
 ## Data Model Sketch
 
