@@ -245,6 +245,52 @@ async def test_reconstructed_activism_splits_history_when_occurred_at_in_deliver
     assert attempts == ["email", "slack", "email", "slack"]
 
 
+def test_production_activism_delivery_event_key_ignores_replay_occurred_at():
+    """Guards the production ``alerts.db._delivery_event_key`` activism branch."""
+    from alerts.db import _delivery_event_key
+    from alerts.models import AlertEvent, AlertRule, FiredAlert
+    from etl.activism_detection import ALERT_EVENT_TYPE
+    from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
+
+    anchor = datetime(2026, 1, 2, tzinfo=UTC)
+    rule = AlertRule(
+        rule_id=1,
+        name="Activism Watch",
+        event_type=ALERT_EVENT_TYPE,
+        channels=["email"],
+        created_at=anchor,
+        updated_at=anchor,
+    )
+    payload = {
+        "filing_id": 42,
+        "event_type": "initial_stake",
+        "threshold_crossed": None,
+        "subject_company": "Example Co",
+    }
+    evening = anchor + timedelta(hours=1)
+    fired_morning = FiredAlert(
+        rule=rule,
+        event=AlertEvent(
+            event_type=ALERT_EVENT_TYPE,
+            manager_id=1,
+            payload=payload,
+            occurred_at=anchor,
+        ),
+        channels=["email"],
+    )
+    fired_evening = fired_morning.model_copy(
+        update={"event": fired_morning.event.model_copy(update={"occurred_at": evening})}
+    )
+
+    production_keys = [_delivery_event_key(fired) for fired in (fired_morning, fired_evening)]
+    assert production_keys[0] == production_keys[1]
+
+    broken_keys = [
+        pre_1998_activism_delivery_event_key(fired) for fired in (fired_morning, fired_evening)
+    ]
+    assert broken_keys[0] != broken_keys[1]
+
+
 def _read_ingest_state(db_path: Path) -> dict[str, list[tuple]]:
     with closing(sqlite3.connect(db_path)) as conn:
         return {
