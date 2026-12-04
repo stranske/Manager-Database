@@ -14,7 +14,7 @@ from alembic.config import Config
 
 from adapters.prices import PriceAdapter, fetch_yfinance_prices
 from alembic import command
-from etl import backtest_flow
+from etl import backtest_flow, point_in_time
 from etl.backtest_flow import (
     BacktestReport,
     Position,
@@ -22,6 +22,8 @@ from etl.backtest_flow import (
     persist_backtest,
     run_backtest,
     select_new_buys,
+    visible_holdings,
+    visible_reporting_filings,
 )
 
 # Fixture price series. Keys are (ticker) -> {date: close}.
@@ -160,6 +162,20 @@ def test_two_quarter_backtest_matches_hand_computed_return_and_sharpe(tmp_path):
 
     tickers = sorted(p.ticker for p in report.filled)
     assert tickers == ["AAA", "BBB"]
+
+
+def test_fractional_second_knowledge_excluded_from_visible_filings_and_holdings(tmp_path):
+    """#1994: knowledge after decision_cutoff subseconds must not appear in backtest visibility."""
+    conn = _connect(tmp_path)
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T23:59:59.500000Z")
+    conn.commit()
+    decision = date(2024, 5, 1)
+    assert visible_reporting_filings(conn, 1, decision) == {}
+    assert visible_holdings(conn, 1, decision) == []
+    cutoff_before_late = datetime(2024, 5, 1, 23, 59, 59, tzinfo=UTC)
+    assert point_in_time.holdings_as_of(conn, 1, cutoff_before_late) == []
+    assert len(point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 2, tzinfo=UTC))) == 1
 
 
 def test_no_lookahead_ignores_a_later_known_holding(tmp_path):

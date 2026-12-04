@@ -22,7 +22,12 @@ from typing import Any
 
 from adapters.base import get_placeholder, get_table_columns
 from adapters.prices import PriceAdapter
-from etl.point_in_time import holdings_as_of, period_authority_sort_key
+from etl.point_in_time import (
+    _as_of_literal,
+    _instant_compare_sql,
+    holdings_as_of,
+    period_authority_sort_key,
+)
 from utils.numeric import finite_float_or_none
 
 logger = logging.getLogger(__name__)
@@ -301,12 +306,12 @@ def visible_reporting_filings(conn: Any, manager_id: int, as_of: date) -> dict[d
     )
     params: list[Any] = [manager_id, as_of.isoformat()]
     if "knowledge_time" in get_table_columns(conn, "holdings"):
+        knowledge_cutoff, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
         query += (
             " AND (NOT EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id)"
-            " OR EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id"
-            f" AND h.knowledge_time <= {marker}))"
+            f" OR EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id AND {knowledge_cutoff}))"
         )
-        params.append(decision_cutoff(as_of).isoformat().replace("+00:00", "Z"))
+        params.append(_as_of_literal(decision_cutoff(as_of)))
     selected: dict[date, tuple[int, tuple[str, bool, int]]] = {}
     for filing_id, filed_date, period_value, kind in conn.execute(query, tuple(params)).fetchall():
         reporting_period = _coerce_date(period_value)

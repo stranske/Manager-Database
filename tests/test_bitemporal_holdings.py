@@ -162,6 +162,106 @@ def test_holdings_as_of_subsecond_knowledge_cutoff(tmp_path):
     assert visible[0]["cusip"] == "594918104"
 
 
+def test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql(tmp_path):
+    """#1994: 12:00+02:00 is the same instant as 10:00Z and must be visible at 10:30Z."""
+    conn = _connect(tmp_path)
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (51, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-tz')"
+    )
+    conn.execute(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, version) "
+        "VALUES (51, '594918104', 'MICROSOFT', 10, 50.0, 'hash', '2026-05-01T12:00:00+02:00', 1)"
+    )
+    conn.commit()
+
+    cutoff = datetime(2026, 5, 1, 10, 30, 0, tzinfo=UTC)
+    rows = point_in_time.holdings_as_of(conn, 1, cutoff)
+    assert len(rows) == 1
+    assert int(rows[0]["holding_id"]) == 1
+
+    predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff)
+    vis_ids = {
+        int(row[0])
+        for row in conn.execute(
+            f"SELECT h.holding_id FROM holdings h WHERE h.filing_id = 51 AND {predicate}",
+            params,
+        ).fetchall()
+    }
+    assert vis_ids == {int(rows[0]["holding_id"])}
+
+
+def test_holdings_as_of_superseded_at_subsecond_boundary(tmp_path):
+    """#1994: superseded_at uses the same instant boundary as holdings_visibility_sql."""
+    conn = _connect(tmp_path)
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (52, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-super')"
+    )
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(2, 52, '594918104', 'MICROSOFT', 10, 50.0, 'hash', "
+        "'2026-05-01T09:00:00Z', '2026-05-01T10:30:00.500000Z', 1)"
+    )
+    conn.commit()
+
+    before_supersede = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
+    at_supersede = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+
+    assert point_in_time.holdings_as_of(conn, 1, before_supersede)
+    assert point_in_time.holdings_as_of(conn, 1, at_supersede) == []
+
+
+def test_holdings_as_of_and_visibility_sql_agree_on_equivalent_instant_forms(tmp_path):
+    """#1994: Z, +00:00, and offset offsets must yield identical visibility for both temporal columns."""
+    conn = _connect(tmp_path)
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (60, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-eq')"
+    )
+    instant_forms = (
+        "2026-05-01T10:30:00.500000Z",
+        "2026-05-01T10:30:00.500000+00:00",
+        "2026-05-01T12:30:00.500000+02:00",
+    )
+    supersede_forms = (
+        "2026-05-01T11:00:00.500000Z",
+        "2026-05-01T11:00:00.500000+00:00",
+        "2026-05-01T13:00:00.500000+02:00",
+    )
+    cutoff = datetime(2026, 5, 1, 10, 45, 0, 500_000, tzinfo=UTC)
+
+    def visible_ids(knowledge_time: str, superseded_at: str | None) -> set[int]:
+        conn.execute("DELETE FROM holdings")
+        conn.execute(
+            "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+            "content_hash, knowledge_time, superseded_at, version) "
+            "VALUES (1, 60, '594918104', 'MICROSOFT', 10, 50.0, 'hash', ?, ?, 1)",
+            (knowledge_time, superseded_at),
+        )
+        conn.commit()
+        as_of_ids = {
+            int(row["holding_id"]) for row in point_in_time.holdings_as_of(conn, 1, cutoff)
+        }
+        predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff)
+        sql_ids = {
+            int(row[0])
+            for row in conn.execute(
+                f"SELECT h.holding_id FROM holdings h WHERE h.filing_id = 60 AND {predicate}",
+                params,
+            ).fetchall()
+        }
+        assert as_of_ids == sql_ids
+        return as_of_ids
+
+    assert all(visible_ids(k, None) == {1} for k in instant_forms)
+
+    for knowledge_time, superseded_at in zip(instant_forms, supersede_forms, strict=True):
+        assert visible_ids(knowledge_time, superseded_at) == {1}
+
+
 def test_identical_reingest_is_noop(tmp_path):
     conn = _connect(tmp_path)
     conn.execute(
@@ -588,6 +688,46 @@ def test_original_replay_after_amendment_postgres():
         assert len(apple) == 1
         assert int(apple[0]["shares"]) == 250
         assert int(apple[0]["filing_id"]) == 11
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_holdings_as_of_subsecond_knowledge_cutoff_postgres():
+    from tests.test_chain_postgres_integration import _apply_schema_sql, _reset_public_schema
+
+    psycopg = pytest.importorskip("psycopg")
+
+    with psycopg.connect(os.environ["MGRDB_PG_TEST_URL"], autocommit=False) as conn:
+        _reset_public_schema(conn)
+        _apply_schema_sql(conn)
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
+                ("Test", "0000000001"),
+            )
+            manager_id = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+                "VALUES (50, %s, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-subsec-pg')",
+                (manager_id,),
+            )
+            cur.execute(
+                "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+                "content_hash, knowledge_time, version) "
+                "VALUES (50, '594918104', 'MICROSOFT', 10, 50.0, 'hash', %s, 1)",
+                ("2026-05-01T10:30:00.500000Z",),
+            )
+        conn.commit()
+
+        cutoff_before = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
+        cutoff_exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+        assert point_in_time.holdings_as_of(conn, manager_id, cutoff_before) == []
+        visible = point_in_time.holdings_as_of(conn, manager_id, cutoff_exact)
+        assert len(visible) == 1
+        assert visible[0]["cusip"] == "594918104"
 
 
 def test_backtest_late_amendment_invisible_at_adjacent_period_cutoff(tmp_path):
