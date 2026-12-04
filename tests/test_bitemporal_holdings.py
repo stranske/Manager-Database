@@ -9,7 +9,106 @@ from pathlib import Path
 
 import pytest
 
+from adapters.base import get_placeholder
 from etl import edgar_flow, ingest_flow, point_in_time
+
+_EQUIVALENT_KNOWLEDGE_TIME_FORMS = (
+    "2026-05-01T10:30:00.500000Z",
+    "2026-05-01T10:30:00.500000+00:00",
+    "2026-05-01T12:30:00.500000+02:00",
+)
+_EQUIVALENT_SUPERSEDE_TIME_FORMS = (
+    "2026-05-01T11:00:00.500000Z",
+    "2026-05-01T11:00:00.500000+00:00",
+    "2026-05-01T13:00:00.500000+02:00",
+)
+_EQUIVALENT_INSTANT_CUTOFF = datetime(2026, 5, 1, 10, 45, 0, 500_000, tzinfo=UTC)
+
+
+def _holding_ids_as_of_vs_visibility_sql(
+    conn,
+    *,
+    manager_id: int,
+    filing_id: int,
+    cutoff: datetime,
+) -> tuple[set[int], set[int]]:
+    """IDs selected by holdings_as_of and holdings_visibility_sql for one filing."""
+    as_of_ids = {
+        int(row["holding_id"])
+        for row in point_in_time.holdings_as_of(conn, manager_id, cutoff)
+        if int(row["filing_id"]) == filing_id
+    }
+    predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff)
+    marker = get_placeholder(conn)
+    vis_rows = conn.execute(
+        f"SELECT h.holding_id FROM holdings h WHERE h.filing_id = {marker} AND {predicate}",
+        (filing_id, *params),
+    ).fetchall()
+    sql_ids = {int(row["holding_id"] if hasattr(row, "keys") else row[0]) for row in vis_rows}
+    assert as_of_ids == sql_ids
+    return as_of_ids, sql_ids
+
+
+def _assert_equivalent_instant_forms_agree(
+    conn,
+    *,
+    manager_id: int,
+    filing_id: int,
+    cutoff: datetime = _EQUIVALENT_INSTANT_CUTOFF,
+) -> None:
+    """Z, +00:00, and offset timestamps must agree for knowledge_time and superseded_at."""
+    marker = get_placeholder(conn)
+    conn.execute(f"DELETE FROM holdings WHERE filing_id = {marker}", (filing_id,))
+    conn.execute(
+        f"INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+        f"content_hash, knowledge_time, superseded_at, version) "
+        f"VALUES ({marker}, '594918104', 'MICROSOFT', 10, 50.0, 'hash', {marker}, NULL, 1)",
+        (filing_id, _EQUIVALENT_KNOWLEDGE_TIME_FORMS[0]),
+    )
+    conn.commit()
+    holding_row = conn.execute(
+        f"SELECT holding_id FROM holdings WHERE filing_id = {marker} LIMIT 1",
+        (filing_id,),
+    ).fetchone()
+    holding_id = int(holding_row["holding_id"] if hasattr(holding_row, "keys") else holding_row[0])
+
+    knowledge_id_sets: list[set[int]] = []
+    for knowledge_time in _EQUIVALENT_KNOWLEDGE_TIME_FORMS:
+        conn.execute(
+            f"UPDATE holdings SET knowledge_time = {marker} "
+            f"WHERE filing_id = {marker} AND holding_id = {marker}",
+            (knowledge_time, filing_id, holding_id),
+        )
+        conn.commit()
+        ids, _ = _holding_ids_as_of_vs_visibility_sql(
+            conn, manager_id=manager_id, filing_id=filing_id, cutoff=cutoff
+        )
+        knowledge_id_sets.append(ids)
+    assert len({frozenset(s) for s in knowledge_id_sets}) == 1
+    assert knowledge_id_sets[0] == {holding_id}
+
+    conn.execute(
+        f"UPDATE holdings SET superseded_at = NULL WHERE filing_id = {marker} AND holding_id = {marker}",
+        (filing_id, holding_id),
+    )
+    conn.commit()
+
+    supersede_id_sets: list[set[int]] = []
+    for knowledge_time, superseded_at in zip(
+        _EQUIVALENT_KNOWLEDGE_TIME_FORMS, _EQUIVALENT_SUPERSEDE_TIME_FORMS, strict=True
+    ):
+        conn.execute(
+            f"UPDATE holdings SET knowledge_time = {marker}, superseded_at = {marker} "
+            f"WHERE filing_id = {marker} AND holding_id = {marker}",
+            (knowledge_time, superseded_at, filing_id, holding_id),
+        )
+        conn.commit()
+        ids, _ = _holding_ids_as_of_vs_visibility_sql(
+            conn, manager_id=manager_id, filing_id=filing_id, cutoff=cutoff
+        )
+        supersede_id_sets.append(ids)
+    assert len({frozenset(s) for s in supersede_id_sets}) == 1
+    assert supersede_id_sets[0] == {holding_id}
 
 
 def _connect(tmp_path: Path) -> sqlite3.Connection:
@@ -248,45 +347,8 @@ def test_holdings_as_of_and_visibility_sql_agree_on_equivalent_instant_forms(tmp
         "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
         "VALUES (60, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-eq')"
     )
-    instant_forms = (
-        "2026-05-01T10:30:00.500000Z",
-        "2026-05-01T10:30:00.500000+00:00",
-        "2026-05-01T12:30:00.500000+02:00",
-    )
-    supersede_forms = (
-        "2026-05-01T11:00:00.500000Z",
-        "2026-05-01T11:00:00.500000+00:00",
-        "2026-05-01T13:00:00.500000+02:00",
-    )
-    cutoff = datetime(2026, 5, 1, 10, 45, 0, 500_000, tzinfo=UTC)
-
-    def visible_ids(knowledge_time: str, superseded_at: str | None) -> set[int]:
-        conn.execute("DELETE FROM holdings")
-        conn.execute(
-            "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
-            "content_hash, knowledge_time, superseded_at, version) "
-            "VALUES (1, 60, '594918104', 'MICROSOFT', 10, 50.0, 'hash', ?, ?, 1)",
-            (knowledge_time, superseded_at),
-        )
-        conn.commit()
-        as_of_ids = {
-            int(row["holding_id"]) for row in point_in_time.holdings_as_of(conn, 1, cutoff)
-        }
-        predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff)
-        sql_ids = {
-            int(row[0])
-            for row in conn.execute(
-                f"SELECT h.holding_id FROM holdings h WHERE h.filing_id = 60 AND {predicate}",
-                params,
-            ).fetchall()
-        }
-        assert as_of_ids == sql_ids
-        return as_of_ids
-
-    assert all(visible_ids(k, None) == {1} for k in instant_forms)
-
-    for knowledge_time, superseded_at in zip(instant_forms, supersede_forms, strict=True):
-        assert visible_ids(knowledge_time, superseded_at) == {1}
+    conn.commit()
+    _assert_equivalent_instant_forms_agree(conn, manager_id=1, filing_id=60)
 
 
 def test_identical_reingest_is_noop(tmp_path):
@@ -736,6 +798,15 @@ def test_original_replay_after_amendment_postgres():
         visible = point_in_time.holdings_as_of(conn, manager_id, cutoff_exact)
         assert len(visible) == 1
         assert visible[0]["cusip"] == "594918104"
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+                "VALUES (60, %s, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-eq-pg')",
+                (manager_id,),
+            )
+        conn.commit()
+        _assert_equivalent_instant_forms_agree(conn, manager_id=manager_id, filing_id=60)
 
 
 def test_backtest_late_amendment_invisible_at_adjacent_period_cutoff(tmp_path):
