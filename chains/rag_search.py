@@ -8,7 +8,13 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from adapters.base import get_placeholder, is_sqlite, resolve_manager_id_column, table_exists
+from adapters.base import (
+    get_placeholder,
+    get_table_columns,
+    is_sqlite,
+    resolve_manager_id_column,
+    table_exists,
+)
 from api.activism import query_activism_campaign_timeline, query_activism_campaigns
 from chains.evidence import Evidence
 from chains.utils import acquire_connection, guard_context_values
@@ -29,7 +35,7 @@ Context includes:
 - Structured data (from the manager database: holdings, filings, news)
 
 IMPORTANT:
-- Cite your sources: reference document IDs, filing dates, or news headlines.
+- Cite your sources: reference document IDs, the source IDs shown for holdings, filing dates, or news headlines.
 - If the context does not contain enough information, say so explicitly.
 - Do not fabricate data or speculate beyond what is provided.
 - Be concise but thorough.
@@ -324,17 +330,73 @@ class RAGSearchChain:
                 visible, visible_params = holdings_visibility_sql(conn)
                 holding_where += f" AND {visible}"
                 holding_params.extend(visible_params)
+                holding_columns = get_table_columns(conn, "holdings")
+                filing_columns = get_table_columns(conn, "filings")
+                holding_id_column = (
+                    "h.id"
+                    if "holding_id" not in holding_columns and "id" in holding_columns
+                    else "h.holding_id"
+                )
+                metadata_columns = {
+                    "period_end": "f.period_end" if "period_end" in filing_columns else "NULL",
+                    **{
+                        name: f"h.{name}" if name in holding_columns else "NULL"
+                        for name in ("knowledge_time", "superseded_at", "version")
+                    },
+                }
+                metadata_select = ", ".join(metadata_columns.values())
                 holding_rows = conn.execute(
-                    f"SELECT h.cusip, h.name_of_issuer, h.shares, h.value_usd, f.manager_id "
+                    "SELECT h.cusip, h.name_of_issuer, h.shares, h.value_usd, f.manager_id, "
+                    f"{holding_id_column}, h.filing_id, f.url, f.filed_date, {metadata_select} "
                     "FROM holdings h JOIN filings f ON f.filing_id = h.filing_id "
                     f"WHERE {holding_where} ORDER BY f.filed_date DESC LIMIT 8",
                     tuple(holding_params),
                 ).fetchall()
                 if holding_rows:
-                    lines = [
-                        f"Holding {row[1]} ({row[0] or 'n/a'}): shares={row[2]}, value_usd={row[3]}"
-                        for row in holding_rows
-                    ]
+                    lines = []
+                    for (
+                        cusip,
+                        issuer,
+                        shares,
+                        value,
+                        manager_id,
+                        holding_id,
+                        filing_id,
+                        url,
+                        filed_date,
+                        *metadata,
+                    ) in holding_rows:
+                        source_id = f"holding:{holding_id}:filing:{filing_id}"
+                        citation = source_id if url else f"{source_id}, filing URL unavailable"
+                        line = (
+                            f"Holding {issuer} ({cusip or 'n/a'}): shares={shares}, "
+                            f"value_usd={value} [{citation}]"
+                        )
+                        lines.append(line)
+                        locator = {
+                            "holding_id": int(holding_id),
+                            "filing_id": int(filing_id),
+                            "manager_id": int(manager_id),
+                            "url": url,
+                            "filed_date": str(filed_date) if filed_date is not None else None,
+                            **{
+                                name: value.isoformat() if isinstance(value, dt.date) else value
+                                for name, value in zip(metadata_columns, metadata, strict=True)
+                            },
+                        }
+                        sources.append(
+                            Evidence(
+                                source_id=source_id,
+                                source_type="holding",
+                                type="holding",
+                                locator=locator,
+                                filing_url=url,
+                                excerpt=line,
+                                method="table",
+                                confidence=0.85,
+                                description=line,
+                            )
+                        )
                     context_sections.append("Latest holdings:\n" + "\n".join(lines))
 
                 if self._table_exists(conn, "news_items"):

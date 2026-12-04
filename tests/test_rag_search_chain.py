@@ -276,6 +276,80 @@ def test_structured_search_returns_holdings_and_sources():
     conn.close()
 
 
+def test_holding_evidence_links_to_filing_outside_recent_window(monkeypatch):
+    conn = _build_db()
+    url = "https://example.com/filings/1"
+    conn.execute("UPDATE filings SET filing_id = 1, url = ? WHERE filing_id = 11", (url,))
+    conn.execute("UPDATE holdings SET filing_id = 1 WHERE holding_id = 1")
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (?, 1, '13F-HR', ?, ?)",
+        [(i, f"2026-03-0{i}", f"https://example.com/filings/{i}") for i in range(2, 7)],
+    )
+    llm = FakeLLM("Elliott holds 1000 shares of Apple.")
+    chain = RAGSearchChain(llm=llm, db_conn=conn)
+    monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
+    try:
+        result = chain.run("What does Elliott hold?")
+    finally:
+        conn.close()
+
+    assert {s["filing_id"] for s in result["sources"] if s["source_type"] == "filing"} == set(
+        range(2, 7)
+    )
+    assert "shares=1000, value_usd=150000.0" in llm.prompts[0]
+    holdings = [s for s in result["sources"] if s["source_type"] == "holding"]
+    assert len(holdings) == 1, "The displayed Apple holding needs its own filing citation"
+    source = holdings[0]
+    assert source["locator"]["holding_id"] == source["locator"]["filing_id"] == 1
+    assert source["filing_url"] == source["locator"]["url"] == url
+    assert "shares=1000, value_usd=150000.0" in source["excerpt"]
+    assert source["excerpt"] in llm.prompts[0]
+    assert source["source_id"] in llm.prompts[0]
+
+
+def test_holding_evidence_ids_are_stable_and_distinguish_corrections(monkeypatch):
+    conn = _build_db()
+    conn.executescript("""
+        ALTER TABLE filings ADD COLUMN period_end TEXT;
+        UPDATE filings SET period_end = '2025-12-31';
+        ALTER TABLE holdings ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE holdings ADD COLUMN knowledge_time TEXT;
+        ALTER TABLE holdings ADD COLUMN superseded_at TEXT;
+        UPDATE holdings SET knowledge_time = '2026-03-01T00:00:00Z';
+    """)
+    chain = RAGSearchChain(llm=FakeLLM("Holdings answer."), db_conn=conn)
+    monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
+    question = "What does Elliott hold?"
+    try:
+        first = chain.run(question)
+        replay = chain.run(question)
+        conn.executescript("""
+            UPDATE holdings SET superseded_at = '2026-03-02T00:00:00Z' WHERE holding_id = 1;
+            INSERT INTO holdings (holding_id, filing_id, cusip, name_of_issuer, shares,
+                value_usd, version, knowledge_time)
+            VALUES (2, 11, '037833100', 'Apple Inc.', 1200, 180000.0, 2, '2026-03-02T00:00:00Z');
+        """)
+        corrected = chain.run(question)
+    finally:
+        conn.close()
+
+    assert [s["evidence_id"] for s in first["sources"]] == [
+        s["evidence_id"] for s in replay["sources"]
+    ]
+    original = next(s for s in first["sources"] if s["source_type"] == "holding")
+    [updated] = [s for s in corrected["sources"] if s["source_type"] == "holding"]
+    assert updated["source_id"] != original["source_id"]
+    assert updated["evidence_id"] != original["evidence_id"]
+    assert updated["locator"]["holding_id"] == 2
+    assert updated["locator"]["filing_id"] == original["locator"]["filing_id"] == 11
+    assert updated["locator"]["filed_date"] == "2026-03-01"
+    assert updated["locator"]["period_end"] == "2025-12-31"
+    assert updated["locator"]["knowledge_time"] == "2026-03-02T00:00:00Z"
+    assert updated["locator"]["superseded_at"] is None
+    assert updated["locator"]["version"] == 2
+    assert "shares=1200, value_usd=180000.0" in updated["excerpt"]
+
+
 def test_run_combines_vector_and_structured_context(monkeypatch):
     conn = _build_db()
     llm = FakeLLM("Elliott still owns Apple and recent filings confirm the position.")
@@ -371,7 +445,7 @@ def test_evidence_model_json_and_legacy_fields_from_locator():
     assert '"source_id":"filing:11"' in evidence.model_dump_json()
 
 
-@pytest.mark.parametrize("source_kind", ["document", "campaign", "crowding"])
+@pytest.mark.parametrize("source_kind", ["document", "campaign", "crowding", "holding"])
 def test_evidence_objects_validate_against_fleet_schema(tmp_path, monkeypatch, source_kind):
     if source_kind == "crowding":
         conn = _build_db()
@@ -389,18 +463,16 @@ def test_evidence_objects_validate_against_fleet_schema(tmp_path, monkeypatch, s
     else:
         conn = _build_db()
         chain = RAGSearchChain(llm=FakeLLM("Document answer."), db_conn=conn)
-        monkeypatch.setattr(
-            "chains.rag_search.search_documents",
-            lambda *a, **kw: [{"doc_id": "doc:1", "content": "Source excerpt."}],
-        )
+        documents = []
+        expected_methods = dict.fromkeys(("filing", "holding", "news", "activism_filing"), "table")
+        if source_kind == "document":
+            documents.append({"doc_id": "doc:1", "content": "Source excerpt."})
+            expected_methods["document"] = "text"
+        else:
+            conn.execute("UPDATE filings SET url = NULL")
+        monkeypatch.setattr("chains.rag_search.search_documents", lambda *a, **kw: documents)
         result = chain.run("What does Elliott hold?")
-        expected_types = {"document", "filing", "news", "activism_filing"}
-        expected_methods = {
-            "document": "text",
-            "filing": "table",
-            "news": "table",
-            "activism_filing": "table",
-        }
+        expected_types = set(expected_methods)
     try:
         schema = json.loads(
             (
@@ -412,6 +484,9 @@ def test_evidence_objects_validate_against_fleet_schema(tmp_path, monkeypatch, s
             validate(source, schema)
             assert Evidence.model_validate(source).model_dump() == source
             assert source["method"] == expected_methods[source["source_type"]]
+            if source_kind == "holding" and source["source_type"] == "holding":
+                assert source["filing_url"] is source["url"] is source["locator"]["url"] is None
+                assert "filing URL unavailable" in source["excerpt"]
         assert len({s["evidence_id"] for s in result["sources"]}) == len(result["sources"])
     finally:
         conn.close()
@@ -535,7 +610,25 @@ class _FakePostgresConn:
         if "SELECT filing_id, type, filed_date, url FROM filings" in query:
             return _FakeCursor([(11, "13F-HR", "2026-03-01", "https://example.com/filings/11")])
         if "FROM holdings h JOIN filings f" in query:
-            return _FakeCursor([("037833100", "Apple Inc.", 1000, 150000.0, 1)])
+            return _FakeCursor(
+                [
+                    (
+                        "037833100",
+                        "Apple Inc.",
+                        1000,
+                        150000.0,
+                        1,
+                        1,
+                        11,
+                        "https://example.com/filings/11",
+                        "2026-03-01",
+                        "2025-12-31",
+                        "2026-03-01T00:00:00Z",
+                        None,
+                        1,
+                    )
+                ]
+            )
         if "FROM news_items" in query:
             return _FakeCursor(
                 [
@@ -552,7 +645,11 @@ class _FakePostgresConn:
         if "FROM crowded_trades" in query:
             return _FakeCursor([("037833100", "Apple Inc.", 4, 2500000.0, "2026-03-05", 1)])
         if "information_schema.columns" in query:
-            return _FakeCursor([])
+            columns = {
+                "filings": ("period_end",),
+                "holdings": ("holding_id", "knowledge_time", "superseded_at", "version"),
+            }
+            return _FakeCursor([(column,) for column in columns.get(params[0], ())])
         raise AssertionError(f"Unexpected query: {query}")
 
     def close(self) -> None:
