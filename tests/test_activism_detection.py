@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from alerts.db import _delivery_event_key
+from alerts.db import _delivery_event_key, serialize_json
 from alerts.models import AlertRule, FiredAlert
 from etl.activism_detection import (
     ALERT_EVENT_TYPE,
@@ -452,6 +454,73 @@ def test_activism_delivery_keys_distinguish_event_kinds_thresholds_and_filings(
     assert len({key(event) for event in events}) == 4
     assert key(replace(first, filing_id=first.filing_id + 1)) != key(first)
     assert key(replace(first, subject_company="Updated company name")) == key(first)
+
+
+def _pre_1998_activism_delivery_event_key(fired: FiredAlert) -> str:
+    """Identity helper mirroring pre-fix activism behavior (occurred_at in the key)."""
+
+    event = fired.event
+    identity: dict[str, object] = {
+        "rule_id": fired.rule.rule_id,
+        "type": event.event_type,
+        "manager_id": event.manager_id,
+    }
+    if (
+        event.event_type == "activism_event"
+        and event.payload.get("filing_id") is not None
+        and event.payload.get("event_type") is not None
+    ):
+        identity["filing_id"] = event.payload["filing_id"]
+        identity["activism_event_type"] = event.payload["event_type"]
+        identity["threshold_crossed"] = event.payload.get("threshold_crossed")
+        identity["occurred_at"] = event.occurred_at.isoformat()
+    else:
+        identity["payload"] = event.payload
+        identity["occurred_at"] = event.occurred_at.isoformat()
+    return hashlib.sha256(serialize_json(identity).encode()).hexdigest()
+
+
+def test_activism_delivery_event_key_documents_deliberate_break_regression():
+    """Falsification: including occurred_at duplicates identity on replay clocks."""
+    anchor = datetime(2026, 1, 2, tzinfo=UTC)
+    rule = AlertRule(
+        rule_id=1,
+        name="Activism Watch",
+        event_type=ALERT_EVENT_TYPE,
+        channels=["email"],
+        created_at=anchor,
+        updated_at=anchor,
+    )
+    payload = {
+        "filing_id": 42,
+        "event_type": "initial_stake",
+        "threshold_crossed": None,
+        "subject_company": "Example Co",
+    }
+    morning = anchor
+    evening = anchor + timedelta(hours=1)
+    fired_morning = FiredAlert(
+        rule=rule,
+        event=AlertEvent(
+            event_type=ALERT_EVENT_TYPE,
+            manager_id=1,
+            payload=payload,
+            occurred_at=morning,
+        ),
+        channels=["email"],
+    )
+    fired_evening = fired_morning.model_copy(
+        update={"event": fired_morning.event.model_copy(update={"occurred_at": evening})}
+    )
+
+    broken_keys = [
+        _pre_1998_activism_delivery_event_key(fired_morning),
+        _pre_1998_activism_delivery_event_key(fired_evening),
+    ]
+    assert broken_keys[0] != broken_keys[1]
+
+    stable_keys = [_delivery_event_key(fired) for fired in (fired_morning, fired_evening)]
+    assert stable_keys[0] == stable_keys[1]
 
 
 def test_fire_alerts_for_matching_activism_event(tmp_path):
