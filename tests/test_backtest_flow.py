@@ -391,7 +391,9 @@ def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
     assert {name: runs[0][name] for name in expected_metrics} == pytest.approx(expected_metrics)
     assert {name: runs[0][name] for name in expected_provenance} == expected_provenance
 
-    monkeypatch.setattr(backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db"))
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
     assert backtest_report.main(["--manager-id", "1"]) == 0
     header, _, values = capsys.readouterr().out.splitlines()
     assert header.endswith("  avg pos volatility max drawdown  turnover  coverage")

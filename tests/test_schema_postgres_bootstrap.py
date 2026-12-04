@@ -485,7 +485,13 @@ def test_backtest_run_schema_matches_sqlite():
         }
 
     assert set(postgres_columns) == set(sqlite_columns)
-    for name in ("average_position_return", "volatility", "max_drawdown", "turnover", "coverage_rate"):
+    for name in (
+        "average_position_return",
+        "volatility",
+        "max_drawdown",
+        "turnover",
+        "coverage_rate",
+    ):
         assert sqlite_columns[name] == ("REAL", 0, None, 0)
         assert postgres_columns[name] == f"{name} DOUBLE PRECISION"
 
