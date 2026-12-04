@@ -175,6 +175,8 @@ def test_fractional_second_knowledge_excluded_from_visible_filings_and_holdings(
     assert visible_holdings(conn, 1, decision) == []
     cutoff_before_late = datetime(2024, 5, 1, 23, 59, 59, tzinfo=UTC)
     assert point_in_time.holdings_as_of(conn, 1, cutoff_before_late) == []
+    cutoff_exact_late = datetime(2024, 5, 1, 23, 59, 59, 500_000, tzinfo=UTC)
+    assert len(point_in_time.holdings_as_of(conn, 1, cutoff_exact_late)) == 1
     assert len(point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 2, tzinfo=UTC))) == 1
 
 

@@ -716,26 +716,7 @@ def test_original_replay_after_amendment_postgres():
         assert int(apple[0]["shares"]) == 250
         assert int(apple[0]["filing_id"]) == 11
 
-
-@pytest.mark.skipif(
-    not os.environ.get("MGRDB_PG_TEST_URL"),
-    reason="MGRDB_PG_TEST_URL not set",
-)
-def test_holdings_as_of_subsecond_knowledge_cutoff_postgres():
-    from tests.test_chain_postgres_integration import _apply_schema_sql, _reset_public_schema
-
-    psycopg = pytest.importorskip("psycopg")
-
-    with psycopg.connect(os.environ["MGRDB_PG_TEST_URL"], autocommit=False) as conn:
-        _reset_public_schema(conn)
-        _apply_schema_sql(conn)
-
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
-                ("Test", "0000000001"),
-            )
-            manager_id = int(cur.fetchone()[0])
             cur.execute(
                 "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
                 "VALUES (50, %s, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-subsec-pg')",
