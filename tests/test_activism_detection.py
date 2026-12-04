@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from alerts.db import _delivery_event_key, serialize_json
+from alerts.db import _delivery_event_key
 from alerts.models import AlertRule, FiredAlert
+from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
 from etl.activism_detection import (
     ALERT_EVENT_TYPE,
     ActivismEvent,
@@ -456,30 +456,6 @@ def test_activism_delivery_keys_distinguish_event_kinds_thresholds_and_filings(
     assert key(replace(first, subject_company="Updated company name")) == key(first)
 
 
-def _pre_1998_activism_delivery_event_key(fired: FiredAlert) -> str:
-    """Identity helper mirroring pre-fix activism behavior (occurred_at in the key)."""
-
-    event = fired.event
-    identity: dict[str, object] = {
-        "rule_id": fired.rule.rule_id,
-        "type": event.event_type,
-        "manager_id": event.manager_id,
-    }
-    if (
-        event.event_type == "activism_event"
-        and event.payload.get("filing_id") is not None
-        and event.payload.get("event_type") is not None
-    ):
-        identity["filing_id"] = event.payload["filing_id"]
-        identity["activism_event_type"] = event.payload["event_type"]
-        identity["threshold_crossed"] = event.payload.get("threshold_crossed")
-        identity["occurred_at"] = event.occurred_at.isoformat()
-    else:
-        identity["payload"] = event.payload
-        identity["occurred_at"] = event.occurred_at.isoformat()
-    return hashlib.sha256(serialize_json(identity).encode()).hexdigest()
-
-
 def test_activism_delivery_event_key_documents_deliberate_break_regression():
     """Falsification: including occurred_at duplicates identity on replay clocks."""
     anchor = datetime(2026, 1, 2, tzinfo=UTC)
@@ -514,8 +490,8 @@ def test_activism_delivery_event_key_documents_deliberate_break_regression():
     )
 
     broken_keys = [
-        _pre_1998_activism_delivery_event_key(fired_morning),
-        _pre_1998_activism_delivery_event_key(fired_evening),
+        pre_1998_activism_delivery_event_key(fired_morning),
+        pre_1998_activism_delivery_event_key(fired_evening),
     ]
     assert broken_keys[0] != broken_keys[1]
 

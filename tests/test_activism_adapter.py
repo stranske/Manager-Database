@@ -192,6 +192,60 @@ async def test_reconstructed_activism_event_reuses_delivery_claims(
     assert attempts == ["email", "slack"]
 
 
+@pytest.mark.asyncio
+async def test_reconstructed_activism_splits_history_when_occurred_at_in_delivery_key(
+    monkeypatch, activism_ingest
+):
+    """Falsification: pre-#1998 ``_delivery_event_key`` duplicates SQLite history on replay clocks."""
+    import alerts.db as alert_db
+    import etl.activism_detection as activism_detection
+    import etl.activism_flow as activism_flow
+
+    from tests.activism_delivery_identity import pre_1998_activism_delivery_event_key
+
+    monkeypatch.setattr(alert_db, "_delivery_event_key", pre_1998_activism_delivery_event_key)
+
+    db_path, _, attempts = activism_ingest
+    start = datetime(2026, 1, 2, tzinfo=UTC)
+    current = start
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return current.astimezone(tz)
+
+    monkeypatch.setattr(alert_models, "datetime", Clock)
+    monkeypatch.setattr(alert_engine, "datetime", Clock)
+    monkeypatch.setattr(activism_detection, "datetime", Clock)
+    insert_events = activism_flow.insert_activism_events
+    dispatch = activism_flow.fire_alerts_for_event
+
+    def repeat_retained_event(conn, events):
+        nonlocal current
+        persisted = insert_events(conn, events)
+        retained = next(event for event in persisted if event.event_type == "initial_stake")
+        yield retained
+        current = start + timedelta(hours=1)
+        yield retained
+
+    async def record_dispatch(conn, alert):
+        alert = alert.model_copy(update={"occurred_at": current})
+        return await dispatch(conn, alert)
+
+    monkeypatch.setattr(activism_flow, "insert_activism_events", repeat_retained_event)
+    monkeypatch.setattr(activism_flow, "fire_alerts_for_event", record_dispatch)
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT event_key) FROM alert_history"
+        ).fetchone() == (2, 2)
+        assert conn.execute(
+            "SELECT channel, COUNT(*) FROM alert_delivery_attempts GROUP BY channel ORDER BY channel"
+        ).fetchall() == [("email", 2), ("slack", 2)]
+    assert attempts == ["email", "slack", "email", "slack"]
+
+
 def _read_ingest_state(db_path: Path) -> dict[str, list[tuple]]:
     with closing(sqlite3.connect(db_path)) as conn:
         return {
