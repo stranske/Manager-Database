@@ -722,6 +722,57 @@ def test_reverse_order_ingestion_preserves_authority(tmp_path):
     assert int(period_rows[0]["filing_id"]) == 11
 
 
+def _postgres_disposable_conn():
+    """Fresh public schema on the disposable Postgres test database."""
+    url = os.environ.get("MGRDB_PG_TEST_URL")
+    if not url:
+        pytest.skip("MGRDB_PG_TEST_URL not set")
+    psycopg = pytest.importorskip("psycopg")
+    from tests.test_chain_postgres_integration import _apply_schema_sql, _reset_public_schema
+
+    conn = psycopg.connect(url, autocommit=False)
+    _reset_public_schema(conn)
+    _apply_schema_sql(conn)
+    return conn
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_holdings_as_of_instant_precision_postgres():
+    """#1994: subsecond and equivalent-instant parity on Postgres (disposable DB)."""
+    conn = _postgres_disposable_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
+                ("Precision", "0000000099"),
+            )
+            manager_id = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+                "VALUES (50, %s, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-subsec-pg')",
+                (manager_id,),
+            )
+            cur.execute(
+                "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+                "content_hash, knowledge_time, version) "
+                "VALUES (50, '594918104', 'MICROSOFT', 10, 50.0, 'hash', %s, 1)",
+                (_SUBSECOND_KNOWLEDGE_TIME,),
+            )
+            cur.execute(
+                "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+                "VALUES (60, %s, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-eq-pg')",
+                (manager_id,),
+            )
+        conn.commit()
+        _assert_holdings_as_of_subsecond_knowledge_cutoff(conn, manager_id=manager_id)
+        _assert_equivalent_instant_forms_agree(conn, manager_id=manager_id, filing_id=60)
+    finally:
+        conn.close()
+
+
 @pytest.mark.skipif(
     not os.environ.get("MGRDB_PG_TEST_URL"),
     reason="MGRDB_PG_TEST_URL not set",
@@ -802,31 +853,6 @@ def test_original_replay_after_amendment_postgres():
         assert len(apple) == 1
         assert int(apple[0]["shares"]) == 250
         assert int(apple[0]["filing_id"]) == 11
-
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
-                "VALUES (50, %s, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-subsec-pg')",
-                (manager_id,),
-            )
-            cur.execute(
-                "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
-                "content_hash, knowledge_time, version) "
-                "VALUES (50, '594918104', 'MICROSOFT', 10, 50.0, 'hash', %s, 1)",
-                (_SUBSECOND_KNOWLEDGE_TIME,),
-            )
-        conn.commit()
-
-        _assert_holdings_as_of_subsecond_knowledge_cutoff(conn, manager_id=manager_id)
-
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
-                "VALUES (60, %s, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-eq-pg')",
-                (manager_id,),
-            )
-        conn.commit()
-        _assert_equivalent_instant_forms_agree(conn, manager_id=manager_id, filing_id=60)
 
 
 def test_backtest_late_amendment_invisible_at_adjacent_period_cutoff(tmp_path):
