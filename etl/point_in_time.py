@@ -56,21 +56,18 @@ def holdings_visibility_sql(
         if "superseded_at" in columns:
             clauses.append(f"{table_alias}.superseded_at IS NULL")
     else:
-        cutoff = _normalize_as_of(as_of).isoformat().replace("+00:00", "Z")
-        marker = get_placeholder(conn)
-
-        def timestamp(column: str) -> str:
-            value = f"{table_alias}.{column}"
-            return f"julianday({value})" if is_sqlite(conn) else value
-
-        bound = f"julianday({marker})" if is_sqlite(conn) else marker
+        cutoff = _as_of_literal(_normalize_as_of(as_of))
         if "knowledge_time" in columns:
-            clauses.append(f"{timestamp('knowledge_time')} <= {bound}")
+            knowledge_cutoff, _ = _instant_compare_sql(
+                conn, "knowledge_time", "<=", table_alias=table_alias
+            )
+            clauses.append(knowledge_cutoff)
             params.append(cutoff)
         if "superseded_at" in columns:
-            clauses.append(
-                f"({table_alias}.superseded_at IS NULL OR {timestamp('superseded_at')} > {bound})"
+            superseded_cutoff, _ = _instant_compare_sql(
+                conn, "superseded_at", ">", table_alias=table_alias
             )
+            clauses.append(f"({table_alias}.superseded_at IS NULL OR {superseded_cutoff})")
             params.append(cutoff)
     return " AND ".join(clauses) or "1=1", tuple(params)
 
