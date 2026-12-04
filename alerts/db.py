@@ -283,6 +283,8 @@ def _delivery_event_key(fired: FiredAlert) -> str:
         and event.payload.get("filing_id") is not None
         and event.payload.get("event_type") is not None
     ):
+        # Retained domain events may be redispatched with a new wall-clock; rule windows still
+        # use event.occurred_at from the producer, but delivery claims must not include it here.
         identity["filing_id"] = event.payload["filing_id"]
         identity["activism_event_type"] = event.payload["event_type"]
         identity["threshold_crossed"] = event.payload.get("threshold_crossed")
