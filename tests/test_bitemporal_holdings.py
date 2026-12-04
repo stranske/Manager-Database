@@ -116,12 +116,31 @@ _CUTOFF_BEFORE_SUBSECOND_KNOWLEDGE = datetime(2026, 5, 1, 10, 30, 0, 100_000, tz
 _CUTOFF_EXACT_SUBSECOND_KNOWLEDGE = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
 
 
-def _assert_holdings_as_of_subsecond_knowledge_cutoff(conn, *, manager_id: int = 1) -> None:
+def _assert_holdings_as_of_subsecond_knowledge_cutoff(
+    conn, *, manager_id: int = 1, filing_id: int = 50
+) -> None:
     """Knowledge at .500000Z is not visible before .100000Z and is visible at the exact instant."""
     assert point_in_time.holdings_as_of(conn, manager_id, _CUTOFF_BEFORE_SUBSECOND_KNOWLEDGE) == []
+    predicate, params = point_in_time.holdings_visibility_sql(
+        conn, _CUTOFF_BEFORE_SUBSECOND_KNOWLEDGE
+    )
+    marker = get_placeholder(conn)
+    before_sql = conn.execute(
+        f"SELECT h.holding_id FROM holdings h WHERE h.filing_id = {marker} AND {predicate}",
+        (filing_id, *params),
+    ).fetchall()
+    assert before_sql == []
+
     visible = point_in_time.holdings_as_of(conn, manager_id, _CUTOFF_EXACT_SUBSECOND_KNOWLEDGE)
     assert len(visible) == 1
     assert visible[0]["cusip"] == "594918104"
+    as_of_ids, sql_ids = _holding_ids_as_of_vs_visibility_sql(
+        conn,
+        manager_id=manager_id,
+        filing_id=filing_id,
+        cutoff=_CUTOFF_EXACT_SUBSECOND_KNOWLEDGE,
+    )
+    assert as_of_ids == sql_ids == {int(visible[0]["holding_id"])}
 
 
 def _connect(tmp_path: Path) -> sqlite3.Connection:
@@ -291,7 +310,7 @@ def test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff
     conn.commit()
 
     with pytest.raises(AssertionError):
-        _assert_holdings_as_of_subsecond_knowledge_cutoff(conn)
+        _assert_holdings_as_of_subsecond_knowledge_cutoff(conn, filing_id=53)
 
 
 def test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql(tmp_path):
