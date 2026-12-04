@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
+from alerts.db import _delivery_event_key
+from alerts.models import AlertRule, FiredAlert
 from etl.activism_detection import (
     ALERT_EVENT_TYPE,
+    ActivismEvent,
     AlertEvent,
     detect_events,
     ensure_activism_events_table,
@@ -403,6 +408,50 @@ def test_insert_activism_events_deduplicates_reruns(tmp_path):
         assert stored[0] == len(events)
     finally:
         conn.close()
+
+
+def test_activism_delivery_keys_distinguish_event_kinds_thresholds_and_filings(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ACTIVISM_THRESHOLDS", "5,10")
+    with closing(_setup_db(tmp_path / "activism.db")) as conn:
+        filing = _insert_filing(
+            conn,
+            filing_type="SC 13D",
+            filed_date="2024-05-01",
+            ownership_pct=11.0,
+            group_members="Elliott|Icahn Capital",
+        )
+        events = detect_events(conn, filing)
+
+    assert [(event.event_type, event.threshold_crossed) for event in events] == [
+        ("initial_stake", None),
+        ("threshold_crossing", 5.0),
+        ("threshold_crossing", 10.0),
+        ("group_formation", None),
+    ]
+    first = events[0]
+    rule = AlertRule(
+        rule_id=1,
+        name="Activism Watch",
+        event_type=ALERT_EVENT_TYPE,
+        channels=["streamlit"],
+        created_at=first.detected_at,
+        updated_at=first.detected_at,
+    )
+
+    def key(event: ActivismEvent) -> str:
+        alert = AlertEvent(
+            event_type=ALERT_EVENT_TYPE,
+            manager_id=event.manager_id,
+            payload=event_payload(event),
+            occurred_at=first.detected_at,
+        )
+        return _delivery_event_key(FiredAlert(rule=rule, event=alert, channels=rule.channels))
+
+    assert len({key(event) for event in events}) == 4
+    assert key(replace(first, filing_id=first.filing_id + 1)) != key(first)
+    assert key(replace(first, subject_company="Updated company name")) == key(first)
 
 
 def test_fire_alerts_for_matching_activism_event(tmp_path):

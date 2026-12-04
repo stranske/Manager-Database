@@ -355,6 +355,7 @@ async def fetch_activism_filings(manager_id: int, since: str) -> list[dict[str, 
                             event_type=ALERT_EVENT_TYPE,
                             manager_id=event.manager_id,
                             payload=event_payload(event),
+                            occurred_at=event.detected_at,
                         ),
                     )
             inserted.append(
