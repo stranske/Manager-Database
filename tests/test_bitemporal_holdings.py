@@ -131,6 +131,37 @@ def test_holdings_as_of_preserves_versions_and_no_lookahead(tmp_path):
     assert all(int(row["filing_id"]) != 11 for row in as_of_before_v2)
 
 
+def test_holdings_as_of_subsecond_knowledge_cutoff(tmp_path):
+    """#1994: as_of must compare instants; knowledge at .500000Z is not known at .100000Z."""
+    conn = _connect(tmp_path)
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (50, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-subsec')"
+    )
+    rows = [
+        {"cusip": "594918104", "nameOfIssuer": "MICROSOFT", "sshPrnamt": 10, "value": 50},
+    ]
+    ingest_flow._replace_holdings_rows(
+        conn,
+        filing_id=50,
+        manager_id=1,
+        identifier="0000789019",
+        external_id="acc-subsec",
+        filed_date="2026-05-01",
+        parsed_rows=rows,
+        jurisdiction="us",
+    )
+    _stamp_filing_knowledge(conn, filing_id=50, knowledge_time="2026-05-01T10:30:00.500000Z")
+
+    cutoff_before_known = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
+    cutoff_exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+
+    assert point_in_time.holdings_as_of(conn, 1, cutoff_before_known) == []
+    visible = point_in_time.holdings_as_of(conn, 1, cutoff_exact)
+    assert len(visible) == 1
+    assert visible[0]["cusip"] == "594918104"
+
+
 def test_identical_reingest_is_noop(tmp_path):
     conn = _connect(tmp_path)
     conn.execute(
