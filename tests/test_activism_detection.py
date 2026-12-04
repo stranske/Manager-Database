@@ -451,9 +451,15 @@ def test_activism_delivery_keys_distinguish_event_kinds_thresholds_and_filings(
         )
         return _delivery_event_key(FiredAlert(rule=rule, event=alert, channels=rule.channels))
 
-    assert len({key(event) for event in events}) == 4
+    delivery_keys = [key(event) for event in events]
+    assert len(set(delivery_keys)) == 4
+    # Filing id alone would collapse all four domain events into one identity.
+    assert len({event.filing_id for event in events}) == 1
+    assert len({str(event.filing_id) for event in events}) == 1
     assert key(replace(first, filing_id=first.filing_id + 1)) != key(first)
     assert key(replace(first, subject_company="Updated company name")) == key(first)
+    threshold_keys = [key(event) for event in events if event.event_type == "threshold_crossing"]
+    assert len(threshold_keys) == 2 and threshold_keys[0] != threshold_keys[1]
 
 
 def test_activism_delivery_event_key_documents_deliberate_break_regression():
