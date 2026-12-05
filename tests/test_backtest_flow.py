@@ -842,28 +842,38 @@ def test_historical_larger_position_does_not_outrank_current(tmp_path):
     ]
 
 
-def test_backtest_turnover_accounts_for_overlap_between_priced_portfolios(tmp_path):
+def test_backtest_turnover_averages_transitions_between_priced_portfolios(tmp_path):
     conn = _three_quarter_reentry_fixture(tmp_path)
     _add_holding(conn, 12, "CCC000000", "CCC", 4_000_000, "2024-11-01T12:00:00Z")
+    _add_filing(conn, 13, "2024-12-31", "2025-02-01")
+    _add_holding(conn, 13, "DDD000000", "DDD", 5_000_000, "2025-02-01T12:00:00Z")
     prices = {
         "AAA": {**PRICES["AAA"], date(2024, 11, 2): 100, date(2025, 2, 1): 130},
         "CCC": {date(2024, 11, 2): 100, date(2025, 2, 1): 90},
-        "SPY": {**PRICES["SPY"], date(2024, 11, 2): 110, date(2025, 2, 1): 121},
+        "DDD": {date(2025, 2, 2): 100, date(2025, 5, 4): 100},
+        "SPY": {
+            **PRICES["SPY"],
+            date(2024, 11, 2): 110,
+            date(2025, 2, 1): 121,
+            date(2025, 2, 2): 121,
+            date(2025, 5, 4): 121,
+        },
     }
     report = run_backtest(
         conn,
         1,
         date(2024, 1, 1),
-        date(2024, 12, 31),
+        date(2025, 2, 1),
         price_adapter=_adapter(conn, prices),
-        decision_dates=[*DECISION_DATES, date(2024, 11, 1)],
+        decision_dates=[*DECISION_DATES, date(2024, 11, 1), date(2025, 2, 1)],
         persist=False,
     )
 
     assert [p.ticker for p in report.skipped] == ["BBB"]
-    # The only transition is from {AAA: 1} to {AAA: 0.5, CCC: 0.5}.
-    assert report.turnover == pytest.approx(0.5)
-    assert report.average_position_return == pytest.approx((0.2 + 0.3 - 0.1) / 3)
+    assert [p.ticker for p in report.filled] == ["AAA", "CCC", "AAA", "DDD"]
+    # The first transition trades 50% of the portfolio. The second trades 100%.
+    assert report.turnover == pytest.approx(0.75)
+    assert report.average_position_return == pytest.approx((0.2 + 0.3 - 0.1 + 0.0) / 4)
 
 
 def test_reenters_persisted_entry_and_metrics(tmp_path):
