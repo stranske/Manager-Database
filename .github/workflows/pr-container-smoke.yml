@@ -6,7 +6,7 @@
 #
 # Checks:
 # - Docker compose build for api, ui, etl
-# - Python 3.15 version in all containers
+# - Python major/minor version from each service Dockerfile
 # - pip check for api and ui
 # - Package imports and version assertions for api and ui (edgar, streamlit, psycopg)
 
@@ -38,26 +38,25 @@ jobs:
       - name: Build containers
         run: docker compose build api ui etl
 
-      - name: Check Python version for api
+      - name: Check Python versions for api, ui, and etl
         run: |
-          docker compose run --rm --no-deps --entrypoint python api -c '
-            import sys
-            assert sys.version_info[:2] == (3, 15), f"Expected Python 3.15, got {sys.version_info[:2]}"
-            print(f"api: Python {sys.version}')
+          for service in api ui etl; do
+            dockerfile="$service/Dockerfile"
+            expected=$(sed -nE 's/^FROM[[:blank:]]+python:([0-9]+\.[0-9]+)-slim([[:blank:]].*)?$/\1/p' "$dockerfile")
+            if [[ -z "$expected" ]]; then
+              echo "No versioned Python slim base image found in $dockerfile" >&2
+              exit 1
+            fi
+            docker compose run --rm --no-deps -T --entrypoint python "$service" - "$service" "$expected" <<'PYTHON'
+          import sys
 
-      - name: Check Python version for ui
-        run: |
-          docker compose run --rm --no-deps --entrypoint python ui -c '
-            import sys
-            assert sys.version_info[:2] == (3, 15), f"Expected Python 3.15, got {sys.version_info[:2]}"
-            print(f"ui: Python {sys.version}')
-
-      - name: Check Python version for etl
-        run: |
-          docker compose run --rm --no-deps --entrypoint python etl -c '
-            import sys
-            assert sys.version_info[:2] == (3, 15), f"Expected Python 3.15, got {sys.version_info[:2]}"
-            print(f"etl: Python {sys.version}')
+          service, expected_version = sys.argv[1:]
+          expected = tuple(map(int, expected_version.split(".")))
+          actual = sys.version_info[:2]
+          assert actual == expected, f"{service}: expected Python {expected}, got {actual}"
+          print(f"{service}: Python {sys.version}")
+          PYTHON
+          done
 
       - name: Run pip check for api
         run: |
@@ -67,50 +66,34 @@ jobs:
         run: |
           docker compose run --rm --no-deps --entrypoint python ui -m pip check
 
-      - name: Check package versions for api
+      - name: Check package versions for api and ui
         run: |
-          docker compose run --rm --no-deps --entrypoint python api -c '
-            import sys
-            import importlib.metadata
-            
-            # Import required packages
-            import edgar
-            import streamlit
-            import psycopg
-            
-            # Check edgartools version
-            edgartools_version = importlib.metadata.version("edgartools")
-            print(f"edgartools version: {edgartools_version}")
-            assert edgartools_version.startswith("5.62."), f"Expected edgartools 5.62.x, got {edgartools_version}"
-            
-            # Check streamlit version
-            streamlit_version = importlib.metadata.version("streamlit")
-            print(f"streamlit version: {streamlit_version}")
-            assert streamlit_version == "1.67.0", f"Expected streamlit 1.67.0, got {streamlit_version}"
-            
-            print("api: All package version checks passed")
-          '
+          for service in api ui; do
+            docker compose run --rm --no-deps -T --entrypoint python "$service" - "$service" <<'PYTHON'
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
 
-      - name: Check package versions for ui
-        run: |
-          docker compose run --rm --no-deps --entrypoint python ui -c '
-            import sys
-            import importlib.metadata
-            
-            # Import required packages
-            import edgar
-            import streamlit
-            import psycopg
-            
-            # Check edgartools version
-            edgartools_version = importlib.metadata.version("edgartools")
-            print(f"edgartools version: {edgartools_version}")
-            assert edgartools_version.startswith("5.62."), f"Expected edgartools 5.62.x, got {edgartools_version}"
-            
-            # Check streamlit version
-            streamlit_version = importlib.metadata.version("streamlit")
-            print(f"streamlit version: {streamlit_version}")
-            assert streamlit_version == "1.67.0", f"Expected streamlit 1.67.0, got {streamlit_version}"
-            
-            print("ui: All package version checks passed")
-          '
+          import edgar
+          import psycopg
+          import streamlit
+          from packaging.requirements import Requirement
+
+          service = sys.argv[1]
+          # Both Dockerfiles copy requirements.txt here before installing it.
+          requirements = {}
+          for line in Path("/tmp/req.txt").read_text().splitlines():
+              line = line.split(" #", 1)[0].strip()
+              if line and not line.startswith("#"):
+                  requirement = Requirement(line)
+                  requirements[requirement.name.lower()] = requirement.specifier
+
+          for name in ("edgartools", "streamlit"):
+              specifier = requirements[name]
+              installed = version(name)
+              assert specifier and installed in specifier, (
+                  f"{service}: expected {name}{specifier}, got {installed}"
+              )
+              print(f"{service}: {name} {installed} satisfies {specifier}")
+          PYTHON
+          done
