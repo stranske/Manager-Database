@@ -1,4 +1,4 @@
-"""Issue #1994 / #2008 gate helpers (not collected by default pytest filename rules).
+"""Issue #1994 / #2008 gate: #2007 readback, acceptance mirrors, deliberate-break guard.
 
 PR #2007 is merged on main; no active merge_guard review floor applies to that PR.
 
