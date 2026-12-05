@@ -56,6 +56,28 @@ ISSUE_1994_DELIBERATE_BREAK_AS_OF_LITERAL_TEST = (
     "test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff"
 )
 
+# Gate Python CI uses shallow checkouts (fetch-depth 1); merge-base refs are not always present.
+ISSUE_1994_ORIGIN_MAIN_REF = "origin/main"
+
+
+def _git_rev_verify(ref: str) -> bool:
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", ref],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _require_git_ref(ref: str) -> None:
+    if not _git_rev_verify(ref):
+        pytest.skip(
+            f"git ref {ref!r} not available in this checkout "
+            "(shallow CI clones omit default-branch history)"
+        )
+
 
 def test_issue_1994_recorded_acceptance_callables_exist():
     """Keep the three recorded acceptance entry points stable for operators and CI."""
@@ -100,8 +122,9 @@ def test_issue_1994_pr_2007_sqlite_comparator_carried_forward():
 
 def test_issue_1994_pr_2007_merge_commit_present_on_origin_main():
     """#2007 is merged on default branch; merge_guard review floor cannot still apply to it."""
+    _require_git_ref(ISSUE_1994_ORIGIN_MAIN_REF)
     result = subprocess.run(
-        ["git", "log", "origin/main", "--oneline", "-80"],
+        ["git", "log", ISSUE_1994_ORIGIN_MAIN_REF, "--oneline", "-80"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
@@ -116,6 +139,7 @@ def test_issue_1994_pr_2007_merge_commit_present_on_origin_main():
 
 def test_issue_1994_pr_2007_merge_head_carries_sqlite_micros_comparator():
     """#2007 merge head: reuse microsecond comparator instead of julianday rounding."""
+    _require_git_ref(f"{ISSUE_1994_PR_2007_MERGE_OID}^{{commit}}")
     result = subprocess.run(
         ["git", "show", f"{ISSUE_1994_PR_2007_MERGE_OID}:etl/point_in_time.py"],
         cwd=REPO_ROOT,
@@ -139,8 +163,9 @@ def test_issue_1994_merge_guard_review_floor_not_active_for_merged_pr_2007():
 
 def test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator():
     """#2007 merged to main: no merge_guard review floor; comparator lives on default branch."""
+    _require_git_ref(ISSUE_1994_ORIGIN_MAIN_REF)
     result = subprocess.run(
-        ["git", "show", "origin/main:etl/point_in_time.py"],
+        ["git", "show", f"{ISSUE_1994_ORIGIN_MAIN_REF}:etl/point_in_time.py"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
