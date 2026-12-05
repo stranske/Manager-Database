@@ -883,3 +883,78 @@ def test_superseded_correction_retains_stored_history():
             )
         ] == [1000, 300]
         assert conn.execute("SELECT COUNT(*) FROM holdings WHERE filing_id=20").fetchone()[0] == 3
+
+
+def test_subsecond_microsecond_boundary_knowledge_inclusion_exclusion(tmp_path):
+    """#1994: SQLite distinguishes instants one microsecond apart on both query paths."""
+    conn = _connect(tmp_path)
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (70, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-micro-k')"
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (71, 1, '13F-HR', '2026-06-30', '2026-05-01', 'us', 'acc-micro-s')"
+    )
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(701, 70, '594918104', 'MICROSOFT', 10, 50.0, 'hash-k-500', '2026-05-01T10:30:00.500000Z', NULL, 1)"
+    )
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(702, 70, '037833100', 'APPLE', 10, 50.0, 'hash-k-501', '2026-05-01T10:30:00.500001Z', NULL, 1)"
+    )
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(703, 71, '594918104', 'MICROSOFT', 10, 50.0, 'hash-s-500', '2026-05-01T09:00:00Z', "
+        "'2026-05-01T10:30:00.500000Z', 1)"
+    )
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(704, 71, '037833100', 'APPLE', 10, 50.0, 'hash-s-501', '2026-05-01T09:00:00Z', "
+        "'2026-05-01T10:30:00.500001Z', 1)"
+    )
+    conn.commit()
+
+    cutoff_exact_500 = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+    as_of_ids = {
+        int(row["holding_id"]) for row in point_in_time.holdings_as_of(conn, 1, cutoff_exact_500)
+    }
+    assert as_of_ids == {701, 704}
+
+    predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff_exact_500)
+    marker = get_placeholder(conn)
+
+    def visible_ids(filing_id: int) -> set[int]:
+        rows = conn.execute(
+            f"SELECT h.holding_id FROM holdings h WHERE h.filing_id = {marker} AND {predicate}",
+            (filing_id, *params),
+        ).fetchall()
+        return {int(row["holding_id"] if hasattr(row, "keys") else row[0]) for row in rows}
+
+    assert visible_ids(70) == {701}
+    assert visible_ids(71) == {704}
+    _holding_ids_as_of_vs_visibility_sql(conn, manager_id=1, filing_id=70, cutoff=cutoff_exact_500)
+    _holding_ids_as_of_vs_visibility_sql(conn, manager_id=1, filing_id=71, cutoff=cutoff_exact_500)
+
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (72, 1, '13F-HR', '2026-09-30', '2026-05-01', 'us', 'acc-micro-offset')"
+    )
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(705, 72, '594918104', 'MICROSOFT', 10, 50.0, 'hash-offset', "
+        "'2026-05-01T12:30:00.500000+02:00', NULL, 1)"
+    )
+    conn.commit()
+    offset_ids = {
+        int(row["holding_id"])
+        for row in point_in_time.holdings_as_of(conn, 1, cutoff_exact_500)
+        if int(row["filing_id"]) == 72
+    }
+    assert offset_ids == {705}
