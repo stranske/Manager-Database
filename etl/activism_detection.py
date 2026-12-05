@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 from adapters.base import get_placeholder, is_postgres, is_sqlite
@@ -39,6 +40,7 @@ class ActivismEvent:
     previous_pct: float | None
     delta_pct: float | None
     threshold_crossed: float | None = None
+    detected_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 def _serialize_json(value: Any) -> str:
@@ -348,8 +350,13 @@ def insert_activism_events(conn: Any, events: Iterable[ActivismEvent]) -> list[A
     """Persist detected activism events, skipping duplicates on reruns."""
     ensure_activism_events_table(conn)
     ph = get_placeholder(conn)
+    sqlite_mode = is_sqlite(conn)
     inserted: list[ActivismEvent] = []
     for event in events:
+        # SQLite's legacy timestamps are UTC stored without a timezone suffix.
+        detected_at: str | datetime = event.detected_at
+        if sqlite_mode:
+            detected_at = event.detected_at.astimezone(UTC).replace(tzinfo=None).isoformat(sep=" ")
         params = (
             event.manager_id,
             event.filing_id,
@@ -360,12 +367,13 @@ def insert_activism_events(conn: Any, events: Iterable[ActivismEvent]) -> list[A
             event.previous_pct,
             event.delta_pct,
             event.threshold_crossed,
+            detected_at,
         )
         cursor = conn.execute(
             "INSERT INTO activism_events("
             "manager_id, filing_id, event_type, subject_company, subject_cusip, "
-            "ownership_pct, previous_pct, delta_pct, threshold_crossed"
-            f") VALUES ({', '.join([ph] * 9)}) "
+            "ownership_pct, previous_pct, delta_pct, threshold_crossed, detected_at"
+            f") VALUES ({', '.join([ph] * 10)}) "
             "ON CONFLICT DO NOTHING",
             params,
         )
@@ -407,7 +415,7 @@ def fire_alerts_for_event(conn: Any, event: AlertEvent) -> int:
 
 def event_payload(event: ActivismEvent) -> dict[str, Any]:
     payload = asdict(event)
-    payload["event_type"] = event.event_type
+    payload.pop("detected_at")
     return payload
 
 

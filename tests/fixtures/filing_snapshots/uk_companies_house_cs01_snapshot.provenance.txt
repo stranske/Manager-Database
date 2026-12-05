@@ -1,0 +1,17 @@
+Source: Companies House public filing history, electronically filed CS01
+Confirmation Statement (CS01(ef)). Received 22 March 2026 for the statement
+dated 21 March 2026. Source PDF SHA-256:
+203de05b4334f485074b18d66c95e576237863c3b1346e7bd43cc53289610810
+
+Retained input: Page 1, with the original field labels, field placement,
+dates, and non-barcode graphics. The company name and number were replaced
+with Mersey Snapshot Trading Ltd and NI654321. The filing reference and
+barcode were removed, along with the later pages and original metadata.
+
+The page text was converted from the source's embedded font encoding to
+standard PDF text in a FlateDecode stream. The snapshot exercises that
+redacted layout and encoding. The original embedded font encoding is
+outside this coverage.
+
+The nightly regression reads this retained filing excerpt from disk.
+tests/test_uk_adapter.py also exercises minimal PDF bytes built in test code.

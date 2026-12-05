@@ -15,7 +15,7 @@ from alembic.config import Config
 
 from adapters.prices import PriceAdapter, fetch_yfinance_prices
 from alembic import command
-from etl import backtest_flow
+from etl import backtest_flow, point_in_time
 from etl.backtest_flow import (
     BacktestReport,
     Position,
@@ -23,6 +23,8 @@ from etl.backtest_flow import (
     persist_backtest,
     run_backtest,
     select_new_buys,
+    visible_holdings,
+    visible_reporting_filings,
 )
 from scripts import backtest_report
 
@@ -197,6 +199,22 @@ def test_backtest_risk_metrics_match_hand_computed_two_quarter_portfolios(
     assert report.max_drawdown == pytest.approx(max_drawdown)
     # Replacing the entire AAA sleeve with BBB buys and sells one unit each.
     assert report.turnover == pytest.approx(1.0)
+
+
+def test_fractional_second_knowledge_excluded_from_visible_filings_and_holdings(tmp_path):
+    """#1994: knowledge after decision_cutoff subseconds must not appear in backtest visibility."""
+    conn = _connect(tmp_path)
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T23:59:59.500000Z")
+    conn.commit()
+    decision = date(2024, 5, 1)
+    assert visible_reporting_filings(conn, 1, decision) == {}
+    assert visible_holdings(conn, 1, decision) == []
+    cutoff_before_late = datetime(2024, 5, 1, 23, 59, 59, tzinfo=UTC)
+    assert point_in_time.holdings_as_of(conn, 1, cutoff_before_late) == []
+    cutoff_exact_late = datetime(2024, 5, 1, 23, 59, 59, 500_000, tzinfo=UTC)
+    assert len(point_in_time.holdings_as_of(conn, 1, cutoff_exact_late)) == 1
+    assert len(point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 2, tzinfo=UTC))) == 1
 
 
 def test_no_lookahead_ignores_a_later_known_holding(tmp_path):

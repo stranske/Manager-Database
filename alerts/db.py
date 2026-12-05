@@ -266,13 +266,7 @@ def insert_alert_history(conn: Any, fired_alerts: list[FiredAlert]) -> list[int]
 
 
 def _delivery_event_key(fired: FiredAlert) -> str:
-    """Identify filing replays independently of their newly generated timestamp.
-
-    Conviction crowded-trade and contrarian dispatches key on payload (which
-    carries report_date) without occurred_at because those producers do not set
-    a stable occurred_at on retry. Other event producers must preserve
-    occurred_at and payload on retry.
-    """
+    """Identify retries of the same rule and domain event."""
     event = fired.event
     identity: dict[str, Any] = {
         "rule_id": fired.rule.rule_id,
@@ -284,7 +278,18 @@ def _delivery_event_key(fired: FiredAlert) -> str:
             identity["filing_id"] = event.payload["filing_id"]
         else:
             identity["payload"] = event.payload
+    elif (
+        event.event_type == "activism_event"
+        and event.payload.get("filing_id") is not None
+        and event.payload.get("event_type") is not None
+    ):
+        # Retained domain events may be redispatched with a new wall-clock; rule windows still
+        # use event.occurred_at from the producer, but delivery claims must not include it here.
+        identity["filing_id"] = event.payload["filing_id"]
+        identity["activism_event_type"] = event.payload["event_type"]
+        identity["threshold_crossed"] = event.payload.get("threshold_crossed")
     elif event.event_type in ("crowded_trade_change", "contrarian_signal"):
+        # Conviction payloads carry report_date, the stable replay date.
         identity["payload"] = event.payload
     else:
         identity["payload"] = event.payload
