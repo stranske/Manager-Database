@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 from alembic.config import Config
 
-from adapters.base import get_placeholder
 from adapters.prices import PriceAdapter, fetch_yfinance_prices
 from alembic import command
 from etl import backtest_flow, point_in_time
@@ -218,32 +217,35 @@ def test_fractional_second_knowledge_excluded_from_visible_filings_and_holdings(
     assert len(point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 2, tzinfo=UTC))) == 1
 
 
-def test_fractional_second_just_after_cutoff_excluded_from_backtest_visibility(tmp_path):
-    """#1994: knowledge at .500001Z is excluded at cutoff .500000Z (filing visibility path)."""
+def test_fractional_second_just_after_cutoff_excluded_from_backtest_visibility(
+    tmp_path, monkeypatch
+):
+    """#1994: a filing with only late-known holdings is excluded at the decision cutoff."""
     conn = _connect(tmp_path)
     _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_filing(conn, 11, "2023-12-31", "2024-05-01")
     _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T23:59:59.500000Z")
-    _add_holding(conn, 10, "BBB000000", "BBB", 6_000_000.0, "2024-05-01T23:59:59.500001Z")
+    _add_holding(conn, 11, "BBB000000", "BBB", 6_000_000.0, "2024-05-01T23:59:59.500001Z")
     conn.commit()
 
     cutoff_exact = datetime(2024, 5, 1, 23, 59, 59, 500_000, tzinfo=UTC)
-    as_of_result = point_in_time.holdings_as_of(conn, 1, cutoff_exact)
-    assert len(as_of_result) == 1
-    assert as_of_result[0]["cusip"] == "AAA000000"
-
-    cutoff_after = datetime(2024, 5, 1, 23, 59, 59, 500_001, tzinfo=UTC)
-    assert len(point_in_time.holdings_as_of(conn, 1, cutoff_after)) == 2
-
-    predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff_exact)
-    marker = get_placeholder(conn)
-    vis_cusips = {
-        row[0]
-        for row in conn.execute(
-            f"SELECT h.cusip FROM holdings h WHERE h.filing_id = {marker} AND {predicate}",
-            (10, *params),
-        ).fetchall()
+    monkeypatch.setattr(backtest_flow, "decision_cutoff", lambda _: cutoff_exact)
+    decision = cutoff_exact.date()
+    assert visible_reporting_filings(conn, 1, decision) == {date(2024, 3, 31): 10}
+    assert {row["cusip"] for row in point_in_time.holdings_as_of(conn, 1, cutoff_exact)} == {
+        "AAA000000"
     }
-    assert vis_cusips == {"AAA000000"}
+
+    cutoff_after = cutoff_exact.replace(microsecond=500_001)
+    monkeypatch.setattr(backtest_flow, "decision_cutoff", lambda _: cutoff_after)
+    assert visible_reporting_filings(conn, 1, decision) == {
+        date(2024, 3, 31): 10,
+        date(2023, 12, 31): 11,
+    }
+    assert {row["cusip"] for row in point_in_time.holdings_as_of(conn, 1, cutoff_after)} == {
+        "AAA000000",
+        "BBB000000",
+    }
 
 
 def test_no_lookahead_ignores_a_later_known_holding(tmp_path):

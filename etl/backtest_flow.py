@@ -24,7 +24,6 @@ from typing import Any
 from adapters.base import get_placeholder, get_table_columns
 from adapters.prices import PriceAdapter
 from etl.point_in_time import (
-    _append_instant_cutoff_param,
     _as_of_literal,
     _instant_compare_sql,
     holdings_as_of,
@@ -343,7 +342,7 @@ def visible_reporting_filings(conn: Any, manager_id: int, as_of: date) -> dict[d
             " AND (NOT EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id)"
             f" OR EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id AND {knowledge_cutoff}))"
         )
-        _append_instant_cutoff_param(params, conn, _as_of_literal(decision_cutoff(as_of)))
+        params.append(_as_of_literal(decision_cutoff(as_of)))
     selected: dict[date, tuple[int, tuple[str, bool, int]]] = {}
     for filing_id, filed_date, period_value, kind in conn.execute(query, tuple(params)).fetchall():
         reporting_period = _coerce_date(period_value)

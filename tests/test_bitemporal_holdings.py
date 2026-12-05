@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -16,13 +16,18 @@ _EQUIVALENT_KNOWLEDGE_TIME_FORMS = (
     "2026-05-01T10:30:00.500000Z",
     "2026-05-01T10:30:00.500000+00:00",
     "2026-05-01T12:30:00.500000+02:00",
+    "2026-05-01T10:30:00.5Z",
+    "2026-05-01T10:30:00.500+00:00",
+    "2026-05-01T12:30:00.5+02:00",
 )
 _EQUIVALENT_SUPERSEDE_TIME_FORMS = (
     "2026-05-01T11:00:00.500000Z",
     "2026-05-01T11:00:00.500000+00:00",
     "2026-05-01T13:00:00.500000+02:00",
+    "2026-05-01T11:00:00.5Z",
+    "2026-05-01T11:00:00.500+00:00",
+    "2026-05-01T13:00:00.5+02:00",
 )
-_EQUIVALENT_INSTANT_CUTOFF = datetime(2026, 5, 1, 10, 45, 0, 500_000, tzinfo=UTC)
 
 
 def _holding_ids_as_of_vs_visibility_sql(
@@ -54,9 +59,8 @@ def _assert_equivalent_instant_forms_agree(
     *,
     manager_id: int,
     filing_id: int,
-    cutoff: datetime = _EQUIVALENT_INSTANT_CUTOFF,
 ) -> None:
-    """Z, +00:00, and offset timestamps must agree for knowledge_time and superseded_at."""
+    """Equivalent instants must agree at both visibility boundaries."""
     marker = get_placeholder(conn)
     conn.execute(f"DELETE FROM holdings WHERE filing_id = {marker}", (filing_id,))
     conn.execute(
@@ -72,28 +76,9 @@ def _assert_equivalent_instant_forms_agree(
     ).fetchone()
     holding_id = int(holding_row["holding_id"] if hasattr(holding_row, "keys") else holding_row[0])
 
-    knowledge_id_sets: list[set[int]] = []
-    for knowledge_time in _EQUIVALENT_KNOWLEDGE_TIME_FORMS:
-        conn.execute(
-            f"UPDATE holdings SET knowledge_time = {marker} "
-            f"WHERE filing_id = {marker} AND holding_id = {marker}",
-            (knowledge_time, filing_id, holding_id),
-        )
-        conn.commit()
-        ids, _ = _holding_ids_as_of_vs_visibility_sql(
-            conn, manager_id=manager_id, filing_id=filing_id, cutoff=cutoff
-        )
-        knowledge_id_sets.append(ids)
-    assert len({frozenset(s) for s in knowledge_id_sets}) == 1
-    assert knowledge_id_sets[0] == {holding_id}
-
-    conn.execute(
-        f"UPDATE holdings SET superseded_at = NULL WHERE filing_id = {marker} AND holding_id = {marker}",
-        (filing_id, holding_id),
-    )
-    conn.commit()
-
-    supersede_id_sets: list[set[int]] = []
+    knowledge_cutoff = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+    supersede_cutoff = datetime(2026, 5, 1, 11, 0, 0, 500_000, tzinfo=UTC)
+    tick = timedelta(microseconds=1)
     for knowledge_time, superseded_at in zip(
         _EQUIVALENT_KNOWLEDGE_TIME_FORMS, _EQUIVALENT_SUPERSEDE_TIME_FORMS, strict=True
     ):
@@ -103,12 +88,16 @@ def _assert_equivalent_instant_forms_agree(
             (knowledge_time, superseded_at, filing_id, holding_id),
         )
         conn.commit()
-        ids, _ = _holding_ids_as_of_vs_visibility_sql(
-            conn, manager_id=manager_id, filing_id=filing_id, cutoff=cutoff
-        )
-        supersede_id_sets.append(ids)
-    assert len({frozenset(s) for s in supersede_id_sets}) == 1
-    assert supersede_id_sets[0] == {holding_id}
+        for cutoff, expected in (
+            (knowledge_cutoff - tick, set()),
+            (knowledge_cutoff, {holding_id}),
+            (supersede_cutoff - tick, {holding_id}),
+            (supersede_cutoff, set()),
+        ):
+            ids, _ = _holding_ids_as_of_vs_visibility_sql(
+                conn, manager_id=manager_id, filing_id=filing_id, cutoff=cutoff
+            )
+            assert ids == expected, (knowledge_time, superseded_at, cutoff)
 
 
 _SUBSECOND_KNOWLEDGE_TIME = "2026-05-01T10:30:00.500000Z"
@@ -885,76 +874,42 @@ def test_superseded_correction_retains_stored_history():
         assert conn.execute("SELECT COUNT(*) FROM holdings WHERE filing_id=20").fetchone()[0] == 3
 
 
-def test_subsecond_microsecond_boundary_knowledge_inclusion_exclusion(tmp_path):
-    """#1994: SQLite distinguishes instants one microsecond apart on both query paths."""
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("2026-05-01T10:30:00.500000Z", "2026-05-01T10:30:00.500001Z"),
+        ("2026-05-01T10:30:00.999999Z", "2026-05-01T10:30:01Z"),
+    ],
+    ids=["same-second", "across-second"],
+)
+def test_subsecond_microsecond_boundary_knowledge_inclusion_exclusion(tmp_path, first, second):
+    """#1994: SQLite distinguishes adjacent instants on both holdings query paths."""
     conn = _connect(tmp_path)
     conn.execute(
         "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
-        "VALUES (70, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-micro-k')"
+        "VALUES (70, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-micro')"
     )
-    conn.execute(
-        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
-        "VALUES (71, 1, '13F-HR', '2026-06-30', '2026-05-01', 'us', 'acc-micro-s')"
-    )
-    conn.execute(
+    conn.executemany(
         "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
-        "content_hash, knowledge_time, superseded_at, version) VALUES "
-        "(701, 70, '594918104', 'MICROSOFT', 10, 50.0, 'hash-k-500', '2026-05-01T10:30:00.500000Z', NULL, 1)"
-    )
-    conn.execute(
-        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
-        "content_hash, knowledge_time, superseded_at, version) VALUES "
-        "(702, 70, '037833100', 'APPLE', 10, 50.0, 'hash-k-501', '2026-05-01T10:30:00.500001Z', NULL, 1)"
-    )
-    conn.execute(
-        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
-        "content_hash, knowledge_time, superseded_at, version) VALUES "
-        "(703, 71, '594918104', 'MICROSOFT', 10, 50.0, 'hash-s-500', '2026-05-01T09:00:00Z', "
-        "'2026-05-01T10:30:00.500000Z', 1)"
-    )
-    conn.execute(
-        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
-        "content_hash, knowledge_time, superseded_at, version) VALUES "
-        "(704, 71, '037833100', 'APPLE', 10, 50.0, 'hash-s-501', '2026-05-01T09:00:00Z', "
-        "'2026-05-01T10:30:00.500001Z', 1)"
+        "content_hash, knowledge_time, superseded_at, version) "
+        "VALUES (?, 70, ?, 'ISSUER', 10, 50.0, ?, ?, ?, 1)",
+        [
+            (701, "594918104", "hash-k-first", first, None),
+            (702, "037833100", "hash-k-second", second, None),
+            (703, "88160R101", "hash-s-first", "2026-05-01T09:00:00Z", first),
+            (704, "02079K305", "hash-s-second", "2026-05-01T09:00:00Z", second),
+        ],
     )
     conn.commit()
 
-    cutoff_exact_500 = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
-    as_of_ids = {
-        int(row["holding_id"]) for row in point_in_time.holdings_as_of(conn, 1, cutoff_exact_500)
-    }
-    assert as_of_ids == {701, 704}
-
-    predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff_exact_500)
-    marker = get_placeholder(conn)
-
-    def visible_ids(filing_id: int) -> set[int]:
-        rows = conn.execute(
-            f"SELECT h.holding_id FROM holdings h WHERE h.filing_id = {marker} AND {predicate}",
-            (filing_id, *params),
-        ).fetchall()
-        return {int(row["holding_id"] if hasattr(row, "keys") else row[0]) for row in rows}
-
-    assert visible_ids(70) == {701}
-    assert visible_ids(71) == {704}
-    _holding_ids_as_of_vs_visibility_sql(conn, manager_id=1, filing_id=70, cutoff=cutoff_exact_500)
-    _holding_ids_as_of_vs_visibility_sql(conn, manager_id=1, filing_id=71, cutoff=cutoff_exact_500)
-
-    conn.execute(
-        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
-        "VALUES (72, 1, '13F-HR', '2026-09-30', '2026-05-01', 'us', 'acc-micro-offset')"
-    )
-    conn.execute(
-        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
-        "content_hash, knowledge_time, superseded_at, version) VALUES "
-        "(705, 72, '594918104', 'MICROSOFT', 10, 50.0, 'hash-offset', "
-        "'2026-05-01T12:30:00.500000+02:00', NULL, 1)"
-    )
-    conn.commit()
-    offset_ids = {
-        int(row["holding_id"])
-        for row in point_in_time.holdings_as_of(conn, 1, cutoff_exact_500)
-        if int(row["filing_id"]) == 72
-    }
-    assert offset_ids == {705}
+    first_cutoff = datetime.fromisoformat(first)
+    second_cutoff = datetime.fromisoformat(second)
+    for cutoff, expected in (
+        (first_cutoff - timedelta(microseconds=1), {703, 704}),
+        (first_cutoff, {701, 704}),
+        (second_cutoff, {701, 702}),
+    ):
+        ids, _ = _holding_ids_as_of_vs_visibility_sql(
+            conn, manager_id=1, filing_id=70, cutoff=cutoff
+        )
+        assert ids == expected
