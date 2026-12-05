@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Generator
+from datetime import UTC, datetime
 
 import pytest
 
@@ -63,3 +64,34 @@ def test_sqlite_micros_expr_orders_adjacent_instants(sqlite_conn):
     for ts, cutoff, expected in cases:
         row = sqlite_conn.execute(cmp_sql, (cutoff, ts)).fetchone()
         assert int(row["ok"]) == expected, (ts, cutoff)
+
+
+def test_as_of_literal_preserves_fractional_utc_suffixes():
+    """#1994: cutoff serialization must not truncate knowledge_time fractions."""
+    early = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
+    exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+    assert point_in_time._as_of_literal(early) == "2026-05-01T10:30:00.100000Z"
+    assert point_in_time._as_of_literal(exact) == "2026-05-01T10:30:00.500000Z"
+
+
+@pytest.fixture
+def bitemporal_sqlite_conn(tmp_path) -> Generator[sqlite3.Connection]:
+    conn = sqlite3.connect(tmp_path / "visibility.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE holdings (holding_id INTEGER PRIMARY KEY, knowledge_time TEXT, superseded_at TEXT)"
+    )
+    yield conn
+    conn.close()
+
+
+def test_holdings_visibility_sqlite_one_bound_cutoff_per_comparison(bitemporal_sqlite_conn):
+    """Each instant comparison reuses a single bound cutoff placeholder."""
+    cutoff = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+    predicate, params = point_in_time.holdings_visibility_sql(bitemporal_sqlite_conn, cutoff)
+    assert predicate.count("?") == 2
+    assert "julianday" not in predicate.lower()
+    assert params == (
+        point_in_time._as_of_literal(cutoff),
+        point_in_time._as_of_literal(cutoff),
+    )
