@@ -349,7 +349,8 @@ class RAGSearchChain:
                     "SELECT h.cusip, h.name_of_issuer, h.shares, h.value_usd, f.manager_id, "
                     f"{holding_id_column}, h.filing_id, f.url, f.filed_date, {metadata_select} "
                     "FROM holdings h JOIN filings f ON f.filing_id = h.filing_id "
-                    f"WHERE {holding_where} ORDER BY f.filed_date DESC LIMIT 8",
+                    f"WHERE {holding_where} "
+                    f"ORDER BY f.filed_date DESC, {holding_id_column} DESC LIMIT 8",
                     tuple(holding_params),
                 ).fetchall()
                 if holding_rows:

@@ -276,15 +276,22 @@ def test_structured_search_returns_holdings_and_sources():
     conn.close()
 
 
-def test_holding_evidence_links_to_filing_outside_recent_window(monkeypatch):
+def _build_db_with_holding_outside_recent_filings() -> sqlite3.Connection:
     conn = _build_db()
-    url = "https://example.com/filings/1"
-    conn.execute("UPDATE filings SET filing_id = 1, url = ? WHERE filing_id = 11", (url,))
+    conn.execute(
+        "UPDATE filings SET filing_id = 1, url = 'https://example.com/filings/1' "
+        "WHERE filing_id = 11"
+    )
     conn.execute("UPDATE holdings SET filing_id = 1 WHERE holding_id = 1")
     conn.executemany(
         "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (?, 1, '13F-HR', ?, ?)",
         [(i, f"2026-03-0{i}", f"https://example.com/filings/{i}") for i in range(2, 7)],
     )
+    return conn
+
+
+def test_holding_evidence_links_to_filing_outside_recent_window(monkeypatch):
+    conn = _build_db_with_holding_outside_recent_filings()
     llm = FakeLLM("Elliott holds 1000 shares of Apple.")
     chain = RAGSearchChain(llm=llm, db_conn=conn)
     monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
@@ -301,7 +308,7 @@ def test_holding_evidence_links_to_filing_outside_recent_window(monkeypatch):
     assert len(holdings) == 1, "The displayed Apple holding needs its own filing citation"
     source = holdings[0]
     assert source["locator"]["holding_id"] == source["locator"]["filing_id"] == 1
-    assert source["filing_url"] == source["locator"]["url"] == url
+    assert source["filing_url"] == source["locator"]["url"] == "https://example.com/filings/1"
     assert "shares=1000, value_usd=150000.0" in source["excerpt"]
     assert source["excerpt"] in llm.prompts[0]
     assert source["source_id"] in llm.prompts[0]
@@ -348,6 +355,28 @@ def test_holding_evidence_ids_are_stable_and_distinguish_corrections(monkeypatch
     assert updated["locator"]["superseded_at"] is None
     assert updated["locator"]["version"] == 2
     assert "shares=1200, value_usd=180000.0" in updated["excerpt"]
+
+
+def test_holding_evidence_replays_same_rows_at_same_date_limit(monkeypatch):
+    conn = _build_db()
+    conn.executemany(
+        "INSERT INTO holdings (holding_id, filing_id, name_of_issuer, shares) "
+        "VALUES (?, 11, ?, 1000)",
+        [(i, f"Issuer {i}") for i in range(2, 11)],
+    )
+    chain = RAGSearchChain(llm=FakeLLM("Holdings answer."), db_conn=conn)
+    monkeypatch.setattr(chain, "_vector_search", lambda *a, **kw: [])
+    try:
+        first = chain.run("What does Elliott hold?")
+        replay = chain.run("What does Elliott hold?")
+    finally:
+        conn.close()
+
+    holdings = [s for s in first["sources"] if s["source_type"] == "holding"]
+    assert [s["locator"]["holding_id"] for s in holdings] == list(range(10, 2, -1))
+    assert [s["evidence_id"] for s in holdings] == [
+        s["evidence_id"] for s in replay["sources"] if s["source_type"] == "holding"
+    ]
 
 
 def test_run_combines_vector_and_structured_context(monkeypatch):

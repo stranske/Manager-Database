@@ -1086,13 +1086,17 @@ def test_chat_api_rag_search_returns_crowding_evidence_unchanged(monkeypatch):
 
 
 def test_chat_api_rag_search_returns_holding_locator_and_excerpt(monkeypatch):
-    from tests.test_rag_search_chain import FakeLLM, _build_db
+    from tests.test_rag_search_chain import FakeLLM, _build_db_with_holding_outside_recent_filings
 
     llm = FakeLLM("Elliott holds 1000 shares of Apple.")
     monkeypatch.delenv("CHAT_CHAIN_FALLBACK_MODE", raising=False)
     monkeypatch.delenv("LLM_ZONE", raising=False)
     monkeypatch.setattr("chains.rag_search.search_documents", lambda *a, **kw: [])
-    monkeypatch.setattr(chat_api_module, "connect_db", lambda *args, **kwargs: _build_db())
+    monkeypatch.setattr(
+        chat_api_module,
+        "connect_db",
+        lambda *args, **kwargs: _build_db_with_holding_outside_recent_filings(),
+    )
     monkeypatch.setattr(
         chat_api_module,
         "_build_chat_client_info",
@@ -1110,7 +1114,7 @@ def test_chat_api_rag_search_returns_holding_locator_and_excerpt(monkeypatch):
     assert body["chain_used"] == "rag_search"
     [holding] = [source for source in body["sources"] if source["source_type"] == "holding"]
     assert holding["locator"]["holding_id"] == 1
-    assert holding["locator"]["filing_id"] == 11
-    assert holding["locator"]["url"] == "https://example.com/filings/11"
+    assert holding["locator"]["filing_id"] == 1
+    assert holding["locator"]["url"] == "https://example.com/filings/1"
     assert "shares=1000, value_usd=150000.0" in holding["excerpt"]
     assert holding["excerpt"] in llm.prompts[0]
