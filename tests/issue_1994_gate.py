@@ -13,14 +13,21 @@ Run acceptance locally (disposable ``pgvector/pgvector:pg16`` + ``MGRDB_PG_TEST_
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
+
+import pytest
 
 from tests import test_backtest_flow as backtest_flow_tests
 from tests import test_bitemporal_holdings as bitemporal_tests
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Recorded merge commit for stranske/Manager-Database#2007 (delivered on origin/main).
+ISSUE_1994_PR_2007_MERGE_OID = "1252539d8c2784da126231ac1cfca3e0cfc51693"
 
 ISSUE_1994_POSTGRES_PRECISION_TEST = "test_holdings_as_of_instant_precision_postgres"
 
@@ -104,11 +111,28 @@ def test_issue_1994_pr_2007_merge_commit_present_on_origin_main():
     merged_lines = [line for line in result.stdout.splitlines() if "(#2007)" in line]
     assert merged_lines, "expected origin/main history to contain merged PR #2007"
     assert any("1994" in line or "2007" in line for line in merged_lines)
+    assert any(ISSUE_1994_PR_2007_MERGE_OID.startswith(line.split()[0]) for line in merged_lines)
+
+
+def test_issue_1994_pr_2007_merge_head_carries_sqlite_micros_comparator():
+    """#2007 merge head: reuse microsecond comparator instead of julianday rounding."""
+    result = subprocess.run(
+        ["git", "show", f"{ISSUE_1994_PR_2007_MERGE_OID}:etl/point_in_time.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    source = result.stdout
+    assert "def _sqlite_instant_micros_expr" in source
+    assert "julianday" not in _instant_compare_block(source).lower()
 
 
 def test_issue_1994_merge_guard_review_floor_not_active_for_merged_pr_2007():
     """merge_guard review-floor follow-up for #2007 is N/A once #2007 is on main."""
     test_issue_1994_pr_2007_merge_commit_present_on_origin_main()
+    test_issue_1994_pr_2007_merge_head_carries_sqlite_micros_comparator()
     test_issue_1994_pr_2007_sqlite_comparator_carried_forward()
     test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator()
 
@@ -146,3 +170,118 @@ def test_issue_1994_as_of_literal_retains_subsecond_fraction_by_default():
     literal = point_in_time._as_of_literal(instant)
     assert literal.endswith("123456Z"), literal
     assert literal == "2026-05-01T10:30:00.123456Z"
+
+
+def _run_issue_1994_acceptance_pytest(extra_args: list[str]) -> None:
+    cmd = [sys.executable, "-m", "pytest", *extra_args]
+    result = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    tail = (result.stdout + result.stderr)[-12000:]
+    assert result.returncode == 0, f"pytest failed (exit {result.returncode}):\n{tail}"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_issue_suite_command_exits_zero():
+    """Mirror acceptance: full issue suite with disposable Postgres."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            "-rs",
+            "tests/test_bitemporal_holdings.py",
+            "tests/test_backtest_flow.py",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_boundary_k_command_exits_zero():
+    """Mirror acceptance: adjacent-instant boundary selector ``-k`` expression."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_bitemporal_holdings.py",
+            "tests/test_backtest_flow.py",
+            "-k",
+            ISSUE_1994_BOUNDARY_PYTEST_K_EXPRESSION,
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_recorded_three_named_tests_exits_zero():
+    """Mirror acceptance: precision Postgres test plus both named amendment tests."""
+    targets = [
+        f"tests/test_bitemporal_holdings.py::{ISSUE_1994_POSTGRES_PRECISION_TEST}",
+        f"tests/test_backtest_flow.py::{ISSUE_1994_NAMED_AMENDMENT_TESTS[0]}",
+        f"tests/test_backtest_flow.py::{ISSUE_1994_NAMED_AMENDMENT_TESTS[1]}",
+    ]
+    _run_issue_1994_acceptance_pytest(["-q", "-rs", *targets, "-m", "not slow"])
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_subsecond_knowledge_cutoff_exits_zero():
+    """Mirror acceptance: live subsecond exact-cutoff visibility (restored ``_as_of_literal``)."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_bitemporal_holdings.py::{ISSUE_1994_SUBSECOND_KNOWLEDGE_CUTOFF_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+def test_issue_1994_acceptance_deliberate_truncation_break_exits_zero():
+    """Deliberate whole-second ``_as_of_literal`` must fail the guarded subsecond assertion."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        f"tests/test_bitemporal_holdings.py::{ISSUE_1994_DELIBERATE_BREAK_AS_OF_LITERAL_TEST}",
+        "-m",
+        "not slow",
+    ]
+    result = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, (result.stdout + result.stderr)[-8000:]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_disposable_postgres_schema_bootstraps():
+    """Acceptance Postgres cases require pgvector and a reset public schema."""
+    conn = bitemporal_tests._postgres_disposable_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM managers LIMIT 0")
+    finally:
+        conn.close()
