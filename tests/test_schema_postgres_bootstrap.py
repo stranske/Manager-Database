@@ -18,6 +18,8 @@ local and SQLite-only CI paths stay green. To run it:
 from __future__ import annotations
 
 import os
+import sqlite3
+from contextlib import closing
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -33,10 +35,16 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateColumn
-from sqlglot import parse_one
+from sqlglot import exp, parse_one
 
 from alembic import command
-from etl.backtest_flow import BacktestReport, Position, persist_backtest
+from etl.backtest_flow import (
+    BacktestReport,
+    Position,
+    ensure_backtest_tables,
+    persist_backtest,
+    query_backtest_runs,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_SQL = ROOT / "schema.sql"
@@ -456,6 +464,38 @@ def test_schema_sql_creates_matviews_before_their_indexes(pg_url, psycopg_module
         )
 
 
+def test_backtest_run_schema_matches_sqlite():
+    table_sql = next(
+        stmt
+        for stmt in _split_sql_statements(SCHEMA_SQL.read_text())
+        if stmt.startswith("CREATE TABLE IF NOT EXISTS backtest_runs (")
+    )
+    postgres_columns = {
+        column.name: column.sql(dialect="postgres")
+        for column in parse_one(table_sql, read="postgres").this.expressions
+        if isinstance(column, exp.ColumnDef)
+    }
+    with closing(sqlite3.connect(":memory:")) as conn:
+        ensure_backtest_tables(conn)
+        sqlite_columns = {
+            name: (column_type, not_null, default, primary_key)
+            for _, name, column_type, not_null, default, primary_key in conn.execute(
+                "PRAGMA table_info(backtest_runs)"
+            )
+        }
+
+    assert set(postgres_columns) == set(sqlite_columns)
+    for name in (
+        "average_position_return",
+        "volatility",
+        "max_drawdown",
+        "turnover",
+        "coverage_rate",
+    ):
+        assert sqlite_columns[name] == ("REAL", 0, None, 0)
+        assert postgres_columns[name] == f"{name} DOUBLE PRECISION"
+
+
 def test_backtest_provenance_migration_postgres_ddl_matches_schema():
     """Check PostgreSQL column parity even when a live server is unavailable."""
     provenance_names = {
@@ -544,6 +584,7 @@ def test_backtest_provenance_postgres_parity(pg_url, psycopg_module, bootstrap):
                         migration_conn.exec_driver_sql(legacy_run_sql)
                         migration_conn.exec_driver_sql(legacy_result_sql)
                         scripts.get_revision("025").module.upgrade()
+                        scripts.get_revision("029").module.upgrade()
             finally:
                 engine.dispose()
 
@@ -565,6 +606,15 @@ def test_backtest_provenance_postgres_parity(pg_url, psycopg_module, bootstrap):
             "SELECT ticker, source_filing_id, source_holding_id, event_period, "
             "source_knowledge_time, applied_cutoff FROM backtest_results"
         ).fetchall() == [("LEGACY", None, None, None, None, None)]
+        expected_metrics = {
+            "average_position_return": 0.15,
+            "volatility": 0.14,
+            "max_drawdown": 0.10,
+            "turnover": 0.5,
+            "coverage_rate": 0.75,
+        }
+        (legacy_run,) = query_backtest_runs(conn)
+        assert all(legacy_run[name] is None for name in expected_metrics)
         position = Position(
             date(2024, 5, 1),
             date(2024, 5, 2),
@@ -583,6 +633,7 @@ def test_backtest_provenance_postgres_parity(pg_url, psycopg_module, bootstrap):
             start_date=date(2024, 5, 1),
             end_date=date(2024, 5, 1),
             positions=[position],
+            **expected_metrics,
         )
 
         def persist():
@@ -597,6 +648,10 @@ def test_backtest_provenance_postgres_parity(pg_url, psycopg_module, bootstrap):
             )
 
         run_id = persist()
+        latest_run, _ = query_backtest_runs(conn)
+        assert latest_run["run_id"] == run_id
+        assert {name: latest_run[name] for name in expected_metrics} == expected_metrics
+        assert latest_run["as_of_cutoff"] == position.applied_cutoff
         assert conn.execute(
             "SELECT source_filing_id, source_holding_id, event_period, "
             "source_knowledge_time, applied_cutoff FROM backtest_results WHERE run_id=%s",

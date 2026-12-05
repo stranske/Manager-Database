@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import sys
@@ -25,6 +26,7 @@ from etl.backtest_flow import (
     visible_holdings,
     visible_reporting_filings,
 )
+from scripts import backtest_report
 
 # Fixture price series. Keys are (ticker) -> {date: close}.
 PRICES: dict[str, dict[date, float]] = {
@@ -155,6 +157,7 @@ def test_two_quarter_backtest_matches_hand_computed_return_and_sharpe(tmp_path):
     assert report.sharpe == pytest.approx(0.15 / (0.1 / math.sqrt(2)) * 2.0)
     assert report.sharpe == pytest.approx(4.2426406871, rel=1e-9)
     assert report.hit_rate == pytest.approx(1.0)
+    assert report.coverage_rate == pytest.approx(1.0)
 
     # Benchmark: +5% then +2% compounds to 7.1%; excess is strategy minus benchmark.
     assert report.benchmark_total_return == pytest.approx(0.071)
@@ -162,6 +165,40 @@ def test_two_quarter_backtest_matches_hand_computed_return_and_sharpe(tmp_path):
 
     tickers = sorted(p.ticker for p in report.filled)
     assert tickers == ["AAA", "BBB"]
+
+
+@pytest.mark.parametrize(
+    ("aaa_exit", "bbb_exit", "average", "volatility", "max_drawdown"),
+    [
+        (120, 220, 0.15, math.sqrt(0.02), 0.0),
+        (80, 180, -0.15, math.sqrt(0.02), 0.28),
+        (100, 200, 0.0, 0.0, 0.0),
+        (120, 180, 0.05, math.sqrt(0.18), 0.10),
+    ],
+    ids=["rising", "falling", "unchanged", "down-from-peak"],
+)
+def test_backtest_risk_metrics_match_hand_computed_two_quarter_portfolios(
+    tmp_path, aaa_exit, bbb_exit, average, volatility, max_drawdown
+):
+    conn = _two_quarter_fixture(tmp_path)
+    prices = {ticker: dict(series) for ticker, series in PRICES.items()}
+    prices["AAA"][date(2024, 8, 1)] = aaa_exit
+    prices["BBB"][date(2024, 11, 1)] = bbb_exit
+    report = run_backtest(
+        conn,
+        1,
+        date(2024, 1, 1),
+        date(2024, 12, 31),
+        price_adapter=_adapter(conn, prices),
+        decision_dates=DECISION_DATES,
+        persist=False,
+    )
+
+    assert report.average_position_return == pytest.approx(average)
+    assert report.volatility == pytest.approx(volatility)
+    assert report.max_drawdown == pytest.approx(max_drawdown)
+    # Replacing the entire AAA sleeve with BBB buys and sells one unit each.
+    assert report.turnover == pytest.approx(1.0)
 
 
 def test_fractional_second_knowledge_excluded_from_visible_filings_and_holdings(tmp_path):
@@ -230,7 +267,7 @@ def test_enforce_no_lookahead_drops_future_knowledge_rows():
     assert [row["cusip"] for row in visible] == ["AAA000000"]
 
 
-def test_missing_price_skips_position_without_crashing(tmp_path, caplog):
+def test_missing_price_skips_position_without_crashing(tmp_path, caplog, monkeypatch, capsys):
     """A position with no obtainable price is excluded and logged, not fatal."""
     conn = _connect(tmp_path)
     _add_filing(conn, 10, "2024-03-31", "2024-05-01")
@@ -263,8 +300,26 @@ def test_missing_price_skips_position_without_crashing(tmp_path, caplog):
     # Metrics reflect only the filled position, and the run completed.
     assert report.period_returns == pytest.approx([0.20])
     assert report.hit_rate == pytest.approx(1.0)
+    assert report.coverage_rate == pytest.approx(1 / 3)
+    assert report.average_position_return == pytest.approx(0.20)
+    assert report.volatility is None
+    assert report.max_drawdown == pytest.approx(0.0)
+    assert report.turnover is None
     assert "Missing price for position" in caplog.text
     assert "no resolved ticker" in caplog.text
+
+    (stored_run,) = backtest_flow.query_backtest_runs(conn)
+    assert stored_run["coverage_rate"] == pytest.approx(1 / 3)
+
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
+    assert backtest_report.main(["--json"]) == 0
+    (json_run,) = json.loads(capsys.readouterr().out)
+    assert json_run["coverage_rate"] == pytest.approx(1 / 3)
+    assert backtest_report.main([]) == 0
+    assert capsys.readouterr().out.splitlines()[-1].split()[-1] == "33.33%"
+
     # Skipped selections retain the same audit trail as filled positions.
     for position in report.skipped:
         holding_id = conn.execute(
@@ -284,14 +339,56 @@ def test_missing_price_skips_position_without_crashing(tmp_path, caplog):
         )
 
 
-def test_backtest_persists_run_and_position_rows(tmp_path):
+@pytest.mark.parametrize(
+    ("top_n", "expected_coverage"),
+    [(0, None), (10, 0.0)],
+    ids=["no-eligible-positions", "none-priced"],
+)
+def test_backtest_coverage_distinguishes_no_selections_from_no_prices(
+    tmp_path, top_n, expected_coverage, monkeypatch, capsys
+):
     conn = _two_quarter_fixture(tmp_path)
+    report = run_backtest(
+        conn,
+        1,
+        date(2024, 1, 1),
+        date(2024, 12, 31),
+        price_adapter=_adapter(conn, {"SPY": PRICES["SPY"]}),
+        decision_dates=DECISION_DATES,
+        top_n=top_n,
+    )
+
+    if top_n == 0:
+        assert not report.positions
+    else:
+        assert [p.skip_reason for p in report.positions] == ["missing_price", "missing_price"]
+    assert report.coverage_rate == expected_coverage
+    assert report.average_position_return is None
+    assert report.volatility is None
+    assert report.max_drawdown is None
+    assert report.turnover is None
+
+    (stored_run,) = backtest_flow.query_backtest_runs(conn)
+    assert stored_run["coverage_rate"] == expected_coverage
+
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
+    assert backtest_report.main(["--json"]) == 0
+    (json_run,) = json.loads(capsys.readouterr().out)
+    assert json_run["coverage_rate"] == expected_coverage
+
+
+def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
+    conn = _two_quarter_fixture(tmp_path)
+    # A 10% loss in Q2 leaves a drawdown even though the full run gains 8%.
+    prices = {**PRICES, "BBB": {**PRICES["BBB"], date(2024, 11, 1): 180}}
     report = run_backtest(
         conn,
         manager_id=1,
         start_date=date(2024, 1, 1),
         end_date=date(2024, 12, 31),
-        price_adapter=_adapter(conn),
+        price_adapter=_adapter(conn, prices),
         decision_dates=DECISION_DATES,
         entry_lag_days=1,
         holding_period_days=91,
@@ -308,7 +405,7 @@ def test_backtest_persists_run_and_position_rows(tmp_path):
     assert run_row["periods"] == 2
     assert run_row["positions"] == 2
     assert run_row["positions_skipped"] == 0
-    assert run_row["total_return"] == pytest.approx(0.32)
+    assert run_row["total_return"] == pytest.approx(0.08)
 
     result_rows = conn.execute(
         "SELECT ticker, entry_date, exit_date, position_return FROM backtest_results "
@@ -323,7 +420,75 @@ def test_backtest_persists_run_and_position_rows(tmp_path):
     runs = backtest_flow.query_backtest_runs(conn, manager_id=1)
     assert len(runs) == 1
     assert runs[0]["run_id"] == report.run_id
-    assert runs[0]["sharpe"] == pytest.approx(4.2426406871, rel=1e-9)
+    assert runs[0]["sharpe"] == pytest.approx(math.sqrt(2) / 3)
+    expected_metrics = {
+        "average_position_return": 0.05,
+        "volatility": math.sqrt(0.18),
+        "max_drawdown": 0.10,
+        "turnover": 1.0,
+        "coverage_rate": 1.0,
+    }
+    expected_provenance = {
+        "strategy_id": "high_conviction_new_buys",
+        "run_id": report.run_id,
+        "as_of_cutoff": "2024-08-01T23:59:59+00:00",
+        "disclosure_lag_days": 1,
+        "price_source": "test",
+        "benchmark": "SPY",
+    }
+    assert {name: runs[0][name] for name in expected_metrics} == pytest.approx(expected_metrics)
+    assert {name: runs[0][name] for name in expected_provenance} == expected_provenance
+
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
+    assert backtest_report.main(["--manager-id", "1"]) == 0
+    header, _, values = capsys.readouterr().out.splitlines()
+    assert header.endswith("  avg pos volatility max drawdown  turnover  coverage")
+    assert values.split()[-5:] == ["5.00%", "42.43%", "10.00%", "100.00%", "100.00%"]
+
+    assert backtest_report.main(["--manager-id", "1", "--json"]) == 0
+    (json_row,) = json.loads(capsys.readouterr().out)
+    assert {name: json_row[name] for name in expected_metrics} == pytest.approx(expected_metrics)
+    assert {name: json_row[name] for name in expected_provenance} == expected_provenance
+
+
+def test_backtest_persists_effective_pricing_window(tmp_path, monkeypatch, capsys):
+    conn = _two_quarter_fixture(tmp_path)
+    decision = DECISION_DATES[0]
+    prices = {
+        "AAA": {decision: 100.0, date(2024, 5, 2): 120.0},
+        "SPY": {decision: 100.0, date(2024, 5, 2): 105.0},
+    }
+    report = run_backtest(
+        conn,
+        1,
+        date(2024, 1, 1),
+        date(2024, 12, 31),
+        price_adapter=_adapter(conn, prices),
+        decision_dates=[decision],
+        entry_lag_days=-2,
+        holding_period_days=0,
+    )
+
+    (position,) = report.filled
+    assert position.entry_date == decision
+    assert position.exit_date == date(2024, 5, 2)
+    assert report.average_position_return == pytest.approx(0.20)
+
+    (run,) = backtest_flow.query_backtest_runs(conn)
+    assert run["disclosure_lag_days"] == 0
+    (holding_period_days,) = conn.execute(
+        "SELECT holding_period_days FROM backtest_runs WHERE run_id = ?", (report.run_id,)
+    ).fetchone()
+    assert holding_period_days == 1
+
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
+    assert backtest_report.main(["--json"]) == 0
+    (json_row,) = json.loads(capsys.readouterr().out)
+    assert json_row["disclosure_lag_days"] == 0
 
 
 @pytest.mark.parametrize(
@@ -485,6 +650,39 @@ def test_backtest_pairs_portfolio_and_benchmark_periods(tmp_path):
     assert report.period_returns == pytest.approx([0.20])
     assert report.benchmark_total_return == pytest.approx(0.05)
     assert report.excess_return == pytest.approx(0.15)
+    assert report.average_position_return == pytest.approx(0.15)
+    assert report.coverage_rate == pytest.approx(1.0)
+    assert report.turnover == pytest.approx(1.0)
+    assert report.volatility is None
+
+
+@pytest.mark.parametrize("upgrade_with", ["ensure", "alembic"])
+def test_legacy_backtest_metrics_remain_null(tmp_path, monkeypatch, upgrade_with):
+    monkeypatch.delenv("DB_URL", raising=False)
+    db_path = tmp_path / "legacy.db"
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+    command.upgrade(config, "028")
+    names = ("average_position_return", "volatility", "max_drawdown", "turnover", "coverage_rate")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO backtest_runs(strategy, start_date, end_date) "
+            "VALUES ('legacy', '2024-05-01', '2024-05-01')"
+        )
+        (row,) = backtest_flow.query_backtest_runs(conn)
+        assert all(row[name] is None for name in names)
+        assert row["as_of_cutoff"] is None
+        if upgrade_with == "ensure":
+            backtest_flow.ensure_backtest_tables(conn)
+
+    # The migration also has to tolerate SQLite files already upgraded by the harness.
+    command.upgrade(config, "029")
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(f"SELECT {', '.join(names)} FROM backtest_runs").fetchall() == [
+            (None, None, None, None, None)
+        ]
+        (row,) = backtest_flow.query_backtest_runs(conn)
+        assert all(row[name] is None for name in names)
 
 
 def test_backtest_persistence_rolls_back_provenance_when_a_later_result_insert_fails(tmp_path):
@@ -680,6 +878,40 @@ def test_historical_larger_position_does_not_outrank_current(tmp_path):
         ("CCC", 4_000_000),
         ("AAA", 3_000_000),
     ]
+
+
+def test_backtest_turnover_averages_transitions_between_priced_portfolios(tmp_path):
+    conn = _three_quarter_reentry_fixture(tmp_path)
+    _add_holding(conn, 12, "CCC000000", "CCC", 4_000_000, "2024-11-01T12:00:00Z")
+    _add_filing(conn, 13, "2024-12-31", "2025-02-01")
+    _add_holding(conn, 13, "DDD000000", "DDD", 5_000_000, "2025-02-01T12:00:00Z")
+    prices = {
+        "AAA": {**PRICES["AAA"], date(2024, 11, 2): 100, date(2025, 2, 1): 130},
+        "CCC": {date(2024, 11, 2): 100, date(2025, 2, 1): 90},
+        "DDD": {date(2025, 2, 2): 100, date(2025, 5, 4): 100},
+        "SPY": {
+            **PRICES["SPY"],
+            date(2024, 11, 2): 110,
+            date(2025, 2, 1): 121,
+            date(2025, 2, 2): 121,
+            date(2025, 5, 4): 121,
+        },
+    }
+    report = run_backtest(
+        conn,
+        1,
+        date(2024, 1, 1),
+        date(2025, 2, 1),
+        price_adapter=_adapter(conn, prices),
+        decision_dates=[*DECISION_DATES, date(2024, 11, 1), date(2025, 2, 1)],
+        persist=False,
+    )
+
+    assert [p.ticker for p in report.skipped] == ["BBB"]
+    assert [p.ticker for p in report.filled] == ["AAA", "CCC", "AAA", "DDD"]
+    # The first transition trades 50% of the portfolio. The second trades 100%.
+    assert report.turnover == pytest.approx(0.75)
+    assert report.average_position_return == pytest.approx((0.2 + 0.3 - 0.1 + 0.0) / 4)
 
 
 def test_reenters_persisted_entry_and_metrics(tmp_path):
