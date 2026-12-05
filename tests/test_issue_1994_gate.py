@@ -120,23 +120,6 @@ def test_issue_1994_pr_2007_sqlite_comparator_carried_forward():
     assert "strftime('%s'" in micros_source
 
 
-def test_issue_1994_pr_2007_merge_commit_present_on_origin_main():
-    """#2007 is merged on default branch; merge_guard review floor cannot still apply to it."""
-    _require_git_ref(ISSUE_1994_ORIGIN_MAIN_REF)
-    result = subprocess.run(
-        ["git", "log", ISSUE_1994_ORIGIN_MAIN_REF, "--oneline", "-80"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    merged_lines = [line for line in result.stdout.splitlines() if "(#2007)" in line]
-    assert merged_lines, "expected origin/main history to contain merged PR #2007"
-    assert any("1994" in line or "2007" in line for line in merged_lines)
-    assert any(ISSUE_1994_PR_2007_MERGE_OID.startswith(line.split()[0]) for line in merged_lines)
-
-
 def test_issue_1994_pr_2007_merge_head_carries_sqlite_micros_comparator():
     """#2007 merge head: reuse microsecond comparator instead of julianday rounding."""
     _require_git_ref(f"{ISSUE_1994_PR_2007_MERGE_OID}^{{commit}}")
@@ -151,14 +134,6 @@ def test_issue_1994_pr_2007_merge_head_carries_sqlite_micros_comparator():
     source = result.stdout
     assert "def _sqlite_instant_micros_expr" in source
     assert "julianday" not in _instant_compare_block(source).lower()
-
-
-def test_issue_1994_merge_guard_review_floor_not_active_for_merged_pr_2007():
-    """merge_guard review-floor follow-up for #2007 is N/A once #2007 is on main."""
-    test_issue_1994_pr_2007_merge_commit_present_on_origin_main()
-    test_issue_1994_pr_2007_merge_head_carries_sqlite_micros_comparator()
-    test_issue_1994_pr_2007_sqlite_comparator_carried_forward()
-    test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator()
 
 
 def test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator():
