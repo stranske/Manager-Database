@@ -2,7 +2,7 @@ name: Offline demo browser
 
 on:
   pull_request:
-    paths: &demo_paths
+    paths:
       - ".github/workflows/offline-demo-browser.yml"
       - ".github/workflows/ci.yml"
       - "web/**"
@@ -20,7 +20,6 @@ on:
       - "requirements.lock"
   push:
     branches: [main]
-    paths: *demo_paths
   workflow_dispatch:
 
 permissions:

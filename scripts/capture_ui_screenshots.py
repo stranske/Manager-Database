@@ -152,7 +152,7 @@ def capture_with_playwright(
     *, base_url: str, output_dir: Path, timeout_ms: int, browser_channel: str | None = None
 ) -> None:
     """Verify the offline analyst journeys and capture real browser screenshots."""
-    from playwright.sync_api import Route, sync_playwright
+    from playwright.sync_api import Request, Route, sync_playwright
 
     parsed = urlsplit(base_url)
     if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.scheme != "http":
@@ -177,7 +177,13 @@ def capture_with_playwright(
                 else:
                     route.continue_()
 
+            def record_failed_request(request: Request) -> None:
+                url = urlsplit(request.url)
+                if (url.scheme, url.netloc) == (parsed.scheme, parsed.netloc):
+                    invalid_requests.append(f"request failed: {request.url}: {request.failure}")
+
             context.route("**/*", intercept)
+            context.on("requestfailed", record_failed_request)
             context.on(
                 "response",
                 lambda response: (
@@ -194,6 +200,7 @@ def capture_with_playwright(
                 _capture_target(
                     page, target, base_url=base_url, output_dir=output_dir, timeout_ms=timeout_ms
                 )
+                page.wait_for_load_state("load", timeout=timeout_ms)
                 expected_path = urlsplit(
                     urljoin(
                         base_url.rstrip("/") + "/",

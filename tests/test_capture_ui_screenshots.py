@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import re
+import sys
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
+from scripts import capture_ui_screenshots
 from scripts.capture_ui_screenshots import (
     SCREENSHOT_TARGETS,
     assert_non_empty_pngs,
@@ -84,6 +90,53 @@ def test_capture_rejects_shell_without_page_content(tmp_path: Path) -> None:
 
     assert page.paths == []
     assert page.selectors == ["text=Holdings Delta"]
+
+
+def test_capture_rejects_stylesheet_failure_before_response_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url = "http://127.0.0.1:8501"
+    stylesheet = f"{base_url}/design-system/components.css"
+    sync_playwright = MagicMock()
+    playwright = sync_playwright.return_value.__enter__.return_value
+    context = playwright.chromium.launch.return_value.new_context.return_value
+    page = context.new_page.return_value
+    page.get_by_test_id.return_value.all_text_contents.return_value = []
+    handlers: dict[str, Callable[[SimpleNamespace], None]] = {}
+    context.on.side_effect = handlers.__setitem__
+    verified_journeys: list[str] = []
+
+    def navigate(url: str, **kwargs: object) -> None:
+        page.url = base_url + "/" if url.endswith("/index.html") else url
+        # A connection reset has no response event, and the page still renders.
+        if url.endswith("/index.html") and "requestfailed" in handlers:
+            handlers["requestfailed"](
+                SimpleNamespace(url=stylesheet, failure="net::ERR_CONNECTION_RESET")
+            )
+
+    def screenshot(*, path: str, full_page: bool) -> None:
+        Path(path).write_bytes(b"png")
+
+    page.goto.side_effect = navigate
+    page.screenshot.side_effect = screenshot
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        SimpleNamespace(Request=object, Route=object, sync_playwright=sync_playwright),
+    )
+    monkeypatch.setattr(capture_ui_screenshots, "wait_for_ui", MagicMock())
+    monkeypatch.setattr(
+        capture_ui_screenshots,
+        "_verify_journey",
+        lambda page, target, **kwargs: verified_journeys.append(target.title),
+    )
+
+    with pytest.raises(RuntimeError, match=re.escape(f"{stylesheet}: net::ERR_CONNECTION_RESET")):
+        capture_ui_screenshots.capture_with_playwright(
+            base_url=base_url, output_dir=tmp_path, timeout_ms=123
+        )
+
+    assert verified_journeys == ["Dashboard"]
 
 
 def test_assert_non_empty_pngs_fails_for_missing_or_empty_files(tmp_path: Path) -> None:
