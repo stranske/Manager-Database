@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Generator
 
 import pytest
 
@@ -17,7 +18,7 @@ class _PostgresStub:
 
 
 @pytest.fixture
-def sqlite_conn(tmp_path) -> sqlite3.Connection:
+def sqlite_conn(tmp_path) -> Generator[sqlite3.Connection]:
     conn = sqlite3.connect(tmp_path / "micros.db")
     conn.row_factory = sqlite3.Row
     yield conn
