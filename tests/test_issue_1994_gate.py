@@ -187,6 +187,74 @@ def _instant_compare_block(point_in_time_source: str) -> str:
     return point_in_time_source[start:next_def]
 
 
+def _sqlite_instant_micros_block(point_in_time_source: str) -> str:
+    """Return the ``_sqlite_instant_micros_expr`` function body from a module snapshot."""
+    marker = "def _sqlite_instant_micros_expr"
+    start = point_in_time_source.index(marker)
+    next_def = point_in_time_source.find("\ndef ", start + 1)
+    if next_def == -1:
+        return point_in_time_source[start:]
+    return point_in_time_source[start:next_def]
+
+
+def test_issue_1994_branch_head_matches_pr_2007_merge_comparator():
+    """#2007 readback: branch head reuses the merged comparator (not a julianday regression)."""
+    head_source = (REPO_ROOT / "etl" / "point_in_time.py").read_text(encoding="utf-8")
+    result = subprocess.run(
+        ["git", "show", f"{ISSUE_1994_PR_2007_MERGE_OID}:etl/point_in_time.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    merge_source = result.stdout
+    assert _instant_compare_block(head_source) == _instant_compare_block(merge_source)
+    assert _sqlite_instant_micros_block(head_source) == _sqlite_instant_micros_block(merge_source)
+    assert "julianday" not in _instant_compare_block(head_source).lower()
+
+
+def test_issue_1994_pr_2007_adjacent_instant_unit_tests_exit_zero():
+    """#2007 inclusive ``knowledge_time`` and strict ``superseded_at`` boundaries on SQLite."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_point_in_time_instant_compare.py",
+            "-k",
+            "inclusive_boundary or strict_boundary",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+def test_issue_1994_boundary_k_selector_sqlite_exits_zero():
+    """Acceptance ``-k`` boundary selector on SQLite holdings/backtest cases."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_bitemporal_holdings.py",
+            "tests/test_backtest_flow.py",
+            "-k",
+            ISSUE_1994_BOUNDARY_PYTEST_K_EXPRESSION,
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+def test_issue_1994_subsecond_knowledge_cutoff_sqlite_exits_zero():
+    """Restored ``_as_of_literal`` subsecond exact-cutoff visibility on SQLite."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_bitemporal_holdings.py::{ISSUE_1994_SUBSECOND_KNOWLEDGE_CUTOFF_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
 def test_issue_1994_as_of_literal_retains_subsecond_fraction_by_default():
     """Restored ``_as_of_literal`` must not collapse microsecond cutoffs (#1994 acceptance)."""
     from etl import point_in_time
