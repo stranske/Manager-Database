@@ -973,6 +973,7 @@ def test_reenters_persisted_entry_and_metrics(tmp_path):
 
 
 def test_older_period_amendment_does_not_retrade_persisted_current_signal(tmp_path):
+    """#1994 named amendment: prior-period correction must not retrade a persisted signal."""
     conn = _two_quarter_fixture(tmp_path)
     _add_filing(conn, 12, "2024-03-31", "2024-08-02")
     conn.execute("UPDATE filings SET type='13F-HR/A' WHERE filing_id=12")
@@ -998,6 +999,7 @@ def test_older_period_amendment_does_not_retrade_persisted_current_signal(tmp_pa
 
 
 def test_current_period_amendment_selects_only_newly_disclosed_security(tmp_path):
+    """#1994 named amendment: select_new_buys ignores unchanged sleeves on amendments."""
     conn = _two_quarter_fixture(tmp_path)
     _add_filing(conn, 12, "2024-06-30", "2024-08-03")
     conn.execute("UPDATE filings SET type='13F-HR/A' WHERE filing_id=12")

@@ -21,13 +21,14 @@ class _NowWithTz:
 
 class _DateTimeWithTzKey:
     @staticmethod
-    def now():
+    def now(*_args, **_kwargs):
+        # Prefect Cron() calls datetime.now(tz=...) during importlib.reload.
         return _NowWithTz(_TzWithKey())
 
 
 class _DateTimeWithoutKey:
     @staticmethod
-    def now():
+    def now(*_args, **_kwargs):
         return _NowWithTz(None)
 
 
