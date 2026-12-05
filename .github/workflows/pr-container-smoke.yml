@@ -1,4 +1,14 @@
 ---
+# PR Container Smoke
+#
+# Verifies Docker container builds and runtime checks for api, ui, and etl services.
+# Runs on pull requests that modify Dockerfiles, docker-compose.yml, or this workflow.
+#
+# Checks:
+# - Docker compose build for api, ui, etl
+# - Python 3.15 version in all containers
+# - pip check for api and ui
+# - Package imports and version assertions for api and ui (edgar, streamlit, psycopg)
 
 name: PR Container Smoke
 
