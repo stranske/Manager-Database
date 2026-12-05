@@ -19,18 +19,26 @@ Keepalive verification (2026-12-05, disposable ``pgvector/pgvector:pg16``):
 
 - ``python -m pytest -q -rs tests/test_bitemporal_holdings.py tests/test_backtest_flow.py -m 'not slow'`` → 79 passed
 - ``python -m pytest -q tests/test_bitemporal_holdings.py tests/test_backtest_flow.py -k '<boundary -k>' -m 'not slow'`` → 4 passed
+- ``test_holdings_as_of_instant_precision_postgres`` plus both named amendment tests → 3 passed
 - ``test_holdings_as_of_subsecond_knowledge_cutoff`` passes; deliberate truncation fails via
   ``test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff``
+- ``merge_guard`` review-floor follow-up for #2007: N/A (#2007 comparator is on ``main``; no active floor)
 """
 
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
 from tests import test_backtest_flow as backtest_flow_tests
 from tests import test_bitemporal_holdings as bitemporal_tests
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 ISSUE_1994_POSTGRES_PRECISION_TEST = "test_holdings_as_of_instant_precision_postgres"
 
@@ -104,6 +112,66 @@ def test_issue_1994_pr_2007_sqlite_comparator_carried_forward():
 def test_issue_1994_merge_guard_review_floor_not_active_for_merged_pr_2007():
     """merge_guard review-floor follow-up for #2007 is N/A once #2007 is on main."""
     test_issue_1994_pr_2007_sqlite_comparator_carried_forward()
+
+
+def test_issue_1994_as_of_literal_retains_subsecond_fraction_by_default():
+    """Restored ``_as_of_literal`` must not collapse microsecond cutoffs (#1994 acceptance)."""
+    from etl import point_in_time
+
+    instant = datetime(2026, 5, 1, 10, 30, 0, 123456, tzinfo=UTC)
+    literal = point_in_time._as_of_literal(instant)
+    assert literal.endswith("123456Z"), literal
+    assert literal == "2026-05-01T10:30:00.123456Z"
+
+
+def _run_issue_1994_acceptance_pytest(extra_args: list[str]) -> None:
+    cmd = [sys.executable, "-m", "pytest", *extra_args]
+    result = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    tail = (result.stdout + result.stderr)[-12000:]
+    assert result.returncode == 0, f"pytest failed (exit {result.returncode}):\n{tail}"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_issue_suite_command_exits_zero():
+    """Mirror acceptance: full issue suite with disposable Postgres."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            "-rs",
+            "tests/test_bitemporal_holdings.py",
+            "tests/test_backtest_flow.py",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_boundary_k_command_exits_zero():
+    """Mirror acceptance: adjacent-instant boundary selector ``-k`` expression."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_bitemporal_holdings.py",
+            "tests/test_backtest_flow.py",
+            "-k",
+            ISSUE_1994_BOUNDARY_PYTEST_K_EXPRESSION,
+            "-m",
+            "not slow",
+        ]
+    )
 
 
 @pytest.mark.skipif(
