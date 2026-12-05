@@ -22,7 +22,9 @@ Keepalive verification (2026-12-05, disposable ``pgvector/pgvector:pg16``):
 - ``test_holdings_as_of_instant_precision_postgres`` plus both named amendment tests → 3 passed
 - ``test_holdings_as_of_subsecond_knowledge_cutoff`` passes; deliberate truncation fails via
   ``test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff``
-- ``merge_guard`` review-floor follow-up for #2007: N/A (#2007 comparator is on ``main``; no active floor)
+- ``merge_guard`` review-floor follow-up for #2007: N/A (#2007 comparator on ``origin/main``;
+  ``test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator`` asserts no ``julianday`` compare)
+- Recorded three-test and subsecond acceptance mirrors added in ``test_issue_1994_acceptance_*`` helpers
 """
 
 from __future__ import annotations
@@ -112,6 +114,32 @@ def test_issue_1994_pr_2007_sqlite_comparator_carried_forward():
 def test_issue_1994_merge_guard_review_floor_not_active_for_merged_pr_2007():
     """merge_guard review-floor follow-up for #2007 is N/A once #2007 is on main."""
     test_issue_1994_pr_2007_sqlite_comparator_carried_forward()
+    test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator()
+
+
+def test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator():
+    """#2007 merged to main: no merge_guard review floor; comparator lives on default branch."""
+    result = subprocess.run(
+        ["git", "show", "origin/main:etl/point_in_time.py"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    source = result.stdout
+    assert "def _sqlite_instant_micros_expr" in source
+    assert "julianday" not in _instant_compare_block(source).lower()
+
+
+def _instant_compare_block(point_in_time_source: str) -> str:
+    """Return the ``_instant_compare_sql`` function body from a point_in_time module snapshot."""
+    marker = "def _instant_compare_sql"
+    start = point_in_time_source.index(marker)
+    next_def = point_in_time_source.find("\ndef ", start + 1)
+    if next_def == -1:
+        return point_in_time_source[start:]
+    return point_in_time_source[start:next_def]
 
 
 def test_issue_1994_as_of_literal_retains_subsecond_fraction_by_default():
@@ -172,6 +200,57 @@ def test_issue_1994_acceptance_boundary_k_command_exits_zero():
             "not slow",
         ]
     )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_recorded_three_named_tests_exits_zero():
+    """Mirror acceptance: precision Postgres test plus both named amendment tests."""
+    targets = [
+        f"tests/test_bitemporal_holdings.py::{ISSUE_1994_POSTGRES_PRECISION_TEST}",
+        f"tests/test_backtest_flow.py::{ISSUE_1994_NAMED_AMENDMENT_TESTS[0]}",
+        f"tests/test_backtest_flow.py::{ISSUE_1994_NAMED_AMENDMENT_TESTS[1]}",
+    ]
+    _run_issue_1994_acceptance_pytest(["-q", "-rs", *targets, "-m", "not slow"])
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_acceptance_subsecond_knowledge_cutoff_exits_zero():
+    """Mirror acceptance: live subsecond exact-cutoff visibility (restored ``_as_of_literal``)."""
+    _run_issue_1994_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_bitemporal_holdings.py::{ISSUE_1994_SUBSECOND_KNOWLEDGE_CUTOFF_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+def test_issue_1994_acceptance_deliberate_truncation_break_exits_nonzero():
+    """Deliberate whole-second ``_as_of_literal`` must fail the guarded subsecond assertion."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+        f"tests/test_bitemporal_holdings.py::{ISSUE_1994_DELIBERATE_BREAK_AS_OF_LITERAL_TEST}",
+        "-m",
+        "not slow",
+    ]
+    result = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, (result.stdout + result.stderr)[-8000:]
 
 
 @pytest.mark.skipif(
