@@ -91,8 +91,24 @@ def test_issue_1994_pr_2007_sqlite_comparator_carried_forward():
     assert "strftime('%s'" in micros_source
 
 
+def test_issue_1994_pr_2007_merge_commit_present_on_origin_main():
+    """#2007 is merged on default branch; merge_guard review floor cannot still apply to it."""
+    result = subprocess.run(
+        ["git", "log", "origin/main", "--oneline", "-80"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    merged_lines = [line for line in result.stdout.splitlines() if "(#2007)" in line]
+    assert merged_lines, "expected origin/main history to contain merged PR #2007"
+    assert any("1994" in line or "2007" in line for line in merged_lines)
+
+
 def test_issue_1994_merge_guard_review_floor_not_active_for_merged_pr_2007():
     """merge_guard review-floor follow-up for #2007 is N/A once #2007 is on main."""
+    test_issue_1994_pr_2007_merge_commit_present_on_origin_main()
     test_issue_1994_pr_2007_sqlite_comparator_carried_forward()
     test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator()
 
