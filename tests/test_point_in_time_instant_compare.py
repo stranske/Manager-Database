@@ -93,6 +93,18 @@ def test_as_of_literal_preserves_fractional_utc_suffixes():
     assert point_in_time._as_of_literal(exact) == "2026-05-01T10:30:00.500000Z"
 
 
+def test_whole_second_as_of_literal_collapses_distinct_subsecond_cutoffs():
+    """Truncating literals makes .100000Z and .500000Z indistinguishable as SQL bounds."""
+    early = datetime(2026, 5, 1, 10, 30, 0, 100_000, tzinfo=UTC)
+    exact = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+
+    def truncate_to_whole_seconds(as_of: datetime) -> str:
+        return as_of.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    assert point_in_time._as_of_literal(early) != point_in_time._as_of_literal(exact)
+    assert truncate_to_whole_seconds(early) == truncate_to_whole_seconds(exact)
+
+
 @pytest.fixture
 def bitemporal_sqlite_conn(tmp_path) -> Generator[sqlite3.Connection]:
     conn = sqlite3.connect(tmp_path / "visibility.db")
