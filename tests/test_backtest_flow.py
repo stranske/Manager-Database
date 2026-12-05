@@ -381,12 +381,14 @@ def test_backtest_coverage_distinguishes_no_selections_from_no_prices(
 
 def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
     conn = _two_quarter_fixture(tmp_path)
+    # A 10% loss in Q2 leaves a drawdown even though the full run gains 8%.
+    prices = {**PRICES, "BBB": {**PRICES["BBB"], date(2024, 11, 1): 180}}
     report = run_backtest(
         conn,
         manager_id=1,
         start_date=date(2024, 1, 1),
         end_date=date(2024, 12, 31),
-        price_adapter=_adapter(conn),
+        price_adapter=_adapter(conn, prices),
         decision_dates=DECISION_DATES,
         entry_lag_days=1,
         holding_period_days=91,
@@ -403,7 +405,7 @@ def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
     assert run_row["periods"] == 2
     assert run_row["positions"] == 2
     assert run_row["positions_skipped"] == 0
-    assert run_row["total_return"] == pytest.approx(0.32)
+    assert run_row["total_return"] == pytest.approx(0.08)
 
     result_rows = conn.execute(
         "SELECT ticker, entry_date, exit_date, position_return FROM backtest_results "
@@ -418,11 +420,11 @@ def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
     runs = backtest_flow.query_backtest_runs(conn, manager_id=1)
     assert len(runs) == 1
     assert runs[0]["run_id"] == report.run_id
-    assert runs[0]["sharpe"] == pytest.approx(4.2426406871, rel=1e-9)
+    assert runs[0]["sharpe"] == pytest.approx(math.sqrt(2) / 3)
     expected_metrics = {
-        "average_position_return": 0.15,
-        "volatility": math.sqrt(0.02),
-        "max_drawdown": 0.0,
+        "average_position_return": 0.05,
+        "volatility": math.sqrt(0.18),
+        "max_drawdown": 0.10,
         "turnover": 1.0,
         "coverage_rate": 1.0,
     }
@@ -443,7 +445,7 @@ def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
     assert backtest_report.main(["--manager-id", "1"]) == 0
     header, _, values = capsys.readouterr().out.splitlines()
     assert header.endswith("  avg pos volatility max drawdown  turnover  coverage")
-    assert values.split()[-5:] == ["15.00%", "14.14%", "0.00%", "100.00%", "100.00%"]
+    assert values.split()[-5:] == ["5.00%", "42.43%", "10.00%", "100.00%", "100.00%"]
 
     assert backtest_report.main(["--manager-id", "1", "--json"]) == 0
     (json_row,) = json.loads(capsys.readouterr().out)
