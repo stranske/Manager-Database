@@ -520,6 +520,8 @@ def run_backtest(
     entry or exit price is unavailable is recorded as skipped and contributes to
     the coverage denominator.
     """
+    entry_lag_days = max(0, int(entry_lag_days))
+    holding_period_days = max(1, int(holding_period_days))
     report = BacktestReport(
         strategy=strategy,
         manager_id=manager_id,
@@ -545,8 +547,8 @@ def run_backtest(
         if not selected:
             continue
 
-        entry_date = decision_date + timedelta(days=max(0, int(entry_lag_days)))
-        exit_date = entry_date + timedelta(days=max(1, int(holding_period_days)))
+        entry_date = decision_date + timedelta(days=entry_lag_days)
+        exit_date = entry_date + timedelta(days=holding_period_days)
         benchmark_return = _benchmark_return(price_adapter, benchmark_ticker, entry_date, exit_date)
 
         realized: dict[str, float] = {}

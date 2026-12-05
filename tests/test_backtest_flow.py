@@ -453,6 +453,44 @@ def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
     assert {name: json_row[name] for name in expected_provenance} == expected_provenance
 
 
+def test_backtest_persists_effective_pricing_window(tmp_path, monkeypatch, capsys):
+    conn = _two_quarter_fixture(tmp_path)
+    decision = DECISION_DATES[0]
+    prices = {
+        "AAA": {decision: 100.0, date(2024, 5, 2): 120.0},
+        "SPY": {decision: 100.0, date(2024, 5, 2): 105.0},
+    }
+    report = run_backtest(
+        conn,
+        1,
+        date(2024, 1, 1),
+        date(2024, 12, 31),
+        price_adapter=_adapter(conn, prices),
+        decision_dates=[decision],
+        entry_lag_days=-2,
+        holding_period_days=0,
+    )
+
+    (position,) = report.filled
+    assert position.entry_date == decision
+    assert position.exit_date == date(2024, 5, 2)
+    assert report.average_position_return == pytest.approx(0.20)
+
+    (run,) = backtest_flow.query_backtest_runs(conn)
+    assert run["disclosure_lag_days"] == 0
+    (holding_period_days,) = conn.execute(
+        "SELECT holding_period_days FROM backtest_runs WHERE run_id = ?", (report.run_id,)
+    ).fetchone()
+    assert holding_period_days == 1
+
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
+    assert backtest_report.main(["--json"]) == 0
+    (json_row,) = json.loads(capsys.readouterr().out)
+    assert json_row["disclosure_lag_days"] == 0
+
+
 @pytest.mark.parametrize(
     ("original_knowledge_time", "expected_known_at"),
     [
