@@ -326,8 +326,14 @@ def test_missing_price_skips_position_without_crashing(tmp_path, caplog):
         )
 
 
-@pytest.mark.parametrize("top_n", [0, 10], ids=["no-eligible-positions", "none-priced"])
-def test_backtest_coverage_distinguishes_no_selections_from_no_prices(tmp_path, top_n):
+@pytest.mark.parametrize(
+    ("top_n", "expected_coverage"),
+    [(0, None), (10, 0.0)],
+    ids=["no-eligible-positions", "none-priced"],
+)
+def test_backtest_coverage_distinguishes_no_selections_from_no_prices(
+    tmp_path, top_n, expected_coverage, monkeypatch, capsys
+):
     conn = _two_quarter_fixture(tmp_path)
     report = run_backtest(
         conn,
@@ -341,14 +347,23 @@ def test_backtest_coverage_distinguishes_no_selections_from_no_prices(tmp_path, 
 
     if top_n == 0:
         assert not report.positions
-        assert report.coverage_rate is None
     else:
         assert [p.skip_reason for p in report.positions] == ["missing_price", "missing_price"]
-        assert report.coverage_rate == 0.0
+    assert report.coverage_rate == expected_coverage
     assert report.average_position_return is None
     assert report.volatility is None
     assert report.max_drawdown is None
     assert report.turnover is None
+
+    (stored_run,) = backtest_flow.query_backtest_runs(conn)
+    assert stored_run["coverage_rate"] == expected_coverage
+
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
+    assert backtest_report.main(["--json"]) == 0
+    (json_run,) = json.loads(capsys.readouterr().out)
+    assert json_run["coverage_rate"] == expected_coverage
 
 
 def test_backtest_persists_run_and_position_rows(tmp_path, monkeypatch, capsys):
