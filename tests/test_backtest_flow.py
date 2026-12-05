@@ -267,7 +267,7 @@ def test_enforce_no_lookahead_drops_future_knowledge_rows():
     assert [row["cusip"] for row in visible] == ["AAA000000"]
 
 
-def test_missing_price_skips_position_without_crashing(tmp_path, caplog):
+def test_missing_price_skips_position_without_crashing(tmp_path, caplog, monkeypatch, capsys):
     """A position with no obtainable price is excluded and logged, not fatal."""
     conn = _connect(tmp_path)
     _add_filing(conn, 10, "2024-03-31", "2024-05-01")
@@ -307,6 +307,19 @@ def test_missing_price_skips_position_without_crashing(tmp_path, caplog):
     assert report.turnover is None
     assert "Missing price for position" in caplog.text
     assert "no resolved ticker" in caplog.text
+
+    (stored_run,) = backtest_flow.query_backtest_runs(conn)
+    assert stored_run["coverage_rate"] == pytest.approx(1 / 3)
+
+    monkeypatch.setattr(
+        backtest_report, "connect_db", lambda: sqlite3.connect(tmp_path / "backtest.db")
+    )
+    assert backtest_report.main(["--json"]) == 0
+    (json_run,) = json.loads(capsys.readouterr().out)
+    assert json_run["coverage_rate"] == pytest.approx(1 / 3)
+    assert backtest_report.main([]) == 0
+    assert capsys.readouterr().out.splitlines()[-1].split()[-1] == "33.33%"
+
     # Skipped selections retain the same audit trail as filled positions.
     for position in report.skipped:
         holding_id = conn.execute(
