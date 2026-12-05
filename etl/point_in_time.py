@@ -23,18 +23,33 @@ def _as_of_literal(as_of: datetime) -> str:
     return as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _sqlite_instant_micros_expr(ref: str) -> str:
+    """Convert an ISO timestamp to integer UTC epoch microseconds."""
+    point = f"instr({ref}, '.')"
+    tail = f"substr({ref}, {point} + 1)"
+    zone = f"ltrim({tail}, '0123456789')"
+    digits = f"substr({tail}, 1, length({tail}) - length({zone}))"
+    whole = f"substr({ref}, 1, {point} - 1) || {zone}"
+
+    # Keep the zone but strip the fraction before SQLite can round the seconds.
+    return (
+        f"(CASE WHEN {point} = 0 THEN CAST(strftime('%s', {ref}) AS INTEGER) * 1000000 "
+        f"ELSE CAST(strftime('%s', {whole}) AS INTEGER) * 1000000 "
+        f"+ CAST(substr(NULLIF({digits}, '') || '000000', 1, 6) AS INTEGER) END)"
+    )
+
+
 def _instant_compare_sql(
     conn: Any, column: str, op: str, table_alias: str | None = None
 ) -> tuple[str, str]:
-    """SQL fragment comparing a timestamp column to a bound parameter.
-
-    On SQLite, comparisons use ``julianday`` with millisecond-scale precision
-    (issue #1994 ``.100000``/``.500000`` AC), not sub-microsecond exactness.
-    """
+    """SQL fragment comparing a timestamp column to one bound cutoff."""
     col = f"{table_alias}.{column}" if table_alias else column
     marker = get_placeholder(conn)
     if is_sqlite(conn):
-        return f"julianday({col}) {op} julianday({marker})", marker
+        left = _sqlite_instant_micros_expr(col)
+        cutoff = _sqlite_instant_micros_expr("cutoff")
+        # Give the bound cutoff a name so the expression can reuse it.
+        return f"{left} {op} (SELECT {cutoff} FROM (SELECT {marker} AS cutoff))", marker
     return f"{col} {op} {marker}", marker
 
 
