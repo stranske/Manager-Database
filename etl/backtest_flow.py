@@ -22,7 +22,12 @@ from typing import Any
 
 from adapters.base import get_placeholder, get_table_columns
 from adapters.prices import PriceAdapter
-from etl.point_in_time import holdings_as_of, period_authority_sort_key
+from etl.point_in_time import (
+    _as_of_literal,
+    _instant_compare_sql,
+    holdings_as_of,
+    period_authority_sort_key,
+)
 from utils.numeric import finite_float_or_none
 
 logger = logging.getLogger(__name__)
@@ -201,11 +206,14 @@ def _knowledge_time(row: dict[str, Any]) -> datetime | None:
 
 
 def decision_cutoff(decision_date: date) -> datetime:
-    """End of the decision day in UTC.
+    """End of the decision day in UTC at second resolution (23:59:59).
 
-    A decision dated ``D`` may act on everything disclosed during ``D``. Both the
-    as-of query and the guard below use this single cutoff, so the harness cannot
-    query one boundary and validate against another.
+    A bare ``date`` decision uses this instant as the visibility cutoff. Any
+    ``knowledge_time`` strictly after ``23:59:59`` UTC on day ``D`` is invisible
+    to date-based ``visible_reporting_filings`` and ``visible_holdings`` (see
+    ``tests/test_backtest_flow.py::test_fractional_second_knowledge_excluded_from_visible_filings_and_holdings``).
+    Both the as-of query and the guard below use this single cutoff, so the harness
+    cannot query one boundary and validate against another.
     """
     return datetime(
         decision_date.year, decision_date.month, decision_date.day, 23, 59, 59, tzinfo=UTC
@@ -301,12 +309,12 @@ def visible_reporting_filings(conn: Any, manager_id: int, as_of: date) -> dict[d
     )
     params: list[Any] = [manager_id, as_of.isoformat()]
     if "knowledge_time" in get_table_columns(conn, "holdings"):
+        knowledge_cutoff, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
         query += (
             " AND (NOT EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id)"
-            " OR EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id"
-            f" AND h.knowledge_time <= {marker}))"
+            f" OR EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id AND {knowledge_cutoff}))"
         )
-        params.append(decision_cutoff(as_of).isoformat().replace("+00:00", "Z"))
+        params.append(_as_of_literal(decision_cutoff(as_of)))
     selected: dict[date, tuple[int, tuple[str, bool, int]]] = {}
     for filing_id, filed_date, period_value, kind in conn.execute(query, tuple(params)).fetchall():
         reporting_period = _coerce_date(period_value)
