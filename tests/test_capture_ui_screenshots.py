@@ -19,7 +19,7 @@ class FakePage:
         self.paths: list[Path] = []
 
     def goto(self, url: str, *, wait_until: str, timeout: int) -> None:
-        assert wait_until == "networkidle"
+        assert wait_until == "domcontentloaded"
         assert timeout == 123
         self.urls.append(url)
 
@@ -57,10 +57,10 @@ def test_capture_targets_visits_routes_and_requires_non_empty_pngs(tmp_path: Pat
     capture_targets(page, base_url="http://ui.local/base", output_dir=tmp_path, timeout_ms=123)
 
     assert page.urls == [
-        "http://ui.local/base/",
-        "http://ui.local/base/daily-report",
-        "http://ui.local/base/search",
-        "http://ui.local/base/upload",
+        "http://ui.local/base/index.html",
+        "http://ui.local/base/daily-report/",
+        "http://ui.local/base/search/",
+        "http://ui.local/base/upload/",
     ]
     assert page.selectors == [
         "text=Holdings Delta",
@@ -76,18 +76,14 @@ def test_capture_targets_visits_routes_and_requires_non_empty_pngs(tmp_path: Pat
     ]
 
 
-def test_capture_targets_falls_back_to_streamlit_shell(tmp_path: Path) -> None:
+def test_capture_rejects_shell_without_page_content(tmp_path: Path) -> None:
     page = FallbackPage()
 
-    capture_targets(page, base_url="http://ui.local", output_dir=tmp_path, timeout_ms=123)
+    with pytest.raises(RuntimeError, match="Dashboard did not render"):
+        capture_targets(page, base_url="http://ui.local", output_dir=tmp_path, timeout_ms=123)
 
-    assert '[data-testid="stApp"]' in page.selectors
-    assert sorted(path.name for path in page.paths) == [
-        "daily-report.png",
-        "dashboard.png",
-        "search.png",
-        "upload.png",
-    ]
+    assert page.paths == []
+    assert page.selectors == ["text=Holdings Delta"]
 
 
 def test_assert_non_empty_pngs_fails_for_missing_or_empty_files(tmp_path: Path) -> None:
@@ -131,7 +127,7 @@ def test_wait_for_ui_retries_until_http_reachable(monkeypatch) -> None:
     assert calls["count"] == 2
 
 
-def test_wait_for_ui_treats_http_4xx_as_reachable(monkeypatch) -> None:
+def test_wait_for_ui_rejects_http_4xx(monkeypatch) -> None:
     from email.message import Message
     from urllib.error import HTTPError
 
@@ -143,6 +139,6 @@ def test_wait_for_ui_treats_http_4xx_as_reachable(monkeypatch) -> None:
 
     monkeypatch.setattr("scripts.capture_ui_screenshots.urlopen", fake_urlopen)
 
-    wait_for_ui("http://ui.local/missing", timeout_s=1.0, interval_s=0.1)
-
-    assert calls["count"] == 1
+    with pytest.raises(RuntimeError, match="HTTP Error 404"):
+        wait_for_ui("http://ui.local/missing", timeout_s=0.02, interval_s=0.005)
+    assert calls["count"] >= 1

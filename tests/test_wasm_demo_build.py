@@ -48,7 +48,11 @@ def test_deterministic_pages_render_offline(monkeypatch, tmp_path):
     assert not dashboard.load_top_deltas(manager_id).empty
     assert not daily_report.load_diffs("2026-03-15").empty
     with sqlite3.connect(db_path) as conn:
-        assert search.universal_search("readiness", conn, 20)
+        assert search.universal_search("readiness", conn, 20, sqlite_document_vectors=False)
+        assert search.universal_search("Example Cloud Systems", conn, sqlite_document_vectors=False)
+        assert not search.universal_search(
+            "no such synthetic issuer 51986", conn, sqlite_document_vectors=False
+        )
     assert upload._load_managers()
 
 

@@ -528,7 +528,18 @@ def _search_postgres(query: str, conn: Any, limit: int) -> list[SearchResult]:
     return results
 
 
-def _search_sqlite(query: str, conn: Any, limit: int) -> list[SearchResult]:
+def _sqlite_database_path(conn: Any) -> str | None:
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+        path = str(rows[0][2] or "") if rows else ""
+    except Exception:
+        return None
+    return path if path and path != ":memory:" else None
+
+
+def _search_sqlite(
+    query: str, conn: Any, limit: int, *, document_vectors: bool = True
+) -> list[SearchResult]:
     results: list[SearchResult] = []
     like_token = f"%{query.strip()}%"
     manager_name_by_id = _sqlite_manager_name_map(conn)
@@ -650,15 +661,7 @@ def _search_sqlite(query: str, conn: Any, limit: int) -> list[SearchResult]:
                     )
                 )
 
-            db_path: str | None = None
-            try:
-                db_rows = conn.execute("PRAGMA database_list").fetchall()
-                if db_rows:
-                    maybe_path = str(db_rows[0][2] or "")
-                    if maybe_path and maybe_path != ":memory:":
-                        db_path = maybe_path
-            except Exception:
-                db_path = None
+            db_path = _sqlite_database_path(conn) if document_vectors else None
 
             if db_path:
                 try:
@@ -935,13 +938,15 @@ def universal_search(
     conn: Any,
     limit: int = 20,
     entity_type: SearchEntityType | None = None,
+    *,
+    sqlite_document_vectors: bool = True,
 ) -> list[SearchResult]:
-    """Search across all entity types and return ranked results."""
+    """Search ranked entities, optionally using only lexical matches on SQLite."""
     if not query.strip() or limit <= 0:
         return []
 
     results = (
-        _search_sqlite(query, conn, limit)
+        _search_sqlite(query, conn, limit, document_vectors=sqlite_document_vectors)
         if is_sqlite(conn)
         else _search_postgres(query, conn, limit)
     )
