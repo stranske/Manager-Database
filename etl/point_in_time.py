@@ -23,19 +23,37 @@ def _as_of_literal(as_of: datetime) -> str:
     return as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _sqlite_instant_micros_expr(ref: str) -> str:
+    """Parse ISO8601 ``ref`` (column or bound text) into UTC epoch microseconds."""
+    return (
+        f"(cast(strftime('%s', {ref}) as integer) * 1000000 + "
+        f"CASE WHEN instr({ref}, '.') > 0 THEN "
+        f"cast(substr({ref}, instr({ref}, '.') + 1, 6) as integer) ELSE 0 END)"
+    )
+
+
 def _instant_compare_sql(
     conn: Any, column: str, op: str, table_alias: str | None = None
 ) -> tuple[str, str]:
     """SQL fragment comparing a timestamp column to a bound parameter.
 
-    On SQLite, comparisons use ``julianday`` with millisecond-scale precision
-    (issue #1994 ``.100000``/``.500000`` AC), not sub-microsecond exactness.
+    On SQLite, comparisons use integer UTC microseconds (issue #1994).
     """
     col = f"{table_alias}.{column}" if table_alias else column
     marker = get_placeholder(conn)
     if is_sqlite(conn):
-        return f"julianday({col}) {op} julianday({marker})", marker
+        left = _sqlite_instant_micros_expr(col)
+        right = _sqlite_instant_micros_expr(marker)
+        return f"{left} {op} {right}", marker
     return f"{col} {op} {marker}", marker
+
+
+def _append_instant_cutoff_param(params: list[Any], conn: Any, cutoff: str) -> None:
+    """Bind ``cutoff`` for ``_instant_compare_sql`` (four binds on SQLite)."""
+    if is_sqlite(conn):
+        params.extend([cutoff] * 4)
+    else:
+        params.append(cutoff)
 
 
 def period_authority_sort_key(
@@ -66,13 +84,13 @@ def holdings_visibility_sql(
                 conn, "knowledge_time", "<=", table_alias=table_alias
             )
             clauses.append(knowledge_cutoff)
-            params.append(cutoff)
+            _append_instant_cutoff_param(params, conn, cutoff)
         if "superseded_at" in columns:
             superseded_cutoff, _ = _instant_compare_sql(
                 conn, "superseded_at", ">", table_alias=table_alias
             )
             clauses.append(f"({table_alias}.superseded_at IS NULL OR {superseded_cutoff})")
-            params.append(cutoff)
+            _append_instant_cutoff_param(params, conn, cutoff)
     return " AND ".join(clauses) or "1=1", tuple(params)
 
 
@@ -192,7 +210,7 @@ def holdings_as_of(
             " AND EXISTS (SELECT 1 FROM holdings h_visible "
             f"WHERE h_visible.filing_id = f.filing_id AND {visible_cutoff})"
         )
-        filing_params.append(as_of_text)
+        _append_instant_cutoff_param(filing_params, conn, as_of_text)
     filing_rows = conn.execute(filing_sql, tuple(filing_params)).fetchall()
     if not filing_rows:
         return []
@@ -223,11 +241,11 @@ def holdings_as_of(
     if has_knowledge:
         knowledge_cutoff, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
         where.append(knowledge_cutoff)
-        params.append(as_of_text)
+        _append_instant_cutoff_param(params, conn, as_of_text)
     if has_superseded:
         superseded_cutoff, _ = _instant_compare_sql(conn, "superseded_at", ">", table_alias="h")
         where.append(f"(h.superseded_at IS NULL OR {superseded_cutoff})")
-        params.append(as_of_text)
+        _append_instant_cutoff_param(params, conn, as_of_text)
 
     sql = (
         "SELECT h.* FROM holdings h "
