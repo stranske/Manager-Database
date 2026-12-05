@@ -28,13 +28,29 @@ def _instant_compare_sql(
 ) -> tuple[str, str]:
     """SQL fragment comparing a timestamp column to a bound parameter.
 
-    On SQLite, comparisons use ``julianday`` with millisecond-scale precision
-    (issue #1994 ``.100000``/``.500000`` AC), not sub-microsecond exactness.
+    On SQLite, comparisons use integer UTC microseconds since epoch for
+    microsecond-scale precision (issue #1994).
+    
+    Returns:
+        tuple: (sql_fragment, placeholder) where placeholder is the parameter
+               marker. For SQLite, the same parameter value must be passed 4 times
+               in the params list to support the microsecond conversion expression.
     """
     col = f"{table_alias}.{column}" if table_alias else column
     marker = get_placeholder(conn)
     if is_sqlite(conn):
-        return f"julianday({col}) {op} julianday({marker})", marker
+        # Convert ISO8601 timestamp to integer microseconds since epoch
+        # For column: strftime('%s', col) gives UTC seconds, instr finds fractional part
+        # For parameter: same logic applied to the parameter marker (used 4 times)
+        col_micros = (
+            f"(cast(strftime('%s', {col}) as integer) * 1000000 + "
+            f"CASE WHEN instr({col}, '.') > 0 THEN cast(substr({col}, instr({col}, '.') + 1, 6) as integer) ELSE 0 END)"
+        )
+        param_micros = (
+            f"(cast(strftime('%s', {marker}) as integer) * 1000000 + "
+            f"CASE WHEN instr({marker}, '.') > 0 THEN cast(substr({marker}, instr({marker}, '.') + 1, 6) as integer) ELSE 0 END)"
+        )
+        return f"{col_micros} {op} {param_micros}", marker
     return f"{col} {op} {marker}", marker
 
 
@@ -66,13 +82,21 @@ def holdings_visibility_sql(
                 conn, "knowledge_time", "<=", table_alias=table_alias
             )
             clauses.append(knowledge_cutoff)
-            params.append(cutoff)
+            # For SQLite, the same cutoff must be passed 4 times for microsecond comparison
+            if is_sqlite(conn):
+                params.extend([cutoff] * 4)
+            else:
+                params.append(cutoff)
         if "superseded_at" in columns:
             superseded_cutoff, _ = _instant_compare_sql(
                 conn, "superseded_at", ">", table_alias=table_alias
             )
             clauses.append(f"({table_alias}.superseded_at IS NULL OR {superseded_cutoff})")
-            params.append(cutoff)
+            # For SQLite, the same cutoff must be passed 4 times for microsecond comparison
+            if is_sqlite(conn):
+                params.extend([cutoff] * 4)
+            else:
+                params.append(cutoff)
     return " AND ".join(clauses) or "1=1", tuple(params)
 
 
@@ -192,7 +216,11 @@ def holdings_as_of(
             " AND EXISTS (SELECT 1 FROM holdings h_visible "
             f"WHERE h_visible.filing_id = f.filing_id AND {visible_cutoff})"
         )
-        filing_params.append(as_of_text)
+        # For SQLite, the same cutoff must be passed 4 times for microsecond comparison
+        if is_sqlite(conn):
+            filing_params.extend([as_of_text] * 4)
+        else:
+            filing_params.append(as_of_text)
     filing_rows = conn.execute(filing_sql, tuple(filing_params)).fetchall()
     if not filing_rows:
         return []
@@ -223,11 +251,19 @@ def holdings_as_of(
     if has_knowledge:
         knowledge_cutoff, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
         where.append(knowledge_cutoff)
-        params.append(as_of_text)
+        # For SQLite, the same cutoff must be passed 4 times for microsecond comparison
+        if is_sqlite(conn):
+            params.extend([as_of_text] * 4)
+        else:
+            params.append(as_of_text)
     if has_superseded:
         superseded_cutoff, _ = _instant_compare_sql(conn, "superseded_at", ">", table_alias="h")
         where.append(f"(h.superseded_at IS NULL OR {superseded_cutoff})")
-        params.append(as_of_text)
+        # For SQLite, the same cutoff must be passed 4 times for microsecond comparison
+        if is_sqlite(conn):
+            params.extend([as_of_text] * 4)
+        else:
+            params.append(as_of_text)
 
     sql = (
         "SELECT h.* FROM holdings h "

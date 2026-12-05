@@ -883,3 +883,106 @@ def test_superseded_correction_retains_stored_history():
             )
         ] == [1000, 300]
         assert conn.execute("SELECT COUNT(*) FROM holdings WHERE filing_id=20").fetchone()[0] == 3
+
+
+def test_subsecond_microsecond_boundary_knowledge_inclusion_exclusion(tmp_path):
+    """#1994: SQLite must distinguish instants one microsecond apart.
+    
+    Knowledge at .500000Z is included at exact cutoff .500000Z,
+    knowledge at .500001Z is excluded at cutoff .500000Z.
+    Tests both query paths (holdings_as_of and holdings_visibility_sql).
+    Includes offset representation.
+    """
+    conn = _connect(tmp_path)
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (70, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-micro-k')"
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (71, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-micro-s')"
+    )
+    
+    # Holding with knowledge at .500000Z (should be included at exact cutoff)
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(701, 70, '594918104', 'MICROSOFT', 10, 50.0, 'hash-k-500', '2026-05-01T10:30:00.500000Z', NULL, 1)"
+    )
+    # Holding with knowledge at .500001Z (should be excluded at cutoff .500000Z)
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(702, 70, '037833100', 'APPLE', 10, 50.0, 'hash-k-501', '2026-05-01T10:30:00.500001Z', NULL, 1)"
+    )
+    # Holding with superseded_at at .500000Z (should be excluded at exact cutoff)
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(703, 71, '594918104', 'MICROSOFT', 10, 50.0, 'hash-s-500', '2026-05-01T09:00:00Z', '2026-05-01T10:30:00.500000Z', 1)"
+    )
+    # Holding with superseded_at at .500001Z (should be included at cutoff .500000Z)
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(704, 71, '037833100', 'APPLE', 10, 50.0, 'hash-s-501', '2026-05-01T09:00:00Z', '2026-05-01T10:30:00.500001Z', 1)"
+    )
+    conn.commit()
+    
+    cutoff_exact_500 = datetime(2026, 5, 1, 10, 30, 0, 500_000, tzinfo=UTC)
+    
+    # Test holdings_as_of path
+    as_of_result = point_in_time.holdings_as_of(conn, 1, cutoff_exact_500)
+    as_of_holding_ids = {int(row["holding_id"]) for row in as_of_result}
+    
+    # At exact .500000Z:
+    # - holding 701 (knowledge .500000Z) should be INCLUDED (<=)
+    # - holding 702 (knowledge .500001Z) should be EXCLUDED (> .500000Z)
+    # - holding 703 (superseded .500000Z) should be EXCLUDED (superseded_at > cutoff is false, it's equal)
+    # - holding 704 (superseded .500001Z) should be INCLUDED (superseded_at > .500000Z)
+    assert 701 in as_of_holding_ids, "Holding with knowledge at .500000Z should be included at exact cutoff"
+    assert 702 not in as_of_holding_ids, "Holding with knowledge at .500001Z should be excluded at cutoff .500000Z"
+    assert 703 not in as_of_holding_ids, "Holding superseded at .500000Z should be excluded at exact cutoff"
+    assert 704 in as_of_holding_ids, "Holding superseded at .500001Z should be included at cutoff .500000Z"
+    
+    # Test holdings_visibility_sql path
+    predicate, params = point_in_time.holdings_visibility_sql(conn, cutoff_exact_500)
+    marker = get_placeholder(conn)
+    
+    # Test for knowledge inclusion
+    vis_result_70 = conn.execute(
+        f"SELECT holding_id FROM holdings WHERE filing_id = ? AND {predicate}",
+        (70, *params),
+    ).fetchall()
+    vis_ids_70 = {int(row[0]) if hasattr(row, "keys") else int(row["holding_id"] if hasattr(row, "keys") else row[0]) for row in vis_result_70}
+    assert 701 in vis_ids_70, "Visibility SQL: Holding 701 should be included"
+    assert 702 not in vis_ids_70, "Visibility SQL: Holding 702 should be excluded"
+    
+    # Test for supersession exclusion
+    vis_result_71 = conn.execute(
+        f"SELECT holding_id FROM holdings WHERE filing_id = ? AND {predicate}",
+        (71, *params),
+    ).fetchall()
+    vis_ids_71 = {int(row[0]) if hasattr(row, "keys") else int(row["holding_id"] if hasattr(row, "keys") else row[0]) for row in vis_result_71}
+    assert 703 not in vis_ids_71, "Visibility SQL: Holding 703 superseded at .500000Z should be excluded"
+    assert 704 in vis_ids_71, "Visibility SQL: Holding 704 superseded at .500001Z should be included"
+    
+    # Test with offset representation
+    # .500000Z is equivalent to .500000+00:00
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (72, 1, '13F-HR', '2026-03-31', '2026-05-01', 'us', 'acc-micro-offset')"
+    )
+    conn.execute(
+        "INSERT INTO holdings(holding_id, filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) VALUES "
+        "(705, 72, '594918104', 'MICROSOFT', 10, 50.0, 'hash-offset', '2026-05-01T10:30:00.500000+00:00', NULL, 1)"
+    )
+    conn.commit()
+    
+    # Test with offset cutoff
+    as_of_offset = point_in_time.holdings_as_of(conn, 1, cutoff_exact_500)
+    as_of_offset_ids = {int(row["holding_id"]) for row in as_of_offset}
+    assert 705 in as_of_offset_ids, "Holding with offset knowledge time .500000+00:00 should be included"
+    
+    conn.close()
