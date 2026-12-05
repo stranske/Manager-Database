@@ -199,6 +199,7 @@ def _sqlite_instant_micros_block(point_in_time_source: str) -> str:
 
 def test_issue_1994_branch_head_matches_pr_2007_merge_comparator():
     """#2007 readback: branch head reuses the merged comparator (not a julianday regression)."""
+    _require_git_ref(f"{ISSUE_1994_PR_2007_MERGE_OID}^{{commit}}")
     head_source = (REPO_ROOT / "etl" / "point_in_time.py").read_text(encoding="utf-8")
     result = subprocess.run(
         ["git", "show", f"{ISSUE_1994_PR_2007_MERGE_OID}:etl/point_in_time.py"],
