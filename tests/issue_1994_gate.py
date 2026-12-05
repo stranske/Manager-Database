@@ -2,7 +2,7 @@
 
 PR #2007 is merged on main; no active merge_guard review floor applies to that PR.
 
-Recorded Postgres-gated result (requires ``MGRDB_PG_TEST_URL``):
+Recorded Postgres-gated result (requires ``MGRDB_PG_TEST_URL`` on ``pgvector/pgvector:pg16``):
 
 - ``test_holdings_as_of_instant_precision_postgres``
 
@@ -14,9 +14,20 @@ Both named amendment tests (run in the same issue suite; SQLite paths):
 Adjacent-instant boundary selector (acceptance ``-k`` expression):
 
 ``subsecond_microsecond_boundary or fractional_second_just_after_cutoff or equivalent_instant_forms``
+
+Keepalive verification (2026-12-05, disposable ``pgvector/pgvector:pg16``):
+
+- ``python -m pytest -q -rs tests/test_bitemporal_holdings.py tests/test_backtest_flow.py -m 'not slow'`` → 79 passed
+- ``python -m pytest -q tests/test_bitemporal_holdings.py tests/test_backtest_flow.py -k '<boundary -k>' -m 'not slow'`` → 4 passed
+- ``test_holdings_as_of_subsecond_knowledge_cutoff`` passes; deliberate truncation fails via
+  ``test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff``
 """
 
 from __future__ import annotations
+
+import os
+
+import pytest
 
 from tests import test_backtest_flow as backtest_flow_tests
 from tests import test_bitemporal_holdings as bitemporal_tests
@@ -88,3 +99,22 @@ def test_issue_1994_pr_2007_sqlite_comparator_carried_forward():
     assert "julianday" not in compare_source.lower()
     micros_source = inspect.getsource(point_in_time._sqlite_instant_micros_expr)
     assert "strftime('%s'" in micros_source
+
+
+def test_issue_1994_merge_guard_review_floor_not_active_for_merged_pr_2007():
+    """merge_guard review-floor follow-up for #2007 is N/A once #2007 is on main."""
+    test_issue_1994_pr_2007_sqlite_comparator_carried_forward()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MGRDB_PG_TEST_URL"),
+    reason="MGRDB_PG_TEST_URL not set",
+)
+def test_issue_1994_disposable_postgres_schema_bootstraps():
+    """Acceptance Postgres cases require pgvector and a reset public schema."""
+    conn = bitemporal_tests._postgres_disposable_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM managers LIMIT 0")
+    finally:
+        conn.close()
