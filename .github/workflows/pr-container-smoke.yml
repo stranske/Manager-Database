@@ -1,0 +1,106 @@
+---
+
+name: PR Container Smoke
+
+on:
+  pull_request:
+    paths:
+      - 'api/Dockerfile'
+      - 'ui/Dockerfile'
+      - 'etl/Dockerfile'
+      - 'requirements.txt'
+      - 'docker-compose.yml'
+      - '.github/workflows/pr-container-smoke.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  container-smoke:
+    name: Container smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build containers
+        run: docker compose build api ui etl
+
+      - name: Check Python version for api
+        run: |
+          docker compose run --rm --no-deps --entrypoint python api -c '
+            import sys
+            assert sys.version_info[:2] == (3, 15), f"Expected Python 3.15, got {sys.version_info[:2]}"
+            print(f"api: Python {sys.version}')
+
+      - name: Check Python version for ui
+        run: |
+          docker compose run --rm --no-deps --entrypoint python ui -c '
+            import sys
+            assert sys.version_info[:2] == (3, 15), f"Expected Python 3.15, got {sys.version_info[:2]}"
+            print(f"ui: Python {sys.version}')
+
+      - name: Check Python version for etl
+        run: |
+          docker compose run --rm --no-deps --entrypoint python etl -c '
+            import sys
+            assert sys.version_info[:2] == (3, 15), f"Expected Python 3.15, got {sys.version_info[:2]}"
+            print(f"etl: Python {sys.version}')
+
+      - name: Run pip check for api
+        run: |
+          docker compose run --rm --no-deps --entrypoint python api -m pip check
+
+      - name: Run pip check for ui
+        run: |
+          docker compose run --rm --no-deps --entrypoint python ui -m pip check
+
+      - name: Check package versions for api
+        run: |
+          docker compose run --rm --no-deps --entrypoint python api -c '
+            import sys
+            import importlib.metadata
+            
+            # Import required packages
+            import edgar
+            import streamlit
+            import psycopg
+            
+            # Check edgartools version
+            edgartools_version = importlib.metadata.version("edgartools")
+            print(f"edgartools version: {edgartools_version}")
+            assert edgartools_version.startswith("5.62."), f"Expected edgartools 5.62.x, got {edgartools_version}"
+            
+            # Check streamlit version
+            streamlit_version = importlib.metadata.version("streamlit")
+            print(f"streamlit version: {streamlit_version}")
+            assert streamlit_version == "1.67.0", f"Expected streamlit 1.67.0, got {streamlit_version}"
+            
+            print("api: All package version checks passed")
+          '
+
+      - name: Check package versions for ui
+        run: |
+          docker compose run --rm --no-deps --entrypoint python ui -c '
+            import sys
+            import importlib.metadata
+            
+            # Import required packages
+            import edgar
+            import streamlit
+            import psycopg
+            
+            # Check edgartools version
+            edgartools_version = importlib.metadata.version("edgartools")
+            print(f"edgartools version: {edgartools_version}")
+            assert edgartools_version.startswith("5.62."), f"Expected edgartools 5.62.x, got {edgartools_version}"
+            
+            # Check streamlit version
+            streamlit_version = importlib.metadata.version("streamlit")
+            print(f"streamlit version: {streamlit_version}")
+            assert streamlit_version == "1.67.0", f"Expected streamlit 1.67.0, got {streamlit_version}"
+            
+            print("ui: All package version checks passed")
+          '
