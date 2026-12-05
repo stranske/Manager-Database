@@ -46,15 +46,22 @@ def test_instant_compare_postgres_uses_native_timestamp_comparison():
     assert "julianday" not in sql.lower()
 
 
-def test_sqlite_micros_expr_orders_adjacent_instants(sqlite_conn):
-    """Adjacent UTC microseconds must compare correctly in the shared comparator."""
-    micros = point_in_time._sqlite_instant_micros_expr("ts")
-    cmp_sql = (
-        f"SELECT ({micros.replace('ts', 'col.ts')}) <= "
-        f"(SELECT {micros.replace('ts', 'cutoff.cutoff')} "
-        f"FROM (SELECT ? AS cutoff) AS cutoff) AS ok "
-        f"FROM (SELECT ? AS ts) AS col"
-    )
+def _eval_instant_compare_sql(
+    conn: sqlite3.Connection,
+    column: str,
+    op: str,
+    ts: str,
+    cutoff: str,
+) -> int:
+    fragment, _marker = point_in_time._instant_compare_sql(conn, column, op, table_alias="h")
+    sql = f"SELECT ({fragment}) AS ok FROM (SELECT ? AS {column}) AS h"
+    row = conn.execute(sql, (cutoff, ts)).fetchone()
+    assert row is not None
+    return int(row["ok"])
+
+
+def test_sqlite_instant_compare_knowledge_time_inclusive_boundary(sqlite_conn):
+    """knowledge_time <= cutoff via production _instant_compare_sql (inclusive boundary)."""
     cases = (
         ("2026-05-01T10:30:00.500000Z", "2026-05-01T10:30:00.500000Z", 1),
         ("2026-05-01T10:30:00.500001Z", "2026-05-01T10:30:00.500000Z", 0),
@@ -62,27 +69,22 @@ def test_sqlite_micros_expr_orders_adjacent_instants(sqlite_conn):
         ("2026-05-01T10:30:01Z", "2026-05-01T10:30:00.999999Z", 0),
     )
     for ts, cutoff, expected in cases:
-        row = sqlite_conn.execute(cmp_sql, (cutoff, ts)).fetchone()
-        assert int(row["ok"]) == expected, (ts, cutoff)
+        ok = _eval_instant_compare_sql(sqlite_conn, "knowledge_time", "<=", ts, cutoff)
+        assert ok == expected, (ts, cutoff)
 
 
-def test_sqlite_micros_expr_strict_superseded_at_boundary(sqlite_conn):
-    """superseded_at > cutoff excludes rows at the exact supersede instant."""
-    micros = point_in_time._sqlite_instant_micros_expr("ts")
-    cmp_sql = (
-        f"SELECT ({micros.replace('ts', 'col.ts')}) > "
-        f"(SELECT {micros.replace('ts', 'cutoff.cutoff')} "
-        f"FROM (SELECT ? AS cutoff) AS cutoff) AS ok "
-        f"FROM (SELECT ? AS ts) AS col"
-    )
+def test_sqlite_instant_compare_superseded_at_strict_boundary(sqlite_conn):
+    """superseded_at > cutoff via production _instant_compare_sql (strict boundary)."""
     cases = (
         ("2026-05-01T10:30:00.500000Z", "2026-05-01T10:30:00.500000Z", 0),
         ("2026-05-01T10:30:00.500001Z", "2026-05-01T10:30:00.500000Z", 1),
         ("2026-05-01T10:30:00.100000Z", "2026-05-01T10:30:00.500000Z", 0),
+        ("2026-05-01T10:30:00.999999Z", "2026-05-01T10:30:01Z", 0),
+        ("2026-05-01T10:30:01Z", "2026-05-01T10:30:00.999999Z", 1),
     )
     for ts, cutoff, expected in cases:
-        row = sqlite_conn.execute(cmp_sql, (cutoff, ts)).fetchone()
-        assert int(row["ok"]) == expected, (ts, cutoff)
+        ok = _eval_instant_compare_sql(sqlite_conn, "superseded_at", ">", ts, cutoff)
+        assert ok == expected, (ts, cutoff)
 
 
 def test_as_of_literal_preserves_fractional_utc_suffixes():

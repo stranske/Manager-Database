@@ -1,41 +1,21 @@
-"""Issue #1994 / #2008 acceptance test names for disposable-Postgres verification.
+"""Issue #1994 / #2008 gate helpers (not collected by default pytest filename rules).
 
 PR #2007 is merged on main; no active merge_guard review floor applies to that PR.
 
-Recorded Postgres-gated result (requires ``MGRDB_PG_TEST_URL`` on ``pgvector/pgvector:pg16``):
+Run acceptance locally (disposable ``pgvector/pgvector:pg16`` + ``MGRDB_PG_TEST_URL``):
 
-- ``test_holdings_as_of_instant_precision_postgres``
-
-Both named amendment tests (run in the same issue suite; SQLite paths):
-
-- ``test_older_period_amendment_does_not_retrade_persisted_current_signal``
-- ``test_current_period_amendment_selects_only_newly_disclosed_security``
-
-Adjacent-instant boundary selector (acceptance ``-k`` expression):
-
-``subsecond_microsecond_boundary or fractional_second_just_after_cutoff or equivalent_instant_forms``
-
-Keepalive verification (2026-12-05, disposable ``pgvector/pgvector:pg16``):
-
-- ``python -m pytest -q -rs tests/test_bitemporal_holdings.py tests/test_backtest_flow.py -m 'not slow'`` → 79 passed
-- ``python -m pytest -q tests/test_bitemporal_holdings.py tests/test_backtest_flow.py -k '<boundary -k>' -m 'not slow'`` → 4 passed
-- ``test_holdings_as_of_instant_precision_postgres`` plus both named amendment tests → 3 passed
-- ``test_holdings_as_of_subsecond_knowledge_cutoff`` passes; deliberate truncation fails via
-  ``test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff``
-- ``merge_guard`` review-floor follow-up for #2007: N/A (#2007 comparator on ``origin/main``;
-  ``test_issue_1994_origin_main_carries_pr_2007_sqlite_comparator`` asserts no ``julianday`` compare)
-- Recorded three-test and subsecond acceptance mirrors added in ``test_issue_1994_acceptance_*`` helpers
+- ``python -m pytest -q -rs tests/test_bitemporal_holdings.py tests/test_backtest_flow.py``
+- ``python -m pytest -q tests/test_bitemporal_holdings.py tests/test_backtest_flow.py -k 'subsecond_microsecond_boundary or fractional_second_just_after_cutoff or equivalent_instant_forms'``
+- ``python -m pytest -q -rs tests/test_bitemporal_holdings.py::test_holdings_as_of_instant_precision_postgres tests/test_backtest_flow.py::test_older_period_amendment_does_not_retrade_persisted_current_signal tests/test_backtest_flow.py::test_current_period_amendment_selects_only_newly_disclosed_security``
+- ``python -m pytest -q tests/test_bitemporal_holdings.py::test_holdings_as_of_subsecond_knowledge_cutoff`` (passes at repaired head)
+- deliberate whole-second ``_as_of_literal``: ``tests/test_bitemporal_holdings.py::test_deliberate_break_truncating_as_of_literal_breaks_subsecond_exact_cutoff``
 """
 
 from __future__ import annotations
 
-import os
 import subprocess
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
-
-import pytest
 
 from tests import test_backtest_flow as backtest_flow_tests
 from tests import test_bitemporal_holdings as bitemporal_tests
@@ -150,118 +130,3 @@ def test_issue_1994_as_of_literal_retains_subsecond_fraction_by_default():
     literal = point_in_time._as_of_literal(instant)
     assert literal.endswith("123456Z"), literal
     assert literal == "2026-05-01T10:30:00.123456Z"
-
-
-def _run_issue_1994_acceptance_pytest(extra_args: list[str]) -> None:
-    cmd = [sys.executable, "-m", "pytest", *extra_args]
-    result = subprocess.run(
-        cmd,
-        cwd=REPO_ROOT,
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
-    )
-    tail = (result.stdout + result.stderr)[-12000:]
-    assert result.returncode == 0, f"pytest failed (exit {result.returncode}):\n{tail}"
-
-
-@pytest.mark.skipif(
-    not os.environ.get("MGRDB_PG_TEST_URL"),
-    reason="MGRDB_PG_TEST_URL not set",
-)
-def test_issue_1994_acceptance_issue_suite_command_exits_zero():
-    """Mirror acceptance: full issue suite with disposable Postgres."""
-    _run_issue_1994_acceptance_pytest(
-        [
-            "-q",
-            "-rs",
-            "tests/test_bitemporal_holdings.py",
-            "tests/test_backtest_flow.py",
-            "-m",
-            "not slow",
-        ]
-    )
-
-
-@pytest.mark.skipif(
-    not os.environ.get("MGRDB_PG_TEST_URL"),
-    reason="MGRDB_PG_TEST_URL not set",
-)
-def test_issue_1994_acceptance_boundary_k_command_exits_zero():
-    """Mirror acceptance: adjacent-instant boundary selector ``-k`` expression."""
-    _run_issue_1994_acceptance_pytest(
-        [
-            "-q",
-            "tests/test_bitemporal_holdings.py",
-            "tests/test_backtest_flow.py",
-            "-k",
-            ISSUE_1994_BOUNDARY_PYTEST_K_EXPRESSION,
-            "-m",
-            "not slow",
-        ]
-    )
-
-
-@pytest.mark.skipif(
-    not os.environ.get("MGRDB_PG_TEST_URL"),
-    reason="MGRDB_PG_TEST_URL not set",
-)
-def test_issue_1994_acceptance_recorded_three_named_tests_exits_zero():
-    """Mirror acceptance: precision Postgres test plus both named amendment tests."""
-    targets = [
-        f"tests/test_bitemporal_holdings.py::{ISSUE_1994_POSTGRES_PRECISION_TEST}",
-        f"tests/test_backtest_flow.py::{ISSUE_1994_NAMED_AMENDMENT_TESTS[0]}",
-        f"tests/test_backtest_flow.py::{ISSUE_1994_NAMED_AMENDMENT_TESTS[1]}",
-    ]
-    _run_issue_1994_acceptance_pytest(["-q", "-rs", *targets, "-m", "not slow"])
-
-
-@pytest.mark.skipif(
-    not os.environ.get("MGRDB_PG_TEST_URL"),
-    reason="MGRDB_PG_TEST_URL not set",
-)
-def test_issue_1994_acceptance_subsecond_knowledge_cutoff_exits_zero():
-    """Mirror acceptance: live subsecond exact-cutoff visibility (restored ``_as_of_literal``)."""
-    _run_issue_1994_acceptance_pytest(
-        [
-            "-q",
-            f"tests/test_bitemporal_holdings.py::{ISSUE_1994_SUBSECOND_KNOWLEDGE_CUTOFF_TEST}",
-            "-m",
-            "not slow",
-        ]
-    )
-
-
-def test_issue_1994_acceptance_deliberate_truncation_break_exits_nonzero():
-    """Deliberate whole-second ``_as_of_literal`` must fail the guarded subsecond assertion."""
-    cmd = [
-        sys.executable,
-        "-m",
-        "pytest",
-        "-q",
-        f"tests/test_bitemporal_holdings.py::{ISSUE_1994_DELIBERATE_BREAK_AS_OF_LITERAL_TEST}",
-        "-m",
-        "not slow",
-    ]
-    result = subprocess.run(
-        cmd,
-        cwd=REPO_ROOT,
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, (result.stdout + result.stderr)[-8000:]
-
-
-@pytest.mark.skipif(
-    not os.environ.get("MGRDB_PG_TEST_URL"),
-    reason="MGRDB_PG_TEST_URL not set",
-)
-def test_issue_1994_disposable_postgres_schema_bootstraps():
-    """Acceptance Postgres cases require pgvector and a reset public schema."""
-    conn = bitemporal_tests._postgres_disposable_conn()
-    try:
-        with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM managers LIMIT 0")
-    finally:
-        conn.close()
