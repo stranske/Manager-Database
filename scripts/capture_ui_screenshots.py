@@ -14,6 +14,7 @@ from urllib.parse import urljoin, urlsplit
 from urllib.request import urlopen
 
 if TYPE_CHECKING:
+    from playwright.sync_api import BrowserContext, Request, Route
     from playwright.sync_api import Page as BrowserPage
 
 
@@ -93,10 +94,16 @@ def _verify_journey(page: BrowserPage, target: ScreenshotTarget, *, timeout_ms: 
     from playwright.sync_api import expect
 
     if target.title == "Dashboard":
-        expect(page.get_by_text("All Managers Summary", exact=True)).to_be_visible()
+        expect(page.get_by_text("All Managers Summary", exact=True)).to_be_visible(
+            timeout=timeout_ms
+        )
     elif target.title == "Daily Report":
-        expect(page.get_by_text("Example Cloud Systems", exact=True)).to_be_visible()
-        expect(page.get_by_text("Synthetic Energy Holdings", exact=True)).to_be_visible()
+        expect(page.get_by_text("Example Cloud Systems", exact=True)).to_be_visible(
+            timeout=timeout_ms
+        )
+        expect(page.get_by_text("Synthetic Energy Holdings", exact=True)).to_be_visible(
+            timeout=timeout_ms
+        )
         with page.expect_download(timeout=timeout_ms) as event:
             page.get_by_role("button", name="Download CSV", exact=True).click()
         download = event.value
@@ -123,19 +130,27 @@ def _verify_journey(page: BrowserPage, target: ScreenshotTarget, *, timeout_ms: 
         )
         field.fill("Example Cloud Systems")
         field.press("Enter")
-        expect(page.get_by_text("Example Cloud Systems", exact=False).first).to_be_visible()
-        expect(page.get_by_role("heading", name="Results", exact=True)).to_be_visible()
+        expect(page.get_by_text("Example Cloud Systems", exact=False).first).to_be_visible(
+            timeout=timeout_ms
+        )
+        expect(page.get_by_role("heading", name="Results", exact=True)).to_be_visible(
+            timeout=timeout_ms
+        )
         field.fill("no such synthetic issuer 51986")
         field.press("Enter")
-        expect(page.get_by_text("No results found.", exact=True)).to_be_visible()
+        expect(page.get_by_text("No results found.", exact=True)).to_be_visible(timeout=timeout_ms)
     elif target.title == "Upload":
         content = "Offline smoke fixture: synthetic research note."
         page.locator('input[type="file"]').set_input_files(
             {"name": "offline-smoke.txt", "mimeType": "text/plain", "buffer": content.encode()}
         )
-        expect(page.get_by_role("textbox", name="First 500 chars")).to_have_value(content)
+        expect(page.get_by_role("textbox", name="First 500 chars")).to_have_value(
+            content, timeout=timeout_ms
+        )
         page.get_by_role("button", name="Store Document").click()
-        expect(page.get_by_text("Uploaded document ID:", exact=False)).to_be_visible()
+        expect(page.get_by_text("Uploaded document ID:", exact=False)).to_be_visible(
+            timeout=timeout_ms
+        )
 
 
 def capture_targets(page: Page, *, base_url: str, output_dir: Path, timeout_ms: int) -> None:
@@ -148,11 +163,69 @@ def capture_targets(page: Page, *, base_url: str, output_dir: Path, timeout_ms: 
     assert_non_empty_pngs(output_dir)
 
 
+def _capture_journey(
+    context: BrowserContext,
+    target: ScreenshotTarget,
+    *,
+    base_url: str,
+    output_dir: Path,
+    timeout_ms: int,
+) -> None:
+    parsed = urlsplit(base_url)
+    invalid_requests: list[str] = []
+
+    def intercept(route: Route) -> None:
+        url = route.request.url
+        request = urlsplit(url)
+        if request.scheme in {"http", "https"} and (
+            request.scheme != parsed.scheme or request.netloc != parsed.netloc
+        ):
+            invalid_requests.append(f"external request: {url}")
+            route.abort()
+        else:
+            route.continue_()
+
+    def record_failed_request(request: Request) -> None:
+        url = urlsplit(request.url)
+        if (url.scheme, url.netloc) == (parsed.scheme, parsed.netloc):
+            invalid_requests.append(f"request failed: {request.url}: {request.failure}")
+
+    context.route("**/*", intercept)
+    context.on("requestfailed", record_failed_request)
+    context.on(
+        "response",
+        lambda response: (
+            invalid_requests.append(f"HTTP {response.status}: {response.url}")
+            if response.status >= 400 and urlsplit(response.url).path != "/favicon.ico"
+            else None
+        ),
+    )
+    page = context.new_page()
+    page.set_default_timeout(timeout_ms)
+    page.on("pageerror", lambda error: invalid_requests.append(f"browser error: {error}"))
+    _capture_target(page, target, base_url=base_url, output_dir=output_dir, timeout_ms=timeout_ms)
+    page.wait_for_load_state("load", timeout=timeout_ms)
+    expected_path = urlsplit(
+        urljoin(
+            base_url.rstrip("/") + "/",
+            "" if target.title == "Dashboard" else target.route.lstrip("/"),
+        )
+    ).path.rstrip("/")
+    observed_path = urlsplit(page.url).path.rstrip("/")
+    if observed_path != expected_path:
+        raise RuntimeError(f"{target.title} opened at unexpected path: {observed_path}")
+    _verify_journey(page, target, timeout_ms=timeout_ms)
+    exceptions = page.get_by_test_id("stException").all_text_contents()
+    if exceptions or invalid_requests:
+        raise RuntimeError(f"{target.title} runtime errors: {exceptions + invalid_requests}")
+    print(f"Verified {target.title}", flush=True)
+
+
 def capture_with_playwright(
     *, base_url: str, output_dir: Path, timeout_ms: int, browser_channel: str | None = None
 ) -> None:
     """Verify the offline analyst journeys and capture real browser screenshots."""
-    from playwright.sync_api import Request, Route, sync_playwright
+    from playwright.sync_api import sync_playwright
 
     parsed = urlsplit(base_url)
     if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.scheme != "http":
@@ -161,62 +234,23 @@ def capture_with_playwright(
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel=browser_channel)
         try:
-            context = browser.new_context(
-                viewport={"width": 1440, "height": 1100}, service_workers="block"
-            )
-            invalid_requests: list[str] = []
-
-            def intercept(route: Route) -> None:
-                url = route.request.url
-                request = urlsplit(url)
-                if request.scheme in {"http", "https"} and (
-                    request.scheme != parsed.scheme or request.netloc != parsed.netloc
-                ):
-                    invalid_requests.append(f"external request: {url}")
-                    route.abort()
-                else:
-                    route.continue_()
-
-            def record_failed_request(request: Request) -> None:
-                url = urlsplit(request.url)
-                if (url.scheme, url.netloc) == (parsed.scheme, parsed.netloc):
-                    invalid_requests.append(f"request failed: {request.url}: {request.failure}")
-
-            context.route("**/*", intercept)
-            context.on("requestfailed", record_failed_request)
-            context.on(
-                "response",
-                lambda response: (
-                    invalid_requests.append(f"HTTP {response.status}: {response.url}")
-                    if response.status >= 400 and urlsplit(response.url).path != "/favicon.ico"
-                    else None
-                ),
-            )
-            page = context.new_page()
-            page.set_default_timeout(timeout_ms)
-            page.on("pageerror", lambda error: invalid_requests.append(f"browser error: {error}"))
             output_dir.mkdir(parents=True, exist_ok=True)
             for target in SCREENSHOT_TARGETS:
-                _capture_target(
-                    page, target, base_url=base_url, output_dir=output_dir, timeout_ms=timeout_ms
+                # Each direct route starts as a fresh visitor. Closing its context
+                # cannot report a cancellation against a different route.
+                context = browser.new_context(
+                    viewport={"width": 1440, "height": 1100}, service_workers="block"
                 )
-                page.wait_for_load_state("load", timeout=timeout_ms)
-                expected_path = urlsplit(
-                    urljoin(
-                        base_url.rstrip("/") + "/",
-                        "" if target.title == "Dashboard" else target.route.lstrip("/"),
+                try:
+                    _capture_journey(
+                        context,
+                        target,
+                        base_url=base_url,
+                        output_dir=output_dir,
+                        timeout_ms=timeout_ms,
                     )
-                ).path.rstrip("/")
-                observed_path = urlsplit(page.url).path.rstrip("/")
-                if observed_path != expected_path:
-                    raise RuntimeError(f"{target.title} opened at unexpected path: {observed_path}")
-                _verify_journey(page, target, timeout_ms=timeout_ms)
-                exceptions = page.get_by_test_id("stException").all_text_contents()
-                if exceptions or invalid_requests:
-                    raise RuntimeError(
-                        f"{target.title} runtime errors: {exceptions + invalid_requests}"
-                    )
-                print(f"Verified {target.title}", flush=True)
+                finally:
+                    context.close()
             assert_non_empty_pngs(output_dir)
         finally:
             browser.close()

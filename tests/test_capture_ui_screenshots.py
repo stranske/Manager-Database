@@ -92,6 +92,85 @@ def test_capture_rejects_shell_without_page_content(tmp_path: Path) -> None:
     assert page.selectors == ["text=Holdings Delta"]
 
 
+def test_journey_assertions_use_capture_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expect = MagicMock()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", SimpleNamespace(expect=expect))
+    page = MagicMock()
+
+    csv = tmp_path / "diff_2026-03-15.csv"
+    csv.write_text(
+        "name_of_issuer,delta_type,shares_curr,value_curr\n"
+        "Example Cloud Systems,ADD,840,2250000\n"
+        "Synthetic Energy Holdings,INCREASE,1200,4150000\n",
+        encoding="utf-8",
+    )
+    download = page.expect_download.return_value.__enter__.return_value.value
+    download.suggested_filename = csv.name
+    download.path.return_value = csv
+    for target in SCREENSHOT_TARGETS:
+        capture_ui_screenshots._verify_journey(page, target, timeout_ms=12_345)
+
+    assertions = expect.return_value
+    assert assertions.to_be_visible.call_count == 7
+    assert all(
+        call.kwargs == {"timeout": 12_345} for call in assertions.to_be_visible.call_args_list
+    )
+    assert assertions.to_have_value.call_args.kwargs == {"timeout": 12_345}
+
+
+def test_prior_route_cancellation_does_not_fail_next_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url = "http://127.0.0.1:8501"
+    sync_playwright = MagicMock()
+    browser = sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+    contexts: list[MagicMock] = []
+    handlers: list[dict[str, Callable[[SimpleNamespace], None]]] = []
+
+    def new_context(**kwargs: object) -> MagicMock:
+        context = MagicMock()
+        contexts.append(context)
+        registered: dict[str, Callable[[SimpleNamespace], None]] = {}
+        handlers.append(registered)
+        context.on.side_effect = registered.__setitem__
+        page = context.new_page.return_value
+        page.get_by_test_id.return_value.all_text_contents.return_value = []
+
+        def navigate(url: str, **kwargs: object) -> None:
+            page.url = base_url + "/" if url.endswith("/index.html") else url
+            if url.endswith("/daily-report/"):
+                # A deferred event belongs to the Dashboard context, never the next route.
+                handlers[0]["requestfailed"](
+                    SimpleNamespace(url=f"{base_url}/dashboard-request", failure="net::ERR_ABORTED")
+                )
+
+        def screenshot(*, path: str, full_page: bool) -> None:
+            Path(path).write_bytes(b"png")
+
+        page.goto.side_effect = navigate
+        page.screenshot.side_effect = screenshot
+        return context
+
+    browser.new_context.side_effect = new_context
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        SimpleNamespace(Request=object, Route=object, sync_playwright=sync_playwright),
+    )
+    monkeypatch.setattr(capture_ui_screenshots, "wait_for_ui", MagicMock())
+    monkeypatch.setattr(capture_ui_screenshots, "_verify_journey", MagicMock())
+
+    capture_ui_screenshots.capture_with_playwright(
+        base_url=base_url, output_dir=tmp_path, timeout_ms=123
+    )
+
+    assert len(contexts) == len(SCREENSHOT_TARGETS)
+    for context in contexts:
+        context.close.assert_called_once()
+
+
 def test_capture_rejects_stylesheet_failure_before_response_headers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
