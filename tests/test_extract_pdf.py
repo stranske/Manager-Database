@@ -21,7 +21,7 @@ def test_extract_pdf_raises_on_empty_provider_result(monkeypatch):
 
             return EmptyOutput()
 
-    monkeypatch.setattr("utils.extract.TextBaselineProvider", EmptyProvider)
+    monkeypatch.setattr("utils.extract._pdf_provider", EmptyProvider)
 
     with pytest.raises(ValueError, match="Failed to extract PDF text"):
         extract_text(FIXTURE_PDF.read_bytes(), "sample.pdf")
@@ -38,7 +38,7 @@ def test_extract_pdf_raises_on_whitespace_provider_result(monkeypatch):
 
             return WhitespaceOutput()
 
-    monkeypatch.setattr("utils.extract.TextBaselineProvider", WhitespaceProvider)
+    monkeypatch.setattr("utils.extract._pdf_provider", WhitespaceProvider)
 
     with pytest.raises(ValueError, match="Failed to extract PDF text"):
         extract_text(FIXTURE_PDF.read_bytes(), "sample.pdf")
@@ -52,7 +52,7 @@ def test_extract_pdf_wraps_malformed_provider_output(monkeypatch):
 
             return MalformedOutput()
 
-    monkeypatch.setattr("utils.extract.TextBaselineProvider", MalformedProvider)
+    monkeypatch.setattr("utils.extract._pdf_provider", MalformedProvider)
 
     with pytest.raises(ValueError, match="Failed to extract PDF text"):
         extract_text(FIXTURE_PDF.read_bytes(), "sample.pdf")

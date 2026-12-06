@@ -90,7 +90,7 @@ def _recent_uploads(limit: int = 10) -> pd.DataFrame:
         conn.close()
 
 
-def main() -> None:
+def main(*, allow_pdf: bool = True) -> None:
     if not require_login():
         st.stop()
     st.header("Upload Document")
@@ -104,7 +104,12 @@ def main() -> None:
         selected_index = manager_labels.index(selected_label) - 1
         selected_manager = managers[selected_index][0]
 
-    uploaded = st.file_uploader("Upload", type=["txt", "md", "pdf"])
+    if not allow_pdf:
+        st.caption(
+            "This offline demo accepts text and Markdown. Use the full app for PDF extraction."
+        )
+    file_types = ["txt", "md", "pdf"] if allow_pdf else ["txt", "md"]
+    uploaded = st.file_uploader("Upload", type=file_types)
     max_upload_bytes = _get_max_upload_bytes()
 
     if uploaded:

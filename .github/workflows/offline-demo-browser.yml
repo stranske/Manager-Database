@@ -1,0 +1,58 @@
+name: Offline demo browser
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/offline-demo-browser.yml"
+      - ".github/workflows/ci.yml"
+      - "web/**"
+      - "ui/**"
+      - "api/**"
+      - "adapters/**"
+      - "utils/**"
+      - "config.py"
+      - "embeddings.py"
+      - "scripts/build_wasm_demo.py"
+      - "scripts/capture_ui_screenshots.py"
+      - "scripts/seed_managers.py"
+      - "scripts/seed_readiness_data.py"
+      - "pyproject.toml"
+      - "requirements.lock"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ui-screenshots:
+    name: UI screenshot artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Install UI screenshot dependencies
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pip install playwright
+          playwright install --with-deps chromium
+      - name: Build and verify the offline browser demo
+        run: |
+          python scripts/build_wasm_demo.py
+          python -m http.server 8501 --bind 127.0.0.1 -d web &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          python scripts/capture_ui_screenshots.py --base-url http://127.0.0.1:8501 --output-dir artifacts/ui
+      - name: Upload UI screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ui-screenshots
+          path: artifacts/ui/
+          if-no-files-found: error

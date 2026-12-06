@@ -46,8 +46,25 @@ generates static-server-safe entrypoints for the other pages:
 sets `UI_OFFLINE=1`, leaves `DB_URL` unset, points `DB_PATH` at the bundled
 `manager_demo.sqlite`, and renders Dashboard, Daily Report, Search, and Upload
 against seeded synthetic rows. The Upload page uses `USE_SIMPLE_EMBED=1` so no
-model download is attempted. Do not use this bundle for proprietary data on a
-public host; rebuild it only from synthetic or explicitly redacted inputs.
+model download is attempted. The static demo accepts text and Markdown uploads;
+PDF extraction remains available in the full server-hosted app. Demo uploads
+remain in the browser session and are not sent to a server.
+
+With the local static server running, run the strict browser smoke:
+
+```bash
+python -m pip install playwright
+playwright install chromium
+python scripts/capture_ui_screenshots.py --base-url http://127.0.0.1:8000
+```
+It verifies the actual pages, March 15 report/CSV, positive and empty searches,
+and an in-browser text upload. External requests are blocked and fail the check.
+
+Blinker and Tenacity are vendored as platform-independent PyPI wheels. Their
+versions and SHA-256 hashes are recorded in the vendored Pyodide lock so
+Streamlit does not fetch those packages during startup. Do not use this bundle
+for proprietary data on a public host; rebuild only from synthetic or explicitly
+redacted inputs.
 
 The `schema.sql` file defines an `api_usage` table used for cost telemetry. Fresh Compose volumes initialize it automatically via `/docker-entrypoint-initdb.d/schema.sql`. On an **existing** Postgres `pgdata` volume, `/docker-entrypoint-initdb.d/schema.sql` does not rerun, so apply Alembic migration `026` (`api_usage.cost_usd` `NUMERIC(12, 6)` and updated `monthly_usage`) **before** starting `api` (`uvicorn`):
 
@@ -199,11 +216,16 @@ Feel free to open issues or pull requests as you iterate.
      `python scripts/readiness_smoke.py --launch-ui`) launches the UI via the
      same command and asserts it answers `200` on `:8501`, then tears it down —
      without bringing up the full stack.
-   - **Review CI screenshots.** Pull request CI publishes a `ui-screenshots`
-     artifact with PNG captures of the deterministic Dashboard, Daily Report,
-     Search, and Upload pages. The artifact is generated from synthetic SQLite
-     fixtures with `UI_OFFLINE=1`; it intentionally excludes the Research page
-     and never renders proprietary manager data.
+   - **Review offline-demo screenshots.** The **Offline demo browser** workflow
+     builds the static bundle from synthetic fixtures and uploads
+     `ui-screenshots` only after Dashboard, Daily Report, Search, and Upload
+     pass their browser journeys. It does not render the Research page or use
+     proprietary data. Before merging an offline-demo change, check Gate and
+     the browser workflow for the current PR revision. For delivery, check the
+     browser workflow's separate `push` run on the actual main merge commit,
+     including its screenshot upload. When that verification is tracked in
+     an issue, link the issue without an automatic closing keyword so it stays
+     open until the main run passes.
 
 5. You can still run individual pages directly if needed:
    ```bash

@@ -9,60 +9,61 @@
     <script type="module">
       import { mount } from "./vendor/stlite/browser-0.80.4/build/stlite.js";
 
-      const textFiles = [
-        "wasm_app.py",
-        "embeddings.py",
-        "ui/__init__.py",
-        "ui/dashboard.py",
-        "ui/daily_report.py",
-        "ui/search.py",
-        "ui/upload.py",
-        "api/__init__.py",
-        "api/_compat.py",
-        "api/activism.py",
-        "api/search.py",
-        "api/signals.py",
-        "adapters/__init__.py",
-        "adapters/base.py",
-        "utils/__init__.py",
-        "utils/extract.py"
-      ];
-
-      const files = {};
-      for (const path of textFiles) {
-        files[path] = await fetch(path).then((response) => response.text());
+      const assetBase = document.baseURI;
+      const assetUrl = (path) => new URL(path, assetBase).href;
+      async function fetchAsset(path) {
+        const response = await fetch(assetUrl(path));
+        if (!response.ok) {
+          throw new Error(`Offline demo asset ${path}: HTTP ${response.status}`);
+        }
+        return response;
       }
-      files["manager_demo.sqlite"] = {
-        url: "manager_demo.sqlite",
-        encoding: "binary"
-      };
 
-      await mount(
-        {
-          entrypoint: "wasm_app.py",
-          files,
-          requirements: [],
-          prebuiltPackageNames: ["pandas", "altair", "httpx", "sqlite3"],
-          // Absolute URL anchored to the page: stlite's worker resolves a bare
-          // relative pyodideUrl against its own nested build/assets/ script
-          // location, which 404s. Anchoring to window.location.href keeps the
-          // vendored Pyodide same-origin/local so the demo boots offline.
-          pyodideUrl: new URL("./vendor/pyodide/v0.27.3/full/pyodide.mjs", window.location.href).href,
-          // Absolute URLs anchored to the page: micropip runs inside the worker
-          // and resolves a bare relative wheel URL as a file:// path
-          // ("Cannot download from a non-remote location"), so the vendored
-          // wheels must be passed as same-origin http(s) URLs.
-          wheelUrls: {
-            stliteLib: new URL("./vendor/stlite/browser-0.80.4/build/wheels/stlite_lib-0.1.0-py3-none-any.whl", window.location.href).href,
-            streamlit: new URL("./vendor/stlite/browser-0.80.4/build/wheels/streamlit-1.41.0-cp312-none-any.whl", window.location.href).href
+      try {
+        const textFiles = await (await fetchAsset("python-files.json")).json();
+        const files = Object.fromEntries(await Promise.all(
+          textFiles.map(async (path) => [path, await (await fetchAsset(path)).text()])
+        ));
+        files["manager_demo.sqlite"] = {
+          url: assetUrl("manager_demo.sqlite"),
+          encoding: "binary"
+        };
+
+        const demoRoute = document.querySelector('meta[name="demo-route"]')?.content ?? "";
+        // stlite uses the current pathname as its navigation base. Start at the
+        // app root, then let the Python entrypoint select the requested page.
+        const appRoot = new URL(".", assetBase);
+        appRoot.search = window.location.search;
+        appRoot.hash = window.location.hash;
+        history.replaceState(history.state, "", appRoot.href);
+        await mount(
+          {
+            entrypoint: "wasm_app.py",
+            files,
+            requirements: [],
+            prebuiltPackageNames: ["pandas", "altair", "httpx", "sqlite3", "blinker", "tenacity"],
+            // Resolve from the generated route's shared HTML base, never the worker.
+            pyodideUrl: assetUrl("./vendor/pyodide/v0.27.3/full/pyodide.mjs"),
+            wheelUrls: {
+              stliteLib: assetUrl("./vendor/stlite/browser-0.80.4/build/wheels/stlite_lib-0.1.0-py3-none-any.whl"),
+              streamlit: assetUrl("./vendor/stlite/browser-0.80.4/build/wheels/streamlit-1.41.0-cp312-none-any.whl")
+            },
+            streamlitConfig: { "browser.gatherUsageStats": false },
+            env: {
+              DEMO_ROUTE: demoRoute,
+              UI_OFFLINE: "1",
+              USE_SIMPLE_EMBED: "1"
+            }
           },
-          env: {
-            UI_OFFLINE: "1",
-            USE_SIMPLE_EMBED: "1"
-          }
-        },
-        document.getElementById("root")
-      );
+          document.getElementById("root")
+        );
+      } catch (error) {
+        const message = document.createElement("p");
+        message.setAttribute("role", "alert");
+        message.textContent = `Offline demo could not start: ${error.message}`;
+        document.getElementById("root").replaceChildren(message);
+        console.error(error);
+      }
     </script>
   </head>
   <body class="ds theme-air">

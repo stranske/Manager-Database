@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -22,6 +23,7 @@ STATIC_SHELL_FILES = (
     Path("web/wasm_app.py"),
 )
 TEXT_BUNDLE_FILES = [
+    Path("config.py"),
     Path("embeddings.py"),
     Path("ui/__init__.py"),
     Path("ui/dashboard.py"),
@@ -37,6 +39,7 @@ TEXT_BUNDLE_FILES = [
     Path("adapters/base.py"),
     Path("utils/__init__.py"),
     Path("utils/extract.py"),
+    Path("utils/numeric.py"),
 ]
 
 
@@ -49,21 +52,22 @@ def _copy_static_shell(output_dir: Path) -> None:
         shutil.copy2(source, target)
 
 
-def _route_shell_html(index_html: str) -> str:
-    if "<base " in index_html:
-        return index_html
-    return index_html.replace("<head>", '<head>\n    <base href="../" />', 1)
+def _route_shell_html(index_html: str, route: str) -> str:
+    base = "" if "<base " in index_html else '<base href="../" />\n    '
+    return index_html.replace(
+        "<head>", f'<head>\n    {base}<meta name="demo-route" content="{route}" />', 1
+    )
 
 
 def _write_static_route_entrypoints(output_dir: Path) -> None:
     index_path = output_dir / "index.html"
     if not index_path.exists():
         return
-    route_html = _route_shell_html(index_path.read_text(encoding="utf-8"))
+    index_html = index_path.read_text(encoding="utf-8")
     for route_path in STATIC_ROUTE_PATHS:
         route_index = output_dir / route_path / "index.html"
         route_index.parent.mkdir(parents=True, exist_ok=True)
-        route_index.write_text(route_html, encoding="utf-8")
+        route_index.write_text(_route_shell_html(index_html, route_path), encoding="utf-8")
 
 
 def _create_schema(conn: sqlite3.Connection) -> None:
@@ -283,6 +287,8 @@ def build_wasm_demo(output_dir: Path = DEFAULT_OUTPUT_DIR) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
     _copy_static_shell(output_dir)
+    manifest = ["wasm_app.py", *(path.as_posix() for path in TEXT_BUNDLE_FILES)]
+    (output_dir / "python-files.json").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
     _write_static_route_entrypoints(output_dir)
     return db_path
 

@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from stranske_pdf_extract.providers.text_baseline import TextBaselineProvider
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from stranske_pdf_extract.providers.text_baseline import TextBaselineProvider
+
+
+def _pdf_provider() -> TextBaselineProvider:
+    # Text and Markdown extraction also run in the network-free browser demo.
+    from stranske_pdf_extract.providers.text_baseline import TextBaselineProvider
+
+    return TextBaselineProvider()
 
 
 def extract_text(file_bytes: bytes, filename: str) -> str:
@@ -21,7 +31,7 @@ def _extract_pdf(file_bytes: bytes) -> str:
     """Extract text from PDF using the shared baseline provider."""
 
     try:
-        output = TextBaselineProvider().extract_modalities("upload", file_bytes)
+        output = _pdf_provider().extract_modalities("upload", file_bytes)
         text = "\n\n".join(block.text.strip() for block in output.text_blocks if block.text.strip())
     except Exception as exc:
         raise ValueError("Failed to extract PDF text") from exc

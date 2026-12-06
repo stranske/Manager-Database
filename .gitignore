@@ -32,7 +32,9 @@ artifacts/digest/
 web/adapters/
 web/api/
 web/daily-report/
+web/config.py
 web/embeddings.py
+web/python-files.json
 web/manager_demo.sqlite
 web/search/
 web/ui/
