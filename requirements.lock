@@ -608,6 +608,7 @@ types-pyyaml==6.0.12.20260724
 typing-extensions==4.16.0
     # via
     #   alembic
+    #   altair
     #   anthropic
     #   beautifulsoup4
     #   fastapi
