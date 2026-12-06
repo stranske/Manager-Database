@@ -163,6 +163,15 @@ def capture_targets(page: Page, *, base_url: str, output_dir: Path, timeout_ms: 
     assert_non_empty_pngs(output_dir)
 
 
+def _http_origin(url: str) -> tuple[str, str | None, int] | None:
+    parsed = urlsplit(url)
+    defaults = {"http": 80, "https": 443}
+    if parsed.scheme not in defaults:
+        return None
+    port = parsed.port
+    return (parsed.scheme, parsed.hostname, port if port is not None else defaults[parsed.scheme])
+
+
 def _capture_journey(
     context: BrowserContext,
     target: ScreenshotTarget,
@@ -171,23 +180,20 @@ def _capture_journey(
     output_dir: Path,
     timeout_ms: int,
 ) -> None:
-    parsed = urlsplit(base_url)
+    origin = _http_origin(base_url)
     invalid_requests: list[str] = []
 
     def intercept(route: Route) -> None:
         url = route.request.url
-        request = urlsplit(url)
-        if request.scheme in {"http", "https"} and (
-            request.scheme != parsed.scheme or request.netloc != parsed.netloc
-        ):
+        request_origin = _http_origin(url)
+        if request_origin is not None and request_origin != origin:
             invalid_requests.append(f"external request: {url}")
             route.abort()
         else:
             route.continue_()
 
     def record_failed_request(request: Request) -> None:
-        url = urlsplit(request.url)
-        if (url.scheme, url.netloc) == (parsed.scheme, parsed.netloc):
+        if _http_origin(request.url) == origin:
             invalid_requests.append(f"request failed: {request.url}: {request.failure}")
 
     context.route("**/*", intercept)

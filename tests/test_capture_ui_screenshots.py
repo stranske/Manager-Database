@@ -171,11 +171,65 @@ def test_prior_route_cancellation_does_not_fail_next_route(
         context.close.assert_called_once()
 
 
-def test_capture_rejects_stylesheet_failure_before_response_headers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("request_url", "is_external"),
+    [
+        ("http://localhost/index.html", False),
+        ("http://localhost:80/index.html", False),
+        ("http://localhost:81/index.html", True),
+        ("https://localhost/index.html", True),
+        ("https://offline-smoke.invalid/widget.js", True),
+    ],
+)
+def test_capture_enforces_normalized_http_origin(
+    request_url: str, is_external: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    base_url = "http://127.0.0.1:8501"
-    stylesheet = f"{base_url}/design-system/components.css"
+    context = MagicMock()
+    page = context.new_page.return_value
+    page.url = "http://localhost/"
+    page.get_by_test_id.return_value.all_text_contents.return_value = []
+    route = MagicMock()
+    route.request.url = request_url
+
+    def navigate(*args: object, **kwargs: object) -> None:
+        pattern, intercept = context.route.call_args.args
+        assert pattern == "**/*"
+        intercept(route)
+
+    page.goto.side_effect = navigate
+    monkeypatch.setattr(capture_ui_screenshots, "_verify_journey", MagicMock())
+
+    def capture() -> None:
+        capture_ui_screenshots._capture_journey(
+            context,
+            SCREENSHOT_TARGETS[0],
+            base_url="http://localhost:80",
+            output_dir=tmp_path,
+            timeout_ms=123,
+        )
+
+    if is_external:
+        with pytest.raises(RuntimeError, match=re.escape(f"external request: {request_url}")):
+            capture()
+        route.abort.assert_called_once_with()
+        route.continue_.assert_not_called()
+    else:
+        capture()
+        route.continue_.assert_called_once_with()
+        route.abort.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("base_url", "request_origin"),
+    [
+        ("http://127.0.0.1:8501", "http://127.0.0.1:8501"),
+        ("http://localhost:80", "http://localhost"),
+    ],
+)
+def test_capture_rejects_stylesheet_failure_before_response_headers(
+    base_url: str, request_origin: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stylesheet = f"{request_origin}/design-system/components.css"
     sync_playwright = MagicMock()
     playwright = sync_playwright.return_value.__enter__.return_value
     context = playwright.chromium.launch.return_value.new_context.return_value
