@@ -1,0 +1,99 @@
+---
+# PR Container Smoke
+#
+# Verifies Docker container builds and runtime checks for api, ui, and etl services.
+# Runs on pull requests that modify Dockerfiles, docker-compose.yml, or this workflow.
+#
+# Checks:
+# - Docker compose build for api, ui, etl
+# - Python major/minor version from each service Dockerfile
+# - pip check for api and ui
+# - Package imports and version assertions for api and ui (edgar, streamlit, psycopg)
+
+name: PR Container Smoke
+
+on:
+  pull_request:
+    paths:
+      - 'api/Dockerfile'
+      - 'ui/Dockerfile'
+      - 'etl/Dockerfile'
+      - 'requirements.txt'
+      - 'docker-compose.yml'
+      - '.github/workflows/pr-container-smoke.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  container-smoke:
+    name: Container smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Build containers
+        run: docker compose build api ui etl
+
+      - name: Check Python versions for api, ui, and etl
+        run: |
+          for service in api ui etl; do
+            dockerfile="$service/Dockerfile"
+            expected=$(sed -nE 's/^FROM[[:blank:]]+python:([0-9]+\.[0-9]+)-slim([[:blank:]].*)?$/\1/p' "$dockerfile")
+            if [[ -z "$expected" ]]; then
+              echo "No versioned Python slim base image found in $dockerfile" >&2
+              exit 1
+            fi
+            docker compose run --rm --no-deps -T --entrypoint python "$service" - "$service" "$expected" <<'PYTHON'
+          import sys
+
+          service, expected_version = sys.argv[1:]
+          expected = tuple(map(int, expected_version.split(".")))
+          actual = sys.version_info[:2]
+          assert actual == expected, f"{service}: expected Python {expected}, got {actual}"
+          print(f"{service}: Python {sys.version}")
+          PYTHON
+          done
+
+      - name: Run pip check for api
+        run: |
+          docker compose run --rm --no-deps --entrypoint python api -m pip check
+
+      - name: Run pip check for ui
+        run: |
+          docker compose run --rm --no-deps --entrypoint python ui -m pip check
+
+      - name: Check package versions for api and ui
+        run: |
+          for service in api ui; do
+            docker compose run --rm --no-deps -T --entrypoint python "$service" - "$service" <<'PYTHON'
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+
+          import edgar
+          import psycopg
+          import streamlit
+          from packaging.requirements import Requirement
+
+          service = sys.argv[1]
+          # Both Dockerfiles copy requirements.txt here before installing it.
+          requirements = {}
+          for line in Path("/tmp/req.txt").read_text().splitlines():
+              line = line.split(" #", 1)[0].strip()
+              if line and not line.startswith("#"):
+                  requirement = Requirement(line)
+                  requirements[requirement.name.lower()] = requirement.specifier
+
+          for name in ("edgartools", "streamlit"):
+              specifier = requirements[name]
+              installed = version(name)
+              assert specifier and installed in specifier, (
+                  f"{service}: expected {name}{specifier}, got {installed}"
+              )
+              print(f"{service}: {name} {installed} satisfies {specifier}")
+          PYTHON
+          done
