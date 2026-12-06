@@ -216,11 +216,16 @@ Feel free to open issues or pull requests as you iterate.
      `python scripts/readiness_smoke.py --launch-ui`) launches the UI via the
      same command and asserts it answers `200` on `:8501`, then tears it down —
      without bringing up the full stack.
-   - **Review CI screenshots.** Pull request CI publishes a `ui-screenshots`
-     artifact with PNG captures of the deterministic Dashboard, Daily Report,
-     Search, and Upload pages. The artifact is generated from synthetic SQLite
-     fixtures with `UI_OFFLINE=1`; it intentionally excludes the Research page
-     and never renders proprietary manager data.
+   - **Review offline-demo screenshots.** The **Offline demo browser** workflow
+     builds the static bundle from synthetic fixtures and uploads
+     `ui-screenshots` only after Dashboard, Daily Report, Search, and Upload
+     pass their browser journeys. It does not render the Research page or use
+     proprietary data. Before merging an offline-demo change, check Gate and
+     the browser workflow for the current PR revision. For delivery, check the
+     browser workflow's separate `push` run on the actual main merge commit,
+     including its screenshot upload. When that verification is tracked in
+     an issue, link the issue without an automatic closing keyword so it stays
+     open until the main run passes.
 
 5. You can still run individual pages directly if needed:
    ```bash
