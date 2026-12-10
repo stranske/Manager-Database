@@ -1,0 +1,22 @@
+{
+  "published_at": "2026-12-01T00:00:00+00:00",
+  "managers": [
+    {
+      "name": "Reference Fund",
+      "cik": "0000000001",
+      "aliases": ["Reference Fund"]
+    },
+    {
+      "name": "Summit Arc Advisors, LLC",
+      "crd": "999001",
+      "sec_file_number": "801-99901",
+      "aliases": ["Summit Arc Advisors, LLC", "Summit-Arc Advisors"]
+    },
+    {
+      "name": "Northbeam Capital Management LP",
+      "cik": "0000000002",
+      "crd": "999002",
+      "aliases": ["Northbeam Capital Management LP", "Northbeam Capital"]
+    }
+  ]
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -114,5 +115,87 @@ def test_emit_reference_run_is_deterministic(tmp_path: Path) -> None:
     _emit(first)
     _emit(second)
 
-    for name in ("run.json", "manifest.json", "deltas.json"):
+    for name in (
+        "run.json",
+        "manifest.json",
+        "deltas.json",
+        "identity/identity-map-manager.json",
+    ):
         assert (first / name).read_bytes() == (second / name).read_bytes()
+
+
+def test_reference_run_writes_manager_identity_map(tmp_path: Path) -> None:
+    out_dir = tmp_path / "reference"
+    _emit(out_dir)
+
+    identity_path = out_dir / "identity" / "identity-map-manager.json"
+    assert identity_path.is_file()
+
+    payload = json.loads(identity_path.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "identity-map/v1"
+    assert payload["entity_type"] == "manager"
+    assert payload["publisher"] == REPO
+    assert payload["published_at"] == "2026-12-01T00:00:00+00:00"
+
+    entries = payload["entries"]
+    canonical_ids = [entry["canonical_id"] for entry in entries]
+    assert canonical_ids == [
+        "manager:cik_0000000001",
+        "manager:cik_0000000002",
+        "manager:crd_999001",
+    ]
+
+    canonical_id_re = re.compile(r"^[a-z0-9_]+:[a-z0-9][a-z0-9_.:-]*$")
+    for entry in entries:
+        assert canonical_id_re.fullmatch(entry["canonical_id"])
+        assert entry["resolved"] is True
+        assert entry["supersedes_ids"] == []
+        assert entry["confidence"] == 1.0
+        assert entry["native_keys"]
+        for value in entry["native_keys"].values():
+            assert not isinstance(value, (int, float))
+
+    by_id = {entry["canonical_id"]: entry for entry in entries}
+    summit_arc = by_id["manager:crd_999001"]
+    assert summit_arc["registry_ids"] == {
+        "crd": "999001",
+        "sec_file_number": "801-99901",
+    }
+    assert summit_arc["aliases"] == [
+        "Summit Arc Advisors, LLC",
+        "Summit-Arc Advisors",
+    ]
+
+    northbeam = by_id["manager:cik_0000000002"]
+    assert northbeam["registry_ids"] == {"cik": "0000000002", "crd": "999002"}
+    assert northbeam["aliases"] == [
+        "Northbeam Capital Management LP",
+        "Northbeam Capital",
+    ]
+
+
+def test_identity_map_is_listed_and_hashed(tmp_path: Path) -> None:
+    out_dir = tmp_path / "reference"
+    _emit(out_dir)
+
+    identity_path = out_dir / "identity" / "identity-map-manager.json"
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    matches = [
+        artifact
+        for artifact in manifest["artifacts"]
+        if artifact["path"] == "identity/identity-map-manager.json"
+    ]
+    assert len(matches) == 1
+    artifact = matches[0]
+    assert artifact["artifact_id"] == "identity-map:manager"
+    assert artifact["name"] == "identity-map-manager.json"
+    assert artifact["kind"] == "data"
+    assert artifact["sha256"] == hashlib.sha256(identity_path.read_bytes()).hexdigest()
+
+    envelope = json.loads((out_dir / "run.json").read_text(encoding="utf-8"))
+    assert "identity-map:manager" in envelope["outputs"]["artifact_ids"]
+    assert envelope["identity_refs"] == [
+        "manager:cik_0000000001",
+        "manager:cik_0000000002",
+        "manager:crd_999001",
+    ]
