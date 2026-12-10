@@ -9,6 +9,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+from scripts.emit_reference_run import build_manager_identity_map
 from tools.run_contract import RunResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -199,3 +202,34 @@ def test_identity_map_is_listed_and_hashed(tmp_path: Path) -> None:
         "manager:cik_0000000002",
         "manager:crd_999001",
     ]
+
+
+def test_build_manager_identity_map_requires_cik_or_crd() -> None:
+    crd_only = build_manager_identity_map(
+        {
+            "published_at": "2026-12-01T00:00:00+00:00",
+            "managers": [
+                {
+                    "name": "CRD Only Advisors",
+                    "crd": "999001",
+                    "aliases": ["CRD Only Advisors"],
+                }
+            ],
+        }
+    )
+    assert crd_only["entries"][0]["canonical_id"] == "manager:crd_999001"
+    assert crd_only["entries"][0]["registry_ids"] == {"crd": "999001"}
+
+    with pytest.raises(ValueError, match="neither cik nor crd"):
+        build_manager_identity_map(
+            {
+                "published_at": "2026-12-01T00:00:00+00:00",
+                "managers": [
+                    {
+                        "name": "Unidentified Advisors",
+                        "sec_file_number": "801-99999",
+                        "aliases": ["Unidentified Advisors"],
+                    }
+                ],
+            }
+        )
