@@ -27,7 +27,7 @@ EXPECTED_CANONICAL_IDS = [
 
 def _emit(out_dir: Path) -> None:
     bin_dir = Path(sys.executable).parent
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "PYTHON": sys.executable}
     subprocess.run([str(EMITTER), str(out_dir)], check=True, cwd=REPO_ROOT, env=env)
 
 
