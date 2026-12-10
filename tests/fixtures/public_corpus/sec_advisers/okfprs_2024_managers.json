@@ -1,0 +1,171 @@
+{
+  "published_at": "2026-12-10T00:00:00+00:00",
+  "source": "SEC Investment Adviser Public Disclosure and EDGAR company pages, read 2026-12-10; checked by a second model family",
+  "managers": [
+    {
+      "name": "FRED ALGER MANAGEMENT, LLC",
+      "cik": "0000003520",
+      "crd": "106750",
+      "sec_file_number": "801-6709",
+      "aliases": [
+        "FRED ALGER MANAGEMENT, LLC"
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/106750?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=fred%20alger%20management&hl=true&nrows=5&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000003520&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=fred+alger+management&type=13F&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "ROBERT W. BAIRD & CO. INCORPORATED",
+      "cik": "0000810972",
+      "crd": "8158",
+      "sec_file_number": "801-7571",
+      "aliases": [
+        "ROBERT W. BAIRD & CO. INCORPORATED"
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/8158?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=chautauqua%20capital%20management&hl=true&nrows=5&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=chautauqua&hl=true&nrows=10&start=0",
+        "https://data.sec.gov/submissions/CIK0001564721.json",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000810972&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001564721&owner=include&count=40",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=chautauqua&owner=include&action=getcompany",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=robert+w.+baird&type=13F&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "ARISTOTLE CAPITAL MANAGEMENT, LLC",
+      "cik": "0000860644",
+      "crd": "109876",
+      "sec_file_number": "801-60014",
+      "aliases": [
+        "ARISTOTLE CAPITAL MANAGEMENT, LLC"
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/109876?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=Aristotle%20Capital&hl=true&nrows=5&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=aristotle%20capital%20management&hl=true&nrows=5&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000860644&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=aristotle+capital+management&type=13F&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "WCM INVESTMENT MANAGEMENT, LLC",
+      "cik": "0001061186",
+      "crd": "104702",
+      "sec_file_number": "801-11916",
+      "aliases": [
+        "WCM INVESTMENT MANAGEMENT, LLC"
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/104702?hl=true",
+        "https://api.adviserinfo.sec.gov/search/firm/104702?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=wcm%20investment%20management&hl=true&nrows=5&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001061186&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=wcm+investment+management&type=13F&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "INTECH INVESTMENT MANAGEMENT LLC",
+      "cik": "0001086318",
+      "crd": "119232",
+      "sec_file_number": "801-60987",
+      "aliases": [
+        "INTECH INVESTMENT MANAGEMENT LLC"
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/119232?hl=true",
+        "https://api.adviserinfo.sec.gov/search/firm/119232?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=intech%20investment%20management&hl=true&nrows=5&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001086318&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=intech+investment&type=13F&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "RBC GLOBAL ASSET MANAGEMENT (U.S.) INC.",
+      "cik": "0001179454",
+      "crd": "107173",
+      "sec_file_number": "801-20303",
+      "aliases": [
+        "RBC GLOBAL ASSET MANAGEMENT (U.S.) INC."
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/107173?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm/168551?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=rbc%20global%20asset%20management&hl=true&nrows=10&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001179454&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001179454&type=13F&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=rbc+global+asset+management&type=13F&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "SSGA FUNDS MANAGEMENT, INC.",
+      "cik": "0001257442",
+      "crd": "111242",
+      "sec_file_number": "801-60103",
+      "aliases": [
+        "SSGA FUNDS MANAGEMENT, INC."
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/111242?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=ssga%20funds%20management&hl=true&nrows=5&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=state%20street%20global%20advisors%20trust%20company&hl=true&nrows=5&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=state%20street%20global%20advisors&hl=true&nrows=10&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001257442&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=ssga+funds+management&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "ARTIO GLOBAL MANAGEMENT LLC",
+      "cik": "0001316367",
+      "aliases": [
+        "ARTIO GLOBAL MANAGEMENT LLC"
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm?query=artio%20global%20management&hl=true&nrows=5&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=artio&hl=true&nrows=10&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=julius%20baer%20investment%20management&hl=true&nrows=5&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001316367&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001316367&owner=include&count=40",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=artio+global&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "BEUTEL, GOODMAN & COMPANY LTD.",
+      "cik": "0001361974",
+      "crd": "135829",
+      "sec_file_number": "801-64420",
+      "aliases": [
+        "BEUTEL, GOODMAN & COMPANY LTD."
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/135829?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=beutel%20goodman&hl=true&nrows=5&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001361974&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001361974&type=13F&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=beutel&type=13F&owner=include&action=getcompany"
+      ]
+    },
+    {
+      "name": "WELLINGTON MANAGEMENT COMPANY LLP",
+      "cik": "0001633863",
+      "crd": "106595",
+      "sec_file_number": "801-15908",
+      "aliases": [
+        "WELLINGTON MANAGEMENT COMPANY LLP"
+      ],
+      "source_urls": [
+        "https://api.adviserinfo.sec.gov/search/firm/106595?hl=true&nrows=1&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=wellington%20management%20company&hl=true&nrows=5&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=wellington%20management&hl=true&nrows=10&start=0",
+        "https://api.adviserinfo.sec.gov/search/firm?query=wellington%20management&hl=true&nrows=5&start=0",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001633863&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001633863&type=13F&owner=include&count=10",
+        "https://www.sec.gov/cgi-bin/browse-edgar?company=wellington+management&type=13F&owner=include&action=getcompany"
+      ]
+    }
+  ]
+}

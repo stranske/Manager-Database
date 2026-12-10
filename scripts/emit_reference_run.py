@@ -33,6 +33,14 @@ FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "reference_run" / "diff_holdin
 IDENTITY_FIXTURE_PATH = (
     REPO_ROOT / "tests" / "fixtures" / "reference_run" / "manager_identities.json"
 )
+REAL_IDENTITY_FIXTURE_PATH = (
+    REPO_ROOT
+    / "tests"
+    / "fixtures"
+    / "public_corpus"
+    / "sec_advisers"
+    / "okfprs_2024_managers.json"
+)
 DELTAS_ARTIFACT_ID = "diff-holdings-deltas"
 IDENTITY_ARTIFACT_ID = "identity-map:manager"
 
@@ -122,6 +130,20 @@ def build_manager_identity_map(fixture: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def emit_real_documents_identity_map(
+    out_dir: Path,
+    fixture_path: Path = REAL_IDENTITY_FIXTURE_PATH,
+) -> Path:
+    """Write the real-documents ``identity-map/v1`` manager map into ``out_dir``."""
+    identity_fixture = json.loads(fixture_path.read_bytes())
+    identity_map = build_manager_identity_map(identity_fixture)
+    target_dir = out_dir / "real_documents"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / "identity-map-manager.json"
+    target_path.write_bytes(_dump(identity_map))
+    return target_path
+
+
 def emit_reference_run(
     out_dir: Path,
     fixture_path: Path = FIXTURE_PATH,
@@ -208,7 +230,16 @@ def emit_reference_run(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out_dir", type=Path)
+    parser.add_argument(
+        "--real-documents",
+        action="store_true",
+        help="Emit the real-documents manager identity map instead of the reference run.",
+    )
     args = parser.parse_args(argv)
+    if args.real_documents:
+        target_path = emit_real_documents_identity_map(args.out_dir)
+        print(f"wrote {target_path}")
+        return 0
     envelope = emit_reference_run(args.out_dir)
     print(f"wrote {args.out_dir / 'run.json'} run_id={envelope['run_id']}")
     return 0
