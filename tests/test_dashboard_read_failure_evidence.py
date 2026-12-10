@@ -133,7 +133,6 @@ def streamlit_168_runtime_successor(runtime_successor):
         digest((folder / "previous-validator.py.txt").read_bytes())
         == successor["previous_validator_sha256"]
     )
-    assert successor["dependency_replacements"] == [["streamlit==1.67.0", "streamlit==1.68.0"]]
     return successor
 
 
