@@ -30,7 +30,11 @@ GITHUB_ISSUE = "stranske/Manager-Database#1849"
 TOOL = "diff-holdings"
 TOOL_VERSION = "0.1.0"
 FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "reference_run" / "diff_holdings.json"
+IDENTITY_FIXTURE_PATH = (
+    REPO_ROOT / "tests" / "fixtures" / "reference_run" / "manager_identities.json"
+)
 DELTAS_ARTIFACT_ID = "diff-holdings-deltas"
+IDENTITY_ARTIFACT_ID = "identity-map:manager"
 
 
 def _seed_connection(fixture: dict[str, Any]) -> sqlite3.Connection:
@@ -71,11 +75,64 @@ def _dump(payload: Any) -> bytes:
     return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
 
-def emit_reference_run(out_dir: Path, fixture_path: Path = FIXTURE_PATH) -> dict[str, Any]:
-    """Write ``run.json``, ``manifest.json`` and ``deltas.json`` into ``out_dir``."""
+def build_manager_identity_map(fixture: dict[str, Any]) -> dict[str, Any]:
+    """Build an ``identity-map/v1`` payload from the manager identity fixture."""
+    entries: list[dict[str, Any]] = []
+    for manager in fixture["managers"]:
+        name = str(manager["name"])
+        cik = manager.get("cik")
+        crd = manager.get("crd")
+        if cik:
+            canonical_id = f"manager:cik_{cik}"
+        elif crd:
+            canonical_id = f"manager:crd_{crd}"
+        else:
+            raise ValueError(f"Manager {name!r} has neither cik nor crd")
+
+        aliases: list[str] = []
+        for alias in [name, *(manager.get("aliases") or [])]:
+            if alias not in aliases:
+                aliases.append(alias)
+
+        registry_ids = {
+            key: str(manager[key])
+            for key in ("cik", "crd", "sec_file_number", "lei")
+            if manager.get(key)
+        }
+
+        entries.append(
+            {
+                "canonical_id": canonical_id,
+                "resolved": True,
+                "aliases": aliases,
+                "native_keys": {"name": name},
+                "supersedes_ids": [],
+                "confidence": 1.0,
+                "registry_ids": registry_ids,
+            }
+        )
+
+    entries.sort(key=lambda entry: entry["canonical_id"])
+    return {
+        "schema_version": "identity-map/v1",
+        "entity_type": "manager",
+        "publisher": REPO,
+        "published_at": fixture["published_at"],
+        "entries": entries,
+    }
+
+
+def emit_reference_run(
+    out_dir: Path,
+    fixture_path: Path = FIXTURE_PATH,
+    identity_fixture_path: Path = IDENTITY_FIXTURE_PATH,
+) -> dict[str, Any]:
+    """Write ``run.json``, ``manifest.json``, ``deltas.json`` and identity map into ``out_dir``."""
     fixture_bytes = fixture_path.read_bytes()
     fixture = json.loads(fixture_bytes)
     manager = fixture["manager"]
+    identity_fixture = json.loads(identity_fixture_path.read_bytes())
+    identity_map = build_manager_identity_map(identity_fixture)
 
     conn = _seed_connection(fixture)
     try:
@@ -101,6 +158,10 @@ def emit_reference_run(out_dir: Path, fixture_path: Path = FIXTURE_PATH) -> dict
     out_dir.mkdir(parents=True, exist_ok=True)
     deltas_bytes = _dump(result.outputs)
     (out_dir / "deltas.json").write_bytes(deltas_bytes)
+    identity_dir = out_dir / "identity"
+    identity_dir.mkdir(parents=True, exist_ok=True)
+    identity_map_bytes = _dump(identity_map)
+    (identity_dir / "identity-map-manager.json").write_bytes(identity_map_bytes)
     manifest = {
         "schema_version": "artifact-manifest/v1",
         "run_id": run_id,
@@ -112,19 +173,32 @@ def emit_reference_run(out_dir: Path, fixture_path: Path = FIXTURE_PATH) -> dict
                 "kind": "data",
                 "path": "deltas.json",
                 "sha256": hashlib.sha256(deltas_bytes).hexdigest(),
-            }
+            },
+            {
+                "artifact_id": IDENTITY_ARTIFACT_ID,
+                "name": "identity-map-manager.json",
+                "kind": "data",
+                "path": "identity/identity-map-manager.json",
+                "sha256": hashlib.sha256(identity_map_bytes).hexdigest(),
+            },
         ],
     }
     (out_dir / "manifest.json").write_bytes(_dump(manifest))
 
     delta_counts = Counter(delta["delta_type"] for delta in result.outputs)
+    identity_refs = sorted(
+        {
+            f"manager:cik_{manager['cik']}",
+            *(entry["canonical_id"] for entry in identity_map["entries"]),
+        }
+    )
     envelope = result.to_run_contract(
         repo=REPO,
         github_issue=GITHUB_ISSUE,
         actor={"kind": "ci", "id": "backplane-conformance", "intent": "reference run"},
         tool_version=TOOL_VERSION,
-        artifact_ids=[DELTAS_ARTIFACT_ID],
-        identity_refs=[f"manager:cik_{manager['cik']}"],
+        artifact_ids=[DELTAS_ARTIFACT_ID, IDENTITY_ARTIFACT_ID],
+        identity_refs=identity_refs,
         outputs_summary={"delta_count": len(result.outputs), "by_type": dict(delta_counts)},
     )
     (out_dir / "run.json").write_bytes(_dump(envelope))
