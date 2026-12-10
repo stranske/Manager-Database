@@ -1,0 +1,10 @@
+{
+  "schema": "dashboard-renovate-runtime-pin-successor/v1",
+  "source_issue": 2013,
+  "previous_validator_sha256": "6d879e92e6a1d6acf4ba0d0e51f784b3660f800527b50be8a884efbc0365fb4a",
+  "current_validator_sha256": "d2a7fc9f0f8dfa161c2d5c04f66b96ec026fdb223432a2a6ed1e876928e49f96",
+  "dependency_replacements": [
+    ["streamlit==1.67.0", "streamlit==1.68.0"]
+  ],
+  "note": "Renovate non-major streamlit runtime pin bump only; every archived byte and all other project/config fields remain bound by the predecessor validation."
+}
