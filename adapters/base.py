@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -154,6 +155,35 @@ def get_table_columns(conn: Any, table_name: str) -> set[str]:
     except _column_introspection_errors():
         logger.debug("Failed to introspect columns for table %s", table_name, exc_info=True)
         return set()
+
+
+def normalize_aliases(raw_aliases: Any) -> list[str]:
+    if raw_aliases is None:
+        return []
+    if isinstance(raw_aliases, list | tuple):
+        return [str(alias).strip() for alias in raw_aliases if str(alias).strip()]
+
+    if not isinstance(raw_aliases, str):
+        value = str(raw_aliases).strip()
+        return [value] if value else []
+
+    value = raw_aliases.strip()
+    if not value:
+        return []
+
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, list):
+        return [str(alias).strip() for alias in parsed if str(alias).strip()]
+
+    if value.startswith("{") and value.endswith("}"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [part.strip().strip('"') for part in inner.split(",") if part.strip().strip('"')]
+    return [value]
 
 
 def manager_id_column(conn: Any, *, require_table: bool = False) -> str | None:
