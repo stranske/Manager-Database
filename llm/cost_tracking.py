@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 _MODEL_PRICING_PER_1K_TOKENS: dict[str, tuple[float, float]] = {
     "gpt-4o-mini": (0.00015, 0.0006),
+    "gpt-5.4-mini": (0.00075, 0.0045),
     "claude-sonnet-4-20250514": (0.003, 0.015),
     "claude-sonnet-5-5": (0.002, 0.010),
 }
@@ -25,6 +26,7 @@ _MODEL_PRICING_PER_1K_TOKENS: dict[str, tuple[float, float]] = {
 # Cached prompt tokens per 1k (billed below full input rate when the provider reports cache hits).
 _MODEL_CACHED_INPUT_PER_1K_TOKENS: dict[str, float] = {
     "gpt-4o-mini": 0.000075,
+    "gpt-5.4-mini": 0.000075,
     "claude-sonnet-4-20250514": 0.0003,
     "claude-sonnet-5-5": 0.0002,
 }

@@ -22,7 +22,7 @@ def test_create_llm_openai_with_valid_credentials(monkeypatch):
     )
 
     assert isinstance(client, _Recorder)
-    assert client.kwargs["model"] == "gpt-4o-mini"
+    assert client.kwargs["model"] == "gpt-5.4-mini"
     assert client.kwargs["api_key"].get_secret_value() == "sk-test"
 
 
