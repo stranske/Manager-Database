@@ -442,10 +442,10 @@ def test_prompt_injection_error_fallback_and_client_info_edge_cases(monkeypatch)
 def test_manager_ids_for_name_skips_unparseable_rows(monkeypatch):
     class Conn:
         def execute(self, *_args, **_kwargs):
-            return SimpleNamespace(fetchall=lambda: [(None,), ("bad",), (7,)])
+            rows = [(None, "Northstar", None), ("bad", "Northstar", None), (7, "Northstar", None)]
+            return SimpleNamespace(fetchall=lambda: rows)
 
     monkeypatch.setattr(chat, "_manager_id_column", lambda _conn: "manager_id")
-    monkeypatch.setattr(chat, "get_placeholder", lambda _conn: "?")
 
     assert chat._manager_ids_for_name(Conn(), "Northstar") == [7]
 
