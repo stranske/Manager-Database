@@ -286,6 +286,11 @@ def test_estimate_cost_usd_uses_cached_input_rate():
     assert estimate_cost_usd("gpt-4o-mini", 1000, 0, tokens_cached_in=600) == 0.000105
 
 
+def test_estimate_cost_usd_gpt_5_4_mini_pricing():
+    assert estimate_cost_usd("gpt-5.4-mini", 1000, 500) == 0.003
+    assert estimate_cost_usd("gpt-5.4-mini", 1000, 500, tokens_cached_in=600) == 0.002595
+
+
 def test_cached_input_cost_matches_across_stored_row_and_fleet_observation(tmp_path, monkeypatch):
     db_path = tmp_path / "cached_usage.db"
     fleet_path = tmp_path / "fleet.ndjson"
