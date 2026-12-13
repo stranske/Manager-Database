@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from adapters.base import (
     connect_db,
     get_placeholder,
+    get_table_columns,
     is_sqlite,
     manager_id_column,
     normalize_aliases,
@@ -601,9 +602,13 @@ def _manager_ids_for_name(conn: Any, manager_name: str) -> list[int]:
     if not normalized_name:
         return []
     manager_id_col = _manager_id_column(conn)
-    try:
+    manager_columns = get_table_columns(conn, "managers")
+    if "aliases" in manager_columns:
         rows = conn.execute(f"SELECT {manager_id_col}, name, aliases FROM managers").fetchall()
-    except Exception:
+    else:
+        logger.warning(
+            "Falling back to name-only manager lookup; managers.aliases column is unavailable"
+        )
         rows = [
             (row[0], row[1], None)
             for row in conn.execute(f"SELECT {manager_id_col}, name FROM managers").fetchall()

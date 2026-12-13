@@ -1176,3 +1176,33 @@ def test_weekly_review_resolve_unique_manager_aliases_and_keep_explicit_chat_sel
     seen.clear()
     assert ask(None)["answer"] == "scoped answer"
     assert seen == [None] or seen == [{}]
+
+    def seed_managers(db_path: Path, manager_rows: list[tuple[int, str, str | None]]) -> None:
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE managers (id INTEGER PRIMARY KEY, name TEXT, aliases TEXT, cik TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO managers(id, name, aliases, cik) VALUES (?, ?, ?, NULL)",
+            manager_rows,
+        )
+        conn.commit()
+        conn.close()
+        monkeypatch.setenv("DB_PATH", str(db_path))
+
+    dup_path = tmp_path / "duplicate_canonical.db"
+    seed_managers(dup_path, [(1, "Elliott", None), (2, "Elliott", None)])
+    seen.clear()
+    dup_payload = ask({"manager_name": "Elliott"})
+    assert "unavailable" in dup_payload["answer"].lower()
+    assert dup_payload["sources"] == []
+    assert seen == []
+
+    canon_path = tmp_path / "canonical_over_alias.db"
+    seed_managers(
+        canon_path,
+        [(1, "Alpha", None), (2, "Beta", '["Alpha"]')],
+    )
+    seen.clear()
+    assert ask({"manager_name": "Alpha"})["answer"] == "scoped answer"
+    assert seen[0]["manager_ids"] == [1]
