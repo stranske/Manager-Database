@@ -28,7 +28,15 @@ from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
 from pydantic import BaseModel, ConfigDict, Field
 
-from adapters.base import connect_db, get_placeholder, is_sqlite, manager_id_column, table_exists
+from adapters.base import (
+    connect_db,
+    get_placeholder,
+    get_table_columns,
+    is_sqlite,
+    manager_id_column,
+    normalize_aliases,
+    table_exists,
+)
 from api.activism import router as activism_router
 from api.alerts import router as alerts_router
 from api.data import router as data_router
@@ -586,22 +594,38 @@ def _parse_date_range(value: Any) -> tuple[date, date] | None:
 
 
 def _manager_ids_for_name(conn: Any, manager_name: str) -> list[int]:
-    normalized_name = manager_name.strip()
+    """Resolve a selection by canonical name, else unique alias.
+
+    Returns exactly one id, or [] when the selection is unresolved or ambiguous.
+    """
+    normalized_name = manager_name.strip().lower()
     if not normalized_name:
         return []
     manager_id_col = _manager_id_column(conn)
-    placeholder = get_placeholder(conn)
-    rows = conn.execute(
-        f"SELECT {manager_id_col} FROM managers WHERE lower(name) = lower({placeholder})",
-        (normalized_name,),
-    ).fetchall()
-    manager_ids: list[int] = []
+    manager_columns = get_table_columns(conn, "managers")
+    if "aliases" in manager_columns:
+        rows = conn.execute(f"SELECT {manager_id_col}, name, aliases FROM managers").fetchall()
+    else:
+        logger.warning(
+            "Falling back to name-only manager lookup; managers.aliases column is unavailable"
+        )
+        rows = [
+            (row[0], row[1], None)
+            for row in conn.execute(f"SELECT {manager_id_col}, name FROM managers").fetchall()
+        ]
+    canonical: list[int] = []
+    by_alias: list[int] = []
     for row in rows:
         try:
-            manager_ids.append(int(row[0]))
-        except (TypeError, ValueError, IndexError):
+            manager_id = int(row[0])
+        except (TypeError, ValueError):
             continue
-    return manager_ids
+        if str(row[1] or "").strip().lower() == normalized_name:
+            canonical.append(manager_id)
+        elif normalized_name in {alias.lower() for alias in normalize_aliases(row[2])}:
+            by_alias.append(manager_id)
+    matches = list(dict.fromkeys(canonical or by_alias))
+    return matches if len(matches) == 1 else []
 
 
 def _normalize_chain_context(context: dict[str, Any] | None, conn: Any) -> dict[str, Any]:
@@ -616,6 +640,8 @@ def _normalize_chain_context(context: dict[str, Any] | None, conn: Any) -> dict[
         manager_ids = _manager_ids_for_name(conn, str(normalized["manager_name"]))
     if manager_ids:
         normalized["manager_ids"] = manager_ids
+    elif isinstance(normalized.get("manager_name"), str):
+        normalized["manager_selection_unresolved"] = True
 
     cusips = _normalize_cusips(normalized.get("cusips"))
     if cusips:
@@ -975,6 +1001,14 @@ async def _run_chain(
         normalized_context = _normalize_chain_context(context, conn)
     finally:
         conn.close()
+
+    if chain_name == "rag_search" and normalized_context.get("manager_selection_unresolved"):
+        return (
+            "Manager selection is unavailable: the selected manager name is unresolved or ambiguous.",
+            [],
+            None,
+            None,
+        )
 
     holdings_manager_ids: list[int] | None = None
     holdings_cusips: list[str] | None = None

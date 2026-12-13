@@ -1118,3 +1118,91 @@ def test_chat_api_rag_search_returns_holding_locator_and_excerpt(monkeypatch):
     assert holding["locator"]["url"] == "https://example.com/filings/1"
     assert "shares=1000, value_usd=150000.0" in holding["excerpt"]
     assert holding["excerpt"] in llm.prompts[0]
+
+
+def test_weekly_review_resolve_unique_manager_aliases_and_keep_explicit_chat_selections_scoped(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "managers.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE managers (id INTEGER PRIMARY KEY, name TEXT, aliases TEXT, cik TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO managers(id, name, aliases, cik) VALUES (?, ?, ?, NULL)",
+        [
+            (1, "Elliott", '["Elliott Management", "Shared Alias"]'),
+            (2, "SIR Capital", '["Shared Alias"]'),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("DB_PATH", str(path))
+
+    seen: list[dict | None] = []
+
+    class RecordingChain:
+        def run(self, question, context=None):
+            seen.append(context)
+            return {"answer": "scoped answer", "sources": []}
+
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(client=object(), provider_label="test"),
+    )
+    monkeypatch.setattr(chat_api_module, "_build_chain", lambda name, info: RecordingChain())
+
+    def ask(context):
+        body: dict[str, Any] = {"chain": "rag_search", "question": "What changed?"}
+        if context is not None:
+            body["context"] = context
+        response = asyncio.run(_request("POST", "/api/chat", json=body))
+        assert response.status_code == 200
+        return response.json()
+
+    for name in ("Elliott", "elliott management"):
+        seen.clear()
+        assert ask({"manager_name": name})["answer"] == "scoped answer"
+        assert seen[0]["manager_ids"] == [1]
+
+    for name in ("Shared Alias", "Nobody Capital"):
+        seen.clear()
+        payload = ask({"manager_name": name})
+        assert "unavailable" in payload["answer"].lower()
+        assert payload["sources"] == []
+        assert seen == []
+
+    seen.clear()
+    assert ask(None)["answer"] == "scoped answer"
+    assert seen == [None] or seen == [{}]
+
+    def seed_managers(db_path: Path, manager_rows: list[tuple[int, str, str | None]]) -> None:
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE managers (id INTEGER PRIMARY KEY, name TEXT, aliases TEXT, cik TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO managers(id, name, aliases, cik) VALUES (?, ?, ?, NULL)",
+            manager_rows,
+        )
+        conn.commit()
+        conn.close()
+        monkeypatch.setenv("DB_PATH", str(db_path))
+
+    dup_path = tmp_path / "duplicate_canonical.db"
+    seed_managers(dup_path, [(1, "Elliott", None), (2, "Elliott", None)])
+    seen.clear()
+    dup_payload = ask({"manager_name": "Elliott"})
+    assert "unavailable" in dup_payload["answer"].lower()
+    assert dup_payload["sources"] == []
+    assert seen == []
+
+    canon_path = tmp_path / "canonical_over_alias.db"
+    seed_managers(
+        canon_path,
+        [(1, "Alpha", None), (2, "Beta", '["Alpha"]')],
+    )
+    seen.clear()
+    assert ask({"manager_name": "Alpha"})["answer"] == "scoped answer"
+    assert seen[0]["manager_ids"] == [1]
