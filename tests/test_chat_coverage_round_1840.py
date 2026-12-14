@@ -740,11 +740,23 @@ async def test_chat_api_prompt_injection_joins_list_reasons(monkeypatch):
     assert fleet and fleet[0]["error_category"] == "prompt_injection"
 
 
-def test_attach_langsmith_feedback_success_path(monkeypatch):
+@pytest.mark.parametrize(
+    ("configured_project", "expected_project"),
+    [(None, "manager-database"), ("configured-chat-project", "configured-chat-project")],
+)
+def test_attach_langsmith_feedback_success_path(monkeypatch, configured_project, expected_project):
     monkeypatch.setattr(chat, "maybe_enable_langsmith_tracing", lambda: True)
+    if configured_project is None:
+        monkeypatch.delenv("LANGSMITH_PROJECT", raising=False)
+    else:
+        monkeypatch.setenv("LANGSMITH_PROJECT", configured_project)
     created = []
 
     class FakeClient:
+        def read_project(self, *, project_name):
+            assert project_name == expected_project
+            return SimpleNamespace(id="project-1")
+
         def create_feedback(self, **kwargs):
             created.append(kwargs)
 
@@ -760,6 +772,7 @@ def test_attach_langsmith_feedback_success_path(monkeypatch):
     assert created == [
         {
             "run_id": "run-1",
+            "session_id": "project-1",
             "key": "user_rating",
             "score": 4,
             "comment": "ok",

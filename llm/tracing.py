@@ -11,6 +11,11 @@ _LANGSMITH_ENABLED: bool | None = None
 _DEFAULT_PROJECT = "manager-database"
 
 
+def langsmith_project_name() -> str:
+    """Return the project used by chat tracing and feedback."""
+    return os.environ.get("LANGSMITH_PROJECT") or _DEFAULT_PROJECT
+
+
 def maybe_enable_langsmith_tracing() -> bool:
     """Enable LangSmith env vars when an API key is present."""
     global _LANGSMITH_ENABLED
@@ -24,7 +29,7 @@ def maybe_enable_langsmith_tracing() -> bool:
 
     os.environ["LANGCHAIN_API_KEY"] = api_key
     os.environ["LANGCHAIN_TRACING_V2"] = "true"
-    project = os.environ.get("LANGSMITH_PROJECT") or _DEFAULT_PROJECT
+    project = langsmith_project_name()
     os.environ["LANGSMITH_PROJECT"] = project
     os.environ["LANGCHAIN_PROJECT"] = project
     _LANGSMITH_ENABLED = True
@@ -56,7 +61,7 @@ def langsmith_tracing_context(
 
     tracing_context = getattr(langsmith, "tracing_context", None)
     get_current_run_tree = getattr(langsmith, "get_current_run_tree", lambda: None)
-    project = project_name or os.environ.get("LANGSMITH_PROJECT") or _DEFAULT_PROJECT
+    project = project_name or langsmith_project_name()
     context_kwargs = {
         "enabled": True,
         "project_name": project,
