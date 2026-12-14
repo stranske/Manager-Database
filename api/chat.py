@@ -52,7 +52,7 @@ from llm.langsmith_fleet import (
     record_chat_event,
     record_feedback_event,
 )
-from llm.tracing import maybe_enable_langsmith_tracing
+from llm.tracing import langsmith_project_name, maybe_enable_langsmith_tracing
 from utils.numeric import finite_float_or_none
 
 app = FastAPI()
@@ -960,8 +960,11 @@ def _attach_langsmith_feedback(feedback: FeedbackRequest) -> bool:
         return False
 
     try:
-        LangSmithClient().create_feedback(
+        client = LangSmithClient()
+        session_id = client.read_project(project_name=langsmith_project_name()).id
+        client.create_feedback(
             run_id=feedback.response_id,
+            session_id=session_id,
             key="user_rating",
             score=feedback.rating,
             comment=feedback.comment,

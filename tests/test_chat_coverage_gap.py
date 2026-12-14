@@ -515,6 +515,9 @@ def test_attach_langsmith_feedback_handles_import_and_api_failures(monkeypatch):
     calls = []
 
     class BoomClient:
+        def read_project(self, **_kwargs):
+            return SimpleNamespace(id="project-1")
+
         def create_feedback(self, **_kwargs):
             calls.append(_kwargs)
             raise RuntimeError("langsmith down")
