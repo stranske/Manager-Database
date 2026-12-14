@@ -75,10 +75,15 @@ def test_feedback_endpoint_attaches_langsmith_feedback_when_available(
     calls: dict[str, Any] = {}
 
     class FakeClient:
+        def read_project(self, *, project_name: str) -> Any:
+            assert project_name == "feedback-test-project"
+            return types.SimpleNamespace(id="feedback-test-project-id")
+
         def create_feedback(self, **kwargs: Any) -> None:
             calls.update(kwargs)
 
     monkeypatch.setattr(chat_api_module, "maybe_enable_langsmith_tracing", lambda: True)
+    monkeypatch.setenv("LANGSMITH_PROJECT", "feedback-test-project")
     fake_langsmith = types.ModuleType("langsmith")
     fake_langsmith_any = cast(Any, fake_langsmith)
     fake_langsmith_any.Client = lambda: FakeClient()
@@ -90,6 +95,7 @@ def test_feedback_endpoint_attaches_langsmith_feedback_when_available(
 
     assert response.status_code == 200
     assert calls["run_id"] == "trace-456"
+    assert calls["session_id"] == "feedback-test-project-id"
     assert calls["score"] == 1
 
 
