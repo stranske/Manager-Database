@@ -580,15 +580,15 @@ def test_report_postgres_news_caches_results_by_date_and_closes(monkeypatch, out
         assert connect.call_count == 2
         assert read_query.call_count == 2
         connections[1].close.assert_called_once_with()
-        for call, connection, date in zip(
+        for query_call, connection, date in zip(
             read_query.call_args_list, connections, ["2024-05-01", "2024-05-02"], strict=True
         ):
-            sql, actual_connection = call.args
+            sql, actual_connection = query_call.args
             assert actual_connection is connection
             assert "LEFT JOIN managers m ON m.manager_id = n.manager_id" in sql
             assert "WHERE n.published_at::date = %s" in sql
             assert sql.endswith("ORDER BY n.published_at DESC LIMIT 50")
-            assert call.kwargs == {"params": (date,)}
+            assert query_call.kwargs == {"params": (date,)}
     finally:
         daily_report.load_news.clear()
 
