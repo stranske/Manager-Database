@@ -9,7 +9,13 @@ from datetime import date, datetime
 from typing import Any
 
 from adapters.base import connect_db, get_table_columns, resolve_manager_id_column
-from etl.point_in_time import _normalize_as_of, current_holdings_for_filing
+from etl.point_in_time import (
+    _as_of_literal,
+    _instant_compare_sql,
+    _normalize_as_of,
+    current_holdings_for_filing,
+    period_authority_sort_key,
+)
 from tools.registry import run_contract_fields
 from tools.run_contract import RunResult
 
@@ -17,10 +23,6 @@ from tools.run_contract import RunResult
 def _placeholder(conn: Any) -> str:
     """Return the parameterised-query placeholder for the connection dialect."""
     return "?" if isinstance(conn, sqlite3.Connection) else "%s"
-
-
-def _is_amendment(filing_type: Any) -> bool:
-    return str(filing_type or "").strip().upper().endswith("/A")
 
 
 def _sort_key(value: Any) -> str:
@@ -46,12 +48,8 @@ def _select_authoritative_filings(
     visible = "1=1"
     visible_params: tuple[Any, ...] = ()
     if as_of is not None and "knowledge_time" in holdings_columns:
-        visible = (
-            f"julianday(h.knowledge_time) <= julianday({ph})"
-            if isinstance(conn, sqlite3.Connection)
-            else f"h.knowledge_time <= {ph}"
-        )
-        visible_params = (_normalize_as_of(as_of).isoformat(),)
+        visible, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
+        visible_params = (_as_of_literal(_normalize_as_of(as_of)),)
     filing_cutoff = f"AND f.filed_date <= {ph}" if as_of is not None else ""
     params = (manager_id, *visible_params)
     if as_of is not None:
@@ -81,16 +79,8 @@ def _select_authoritative_filings(
         if existing is None:
             by_period[period] = candidate
             continue
-        existing_rank = (
-            _sort_key(existing[1]),
-            _is_amendment(existing[2]),
-            existing[0],
-        )
-        candidate_rank = (
-            _sort_key(candidate[1]),
-            _is_amendment(candidate[2]),
-            candidate[0],
-        )
+        existing_rank = period_authority_sort_key(existing[1], existing[2], existing[0])
+        candidate_rank = period_authority_sort_key(candidate[1], candidate[2], candidate[0])
         if candidate_rank > existing_rank:
             by_period[period] = candidate
 

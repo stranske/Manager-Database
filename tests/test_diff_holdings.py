@@ -576,3 +576,61 @@ def test_correction_exact_knowledge_boundary_includes_new_version():
             1, conn, as_of=datetime.fromisoformat("2026-05-01T00:00:00+00:00")
         ).deltas
         assert next(r for r in rows if r["cusip"] == "KEEP")["shares_curr"] == 2000
+
+
+def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
+    """One microsecond between original and amendment knowledge; authority flips at the amendment."""
+    from datetime import UTC, datetime, timedelta
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, "
+        "period_end TEXT, filed_date TEXT, source TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, filing_id INTEGER, "
+        "cusip TEXT, name_of_issuer TEXT, shares INTEGER, value_usd REAL, "
+        "knowledge_time TEXT, superseded_at TEXT)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'TestFund', '0000000000')")
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            (101, 1, "13F-HR", "2024-03-31", "2024-04-15", "edgar"),
+            (102, 1, "13F-HR/A", "2024-03-31", "2024-04-20", "edgar"),
+            (201, 1, "13F-HR", "2023-12-31", "2024-01-15", "edgar"),
+        ],
+    )
+    original_kt = "2024-06-01T12:00:00.000000Z"
+    amendment_kt = "2024-06-01T12:00:00.000001Z"
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "knowledge_time, superseded_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        [
+            (101, "AAA", "CorpA", 100, 1000, original_kt),
+            (102, "AAA", "CorpA", 200, 2000, amendment_kt),
+            (201, "AAA", "CorpA", 50, 500, "2024-01-15T12:00:00Z"),
+        ],
+    )
+
+    amendment_instant = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
+    just_before = amendment_instant - timedelta(microseconds=1)
+
+    before_rows = diff_holdings(1, conn, as_of=just_before).deltas
+    at_rows = diff_holdings(1, conn, as_of=amendment_instant).deltas
+    conn.close()
+
+    aaa_before = next(row for row in before_rows if row["cusip"] == "AAA")
+    aaa_at = next(row for row in at_rows if row["cusip"] == "AAA")
+    assert aaa_before["shares_prev"] == 50
+    assert aaa_before["shares_curr"] == 100
+    assert aaa_before["delta_type"] == "INCREASE"
+    assert aaa_at["shares_prev"] == 50
+    assert aaa_at["shares_curr"] == 200
+    assert aaa_at["delta_type"] == "INCREASE"
