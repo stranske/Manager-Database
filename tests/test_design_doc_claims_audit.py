@@ -64,7 +64,7 @@ def test_design_doc_claims_audit_snapshot_row_records_workflow_and_gaps() -> Non
     assert "scripts/db_snapshot_restore.py" in content
     assert "tests/test_db_snapshot_restore.py" in content
     assert "**Live verification still missing:**" in content
-    assert "(1) observed production snapshot upload" in content
+    assert "(1) live S3 restore" in content
     assert "(2) terraform reprovisioning" in content
 
 
@@ -88,10 +88,11 @@ def test_alert_dispatch_audit_snapshot_verification_matches_design_doc_dispositi
     assert "tests/test_db_snapshot_restore.py" in audit
 
     # Live verification gaps (two capabilities)
-    assert "(1) observed production snapshot upload" in design
+    assert "**Live verification still missing:**" in design
+    assert "(1) live S3 restore" in design
     assert "(2) terraform reprovisioning" in design
     assert "**Live verification still missing:**" in audit
-    assert "(1) observed production snapshot upload" in audit
+    assert "(1) live S3 restore" in audit
     assert "(2) terraform reprovisioning" in audit
 
 
