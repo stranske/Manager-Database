@@ -175,3 +175,53 @@ def test_issue_2042_julianday_regresses_adjacent_microsecond_authority_test(monk
     monkeypatch.setattr(diff_holdings_module, "_instant_compare_sql", julianday_instant_compare_sql)
     with pytest.raises(AssertionError):
         diff_holdings_tests.test_adjacent_microsecond_amendment_authority_governs_at_instant_only()
+
+
+def test_issue_2042_subprocess_julianday_plugin_fails_named_adjacent_microsecond_test():
+    """Subprocess deliberate break: named adjacent-microsecond test fails under julianday."""
+    target = f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            target,
+            "-p",
+            "tests._issue_2042_julianday_pytest_plugin",
+            "-m",
+            "not slow",
+            "--tb",
+            "line",
+        ],
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, f"expected failure under julianday plugin:\n{combined[-4000:]}"
+    assert ISSUE_2042_ADJACENT_MICROSECOND_TEST in combined
+    assert "delta_type" in combined and "EXIT" in combined
+
+
+def test_issue_2042_subprocess_restored_comparator_passes_named_adjacent_microsecond_test():
+    """After restoring the comparator, the named adjacent-microsecond test passes."""
+    target = f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            target,
+            "-m",
+            "not slow",
+        ],
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    tail = (result.stdout + result.stderr)[-8000:]
+    assert result.returncode == 0, f"expected pass with shared comparator:\n{tail}"
