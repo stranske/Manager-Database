@@ -15,8 +15,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from tests import test_bitemporal_holdings as bitemporal_tests
 from tests import test_diff_holdings as diff_holdings_tests
 
