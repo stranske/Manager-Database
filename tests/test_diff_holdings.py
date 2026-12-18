@@ -619,6 +619,22 @@ def _adjacent_microsecond_amendment_conn() -> sqlite3.Connection:
     return conn
 
 
+def test_adjacent_microsecond_authoritative_filing_id_flips_at_amendment_instant():
+    """Filing authority (not only row deltas) uses original at T-1µs and amendment at T."""
+    from datetime import UTC, datetime, timedelta
+
+    conn = _adjacent_microsecond_amendment_conn()
+    amendment_instant = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
+    just_before = amendment_instant - timedelta(microseconds=1)
+
+    before = diff_holdings_module._select_authoritative_filings(1, conn, just_before)
+    at = diff_holdings_module._select_authoritative_filings(1, conn, amendment_instant)
+    conn.close()
+
+    assert before[0][1] == 101
+    assert at[0][1] == 102
+
+
 def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
     """One microsecond between original and amendment knowledge; authority flips at the amendment."""
     from datetime import UTC, datetime, timedelta
