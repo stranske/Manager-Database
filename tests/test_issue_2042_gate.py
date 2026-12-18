@@ -26,6 +26,10 @@ ISSUE_2042_ADJACENT_MICROSECOND_TEST = (
     "test_adjacent_microsecond_amendment_authority_governs_at_instant_only"
 )
 
+ISSUE_2042_ADJACENT_MICROSECOND_FILING_ID_TEST = (
+    "test_adjacent_microsecond_authoritative_filing_id_flips_at_amendment_instant"
+)
+
 ISSUE_2042_DELIBERATE_JULIANDAY_BREAK_TEST = (
     "test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond"
 )
@@ -71,6 +75,7 @@ def _run_issue_2042_acceptance_pytest(extra_args: list[str]) -> None:
 def test_issue_2042_recorded_acceptance_callables_exist():
     """Stable names for operators mirroring the issue checklist."""
     assert callable(getattr(diff_holdings_tests, ISSUE_2042_ADJACENT_MICROSECOND_TEST))
+    assert callable(getattr(diff_holdings_tests, ISSUE_2042_ADJACENT_MICROSECOND_FILING_ID_TEST))
     for name in ISSUE_2042_TIME_VISIBILITY_CONTROLS:
         assert callable(getattr(bitemporal_tests, name))
 
@@ -99,6 +104,7 @@ def test_issue_2042_filing_eligibility_and_holdings_visibility_are_distinct():
 def test_issue_2042_time_visibility_controls_with_adjacent_microsecond_exits_zero():
     """Run bitemporal visibility controls alongside the targeted diff regression."""
     targets = [
+        f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_FILING_ID_TEST}",
         f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}",
         *(
             f"tests/test_bitemporal_holdings.py::{name}"
@@ -111,6 +117,7 @@ def test_issue_2042_time_visibility_controls_with_adjacent_microsecond_exits_zer
 def test_issue_2042_adjacent_microsecond_retains_supersession_and_timezone_guards():
     """Adjacent-microsecond authority plus existing supersession and timezone regressions."""
     targets = [
+        f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_FILING_ID_TEST}",
         f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}",
         *(f"tests/test_diff_holdings.py::{name}" for name in ISSUE_2042_DIFF_REGRESSION_GUARDS),
         *(
