@@ -100,10 +100,11 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
     assert "omit" in scope_lower and "occurred_at" in scope_lower
     assert f22["disposition"] == "stable delivery identity implemented in #1916"
     assert "alerts/db.py:_delivery_event_key" in f22["evidence"]
-    assert (
-        "tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim"
-        in f22["evidence"]
-    )
+    for test_ref in (
+        "tests/test_crowded_contrarian.py:test_conviction_delivery_event_key_ignores_occurred_at",
+        "tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim",
+    ):
+        assert test_ref in f22["evidence"]
 
     assert "F22-R2" in audit
     assert "alerts/db.py:_delivery_event_key" in audit
@@ -111,6 +112,11 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
     assert "Original source review (issue #1791)" in audit
     assert "Current disposition (#1916)" in audit
     assert "stable `report_date`" in audit or "stable report_date" in audit
+    assert "F22-R2 and snapshot audit verification (2026-12-18, #2039)" in audit
+    assert (
+        "python -m pytest -q tests/test_design_doc_claims_audit.py "
+        "tests/test_db_snapshot_restore.py tests/test_crowded_contrarian.py" in audit
+    )
 
 
 def test_f22_r2_delivery_event_key_matches_inventory_stable_payload_claim() -> None:

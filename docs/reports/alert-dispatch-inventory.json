@@ -557,7 +557,7 @@
         "crowded_trade_change",
         "contrarian_signal"
       ],
-      "evidence": "alerts/db.py:_delivery_event_key; tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim",
+      "evidence": "alerts/db.py:_delivery_event_key; tests/test_crowded_contrarian.py:test_conviction_delivery_event_key_ignores_occurred_at; tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim",
       "scope": "Delivery key uses rule/type/manager plus conviction payload (report_date retained). Producer may still set occurred_at for rule windows, but occurred_at is omitted from the durable key. SQLite replay regression verifies one history identity per event type across clock moves; distinct payloads or report dates still mint new identities. No live provider-delivery claim."
     },
     {
