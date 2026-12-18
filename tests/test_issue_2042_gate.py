@@ -1,0 +1,127 @@
+"""Issue #2042 gate: diff filing authority vs shared instant visibility controls.
+
+Acceptance (SQLite):
+
+- ``python -m pytest -q tests/test_diff_holdings.py tests/test_bitemporal_holdings.py -m "not slow"``
+- Time-visibility controls plus adjacent-microsecond diff regression (this module's selector test)
+- Deliberate julianday in filing authority lookup must fail the named adjacent-microsecond test
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tests import test_bitemporal_holdings as bitemporal_tests
+from tests import test_diff_holdings as diff_holdings_tests
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+ISSUE_2042_ADJACENT_MICROSECOND_TEST = (
+    "test_adjacent_microsecond_amendment_authority_governs_at_instant_only"
+)
+
+ISSUE_2042_DELIBERATE_JULIANDAY_BREAK_TEST = (
+    "test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond"
+)
+
+ISSUE_2042_TIME_VISIBILITY_CONTROLS = (
+    "test_holdings_as_of_subsecond_knowledge_cutoff",
+    "test_subsecond_microsecond_boundary_knowledge_inclusion_exclusion",
+    "test_holdings_as_of_and_visibility_sql_agree_on_equivalent_instant_forms",
+    "test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql",
+    "test_holdings_as_of_superseded_at_subsecond_boundary",
+)
+
+ISSUE_2042_TIME_VISIBILITY_K_EXPRESSION = (
+    "subsecond_knowledge_cutoff or subsecond_microsecond_boundary or "
+    "equivalent_instant_forms or offset_timezone_knowledge_matches_visibility_sql or "
+    "superseded_at_subsecond_boundary"
+)
+
+
+def _run_issue_2042_acceptance_pytest(extra_args: list[str]) -> None:
+    cmd = [sys.executable, "-m", "pytest", *extra_args]
+    result = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    tail = (result.stdout + result.stderr)[-12000:]
+    assert result.returncode == 0, f"pytest failed (exit {result.returncode}):\n{tail}"
+
+
+def test_issue_2042_recorded_acceptance_callables_exist():
+    """Stable names for operators mirroring the issue checklist."""
+    assert callable(getattr(diff_holdings_tests, ISSUE_2042_ADJACENT_MICROSECOND_TEST))
+    for name in ISSUE_2042_TIME_VISIBILITY_CONTROLS:
+        assert callable(getattr(bitemporal_tests, name))
+
+
+def test_issue_2042_select_authoritative_filings_uses_instant_compare_not_julianday():
+    """Filing eligibility must not regress to SQLite julianday rounding."""
+    import diff_holdings as diff_holdings_module
+
+    source = inspect.getsource(diff_holdings_module._select_authoritative_filings)
+    assert "julianday" not in source.lower()
+    assert "_instant_compare_sql" in source
+
+
+def test_issue_2042_time_visibility_controls_with_adjacent_microsecond_exits_zero():
+    """Run bitemporal visibility controls alongside the targeted diff regression."""
+    targets = [
+        f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}",
+        *(
+            f"tests/test_bitemporal_holdings.py::{name}"
+            for name in ISSUE_2042_TIME_VISIBILITY_CONTROLS
+        ),
+    ]
+    _run_issue_2042_acceptance_pytest(["-q", *targets, "-m", "not slow"])
+
+
+def test_issue_2042_time_visibility_k_selector_with_adjacent_microsecond_exits_zero():
+    """Mirror acceptance: ``-k`` selector on both modules includes the diff regression."""
+    _run_issue_2042_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_diff_holdings.py",
+            "tests/test_bitemporal_holdings.py",
+            "-k",
+            f"adjacent_microsecond_amendment_authority or {ISSUE_2042_TIME_VISIBILITY_K_EXPRESSION}",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+def test_issue_2042_acceptance_issue_suite_command_exits_zero():
+    """Mirror acceptance: full diff + bitemporal suites on SQLite."""
+    _run_issue_2042_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_diff_holdings.py",
+            "tests/test_bitemporal_holdings.py",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+def test_issue_2042_deliberate_julianday_break_adjacent_microsecond_exits_zero():
+    """Deliberate julianday in filing authority lookup must fail the guarded regression."""
+    assert callable(getattr(diff_holdings_tests, ISSUE_2042_DELIBERATE_JULIANDAY_BREAK_TEST))
+    _run_issue_2042_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_diff_holdings.py::{ISSUE_2042_DELIBERATE_JULIANDAY_BREAK_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )

@@ -578,10 +578,8 @@ def test_correction_exact_knowledge_boundary_includes_new_version():
         assert next(r for r in rows if r["cusip"] == "KEEP")["shares_curr"] == 2000
 
 
-def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
-    """One microsecond between original and amendment knowledge; authority flips at the amendment."""
-    from datetime import UTC, datetime, timedelta
-
+def _adjacent_microsecond_amendment_conn() -> sqlite3.Connection:
+    """Original and amendment knowledge times differ by one microsecond on the same period."""
     conn = sqlite3.connect(":memory:")
     conn.execute(
         "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
@@ -618,7 +616,14 @@ def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
             (201, "AAA", "CorpA", 50, 500, "2024-01-15T12:00:00Z"),
         ],
     )
+    return conn
 
+
+def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
+    """One microsecond between original and amendment knowledge; authority flips at the amendment."""
+    from datetime import UTC, datetime, timedelta
+
+    conn = _adjacent_microsecond_amendment_conn()
     amendment_instant = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
     just_before = amendment_instant - timedelta(microseconds=1)
 
@@ -634,3 +639,28 @@ def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
     assert aaa_at["shares_prev"] == 50
     assert aaa_at["shares_curr"] == 200
     assert aaa_at["delta_type"] == "INCREASE"
+
+
+def test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond(monkeypatch):
+    """#2042 deliberate break: julianday filing eligibility turns the increase into a false exit."""
+    from datetime import UTC, datetime, timedelta
+
+    from adapters.base import get_placeholder
+
+    def julianday_instant_compare_sql(conn, column, op, table_alias=None):
+        col = f"{table_alias}.{column}" if table_alias else column
+        marker = get_placeholder(conn)
+        return f"julianday({col}) <= julianday({marker})", marker
+
+    monkeypatch.setattr(diff_holdings_module, "_instant_compare_sql", julianday_instant_compare_sql)
+
+    conn = _adjacent_microsecond_amendment_conn()
+    amendment_instant = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
+    just_before = amendment_instant - timedelta(microseconds=1)
+    before_rows = diff_holdings(1, conn, as_of=just_before).deltas
+    conn.close()
+
+    aaa_before = next(row for row in before_rows if row["cusip"] == "AAA")
+    assert aaa_before["shares_prev"] == 50
+    assert aaa_before["shares_curr"] is None
+    assert aaa_before["delta_type"] == "EXIT"
