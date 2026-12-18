@@ -156,6 +156,17 @@ def test_issue_2042_acceptance_issue_suite_command_exits_zero():
     )
 
 
+def test_issue_2042_acceptance_literal_checklist_pytest_command_exits_zero():
+    """Mirror the issue checklist command verbatim (no ``-m`` filter)."""
+    _run_issue_2042_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_diff_holdings.py",
+            "tests/test_bitemporal_holdings.py",
+        ]
+    )
+
+
 def test_issue_2042_deliberate_julianday_break_adjacent_microsecond_exits_zero():
     """Deliberate julianday in filing authority lookup must fail the guarded regression."""
     assert callable(getattr(diff_holdings_tests, ISSUE_2042_DELIBERATE_JULIANDAY_BREAK_TEST))
