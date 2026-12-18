@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import date
 from pathlib import Path
 
 import pytest
 
+import etl.attribution_flow as attribution_flow
 from adapters.prices import PriceAdapter
 from etl.attribution_flow import (
     enforce_no_lookahead,
@@ -95,6 +97,33 @@ def _seed_two_positions(conn: sqlite3.Connection) -> None:
 
 def _adapter(conn: sqlite3.Connection) -> PriceAdapter:
     return PriceAdapter(conn, source="test", fetcher=_make_fetcher(PRICES))
+
+
+def _write_prices_json(path: Path) -> None:
+    payload = {
+        ticker: {day.isoformat(): close for day, close in series.items()}
+        for ticker, series in PRICES.items()
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _cli_args(db_path: Path, prices_path: Path) -> list[str]:
+    return [
+        "--manager-id",
+        "1",
+        "--as-of",
+        AS_OF.isoformat(),
+        "--prices-json",
+        str(prices_path),
+        "--db-path",
+        str(db_path),
+    ]
+
+
+def _assert_cli_readback(conn: sqlite3.Connection) -> None:
+    stored = query_manager_attribution(conn, 1, as_of_date=AS_OF)
+    assert len(stored) == 2
+    assert {row["ticker"] for row in stored} == {"AAA", "BBB"}
 
 
 def test_two_positions_yield_hand_computed_returns(tmp_path: Path) -> None:
@@ -375,3 +404,62 @@ def test_deliberate_break_starting_before_disclosure_fails(tmp_path: Path) -> No
     )
     assert restored.realized_return == pytest.approx(0.05)
     assert {p.ticker: p.position_return for p in restored.filled}["AAA"] == pytest.approx(0.30)
+
+
+def test_cli_attribution_persists_fixture_summary(tmp_path: Path, capsys) -> None:
+    """CLI writes fixture attribution and prints the machine-readable manager summary."""
+    conn = _connect(tmp_path)
+    _seed_two_positions(conn)
+    conn.close()
+    db_path = tmp_path / "attribution.db"
+    prices_path = tmp_path / "prices.json"
+    _write_prices_json(prices_path)
+
+    assert attribution_flow.main(_cli_args(db_path, prices_path)) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["manager_id"] == 1
+    assert summary["as_of_date"] == AS_OF.isoformat()
+    assert summary["positions"] == 2
+    assert summary["positions_skipped"] == 0
+    assert summary["rows_persisted"] == 2
+    assert summary["realized_return"] == pytest.approx(0.05)
+    assert summary["hit_rate"] == pytest.approx(0.5)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        _assert_cli_readback(conn)
+    finally:
+        conn.close()
+
+
+def test_cli_attribution_readback_requires_persistence(tmp_path: Path, capsys) -> None:
+    """Deliberate-break: ``--no-persist`` leaves nothing for query readback until persistence is restored."""
+    conn = _connect(tmp_path)
+    _seed_two_positions(conn)
+    conn.close()
+    db_path = tmp_path / "attribution.db"
+    prices_path = tmp_path / "prices.json"
+    _write_prices_json(prices_path)
+    args = _cli_args(db_path, prices_path)
+
+    assert attribution_flow.main([*args, "--no-persist"]) == 0
+    broken_summary = json.loads(capsys.readouterr().out)
+    assert broken_summary["rows_persisted"] == 0
+    assert broken_summary["realized_return"] == pytest.approx(0.05)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        with pytest.raises(AssertionError):
+            _assert_cli_readback(conn)
+    finally:
+        conn.close()
+
+    assert attribution_flow.main(args) == 0
+    restored_summary = json.loads(capsys.readouterr().out)
+    assert restored_summary["rows_persisted"] == 2
+
+    conn = sqlite3.connect(db_path)
+    try:
+        _assert_cli_readback(conn)
+    finally:
+        conn.close()

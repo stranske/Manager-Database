@@ -1,6 +1,8 @@
 import asyncio
+import json
 import sqlite3
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
@@ -9,6 +11,7 @@ import pytest
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
+import etl.attribution_flow as attribution_flow
 from api.chat import app
 from api.signals import (
     get_manager_attribution,
@@ -430,6 +433,93 @@ def test_conviction_scores_drop_non_finite_values(tmp_path, monkeypatch):
     assert payload["conviction_pct"] is None
     assert payload["portfolio_weight"] is None
     assert payload["short_interest_pct"] is None
+
+
+def _seed_attribution_cli_fixture(db_path: Path) -> Path:
+    """Minimal bitemporal holdings plus acceptance fixture prices for the CLI path."""
+    prices = {
+        "AAA": {date(2024, 5, 1): 100.0, date(2024, 8, 1): 130.0},
+        "BBB": {date(2024, 5, 1): 50.0, date(2024, 8, 1): 40.0},
+    }
+    prices_path = db_path.parent / "attribution-prices.json"
+    prices_path.write_text(
+        json.dumps(
+            {
+                ticker: {day.isoformat(): close for day, close in series.items()}
+                for ticker, series in prices.items()
+            }
+        ),
+        encoding="utf-8",
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute(
+            "CREATE TABLE filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER NOT NULL, "
+            "type TEXT NOT NULL, period_end TEXT, filed_date TEXT, source TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE holdings (holding_id INTEGER PRIMARY KEY AUTOINCREMENT, filing_id INTEGER "
+            "NOT NULL, cusip TEXT, resolved_ticker TEXT, name_of_issuer TEXT, shares INTEGER, "
+            "value_usd REAL, knowledge_time TEXT NOT NULL, superseded_at TEXT, version INTEGER "
+            "NOT NULL DEFAULT 1)"
+        )
+        conn.execute("INSERT INTO managers(manager_id, name) VALUES (1, 'Alpha Partners')")
+        conn.execute(
+            "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source) "
+            "VALUES (10, 1, '13F-HR', '2024-03-31', '2024-05-01', 'us')"
+        )
+        conn.executemany(
+            "INSERT INTO holdings(filing_id, cusip, resolved_ticker, name_of_issuer, shares, "
+            "value_usd, knowledge_time) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (10, "AAA000000", "AAA", "AAA Corp", 1000, 5_000_000.0, "2024-05-01T12:00:00Z"),
+                (10, "BBB000000", "BBB", "BBB Corp", 2000, 3_000_000.0, "2024-05-01T12:00:00Z"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return prices_path
+
+
+def test_cli_fixture_persists_attribution_for_signals_readback(tmp_path, monkeypatch, capsys):
+    db_path = tmp_path / "attribution-cli.db"
+    prices_path = _seed_attribution_cli_fixture(db_path)
+    monkeypatch.delenv("DB_URL", raising=False)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+
+    assert (
+        attribution_flow.main(
+            [
+                "--manager-id",
+                "1",
+                "--as-of",
+                "2024-08-01",
+                "--prices-json",
+                str(prices_path),
+                "--db-path",
+                str(db_path),
+            ]
+        )
+        == 0
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["rows_persisted"] == 2
+    assert summary["realized_return"] == pytest.approx(0.05)
+
+    response = asyncio.run(
+        _request("/api/signals/attribution/1", params={"as_of_date": "2024-08-01"})
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["as_of_date"] == "2024-08-01"
+    assert payload["realized_return"] == pytest.approx(0.05)
+    assert payload["hit_rate"] == pytest.approx(0.5)
+    assert payload["positions"] == 2
+    by_ticker = {row["ticker"]: row for row in payload["rows"]}
+    assert by_ticker["AAA"]["position_return"] == pytest.approx(0.30)
+    assert by_ticker["BBB"]["position_return"] == pytest.approx(-0.20)
 
 
 def test_manager_attribution_drops_non_finite_rows_and_overflow(tmp_path, monkeypatch):

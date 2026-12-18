@@ -147,6 +147,45 @@ First implementation:
 - no operator dashboard controls;
 - read-model objects that can be serialized in tests.
 
+### CLI fixture invocation (#2040)
+
+Offline operator entry point (deterministic closes, no market fetch):
+
+```bash
+python -m etl.attribution_flow \
+  --manager-id 1 \
+  --as-of 2024-08-01 \
+  --prices-json /path/to/prices.json \
+  --db-path /path/to/manager.sqlite
+```
+
+`prices.json` shape:
+
+```json
+{
+  "AAA": {"2024-05-01": 100.0, "2024-08-01": 130.0},
+  "BBB": {"2024-05-01": 50.0, "2024-08-01": 40.0}
+}
+```
+
+With the acceptance fixture (manager `1`, disclosure `2024-05-01`, as-of `2024-08-01`), stdout is one
+JSON object:
+
+```json
+{
+  "as_of_date": "2024-08-01",
+  "hit_rate": 0.5,
+  "manager_id": 1,
+  "positions": 2,
+  "positions_skipped": 0,
+  "realized_return": 0.05,
+  "rows_persisted": 2
+}
+```
+
+Read back the same window through `GET /api/signals/attribution/1?as_of_date=2024-08-01` (row-level
+`position_return`, plus `realized_return` and `hit_rate` on the response envelope).
+
 Later implementation:
 
 - API endpoint for manager attribution summaries;

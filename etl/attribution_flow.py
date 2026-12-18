@@ -9,15 +9,18 @@ INTERNAL USE ONLY for raw prices: the API surfaces derived returns, not closes.
 
 from __future__ import annotations
 
+import argparse
+import json
 import logging
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
-from adapters.base import get_placeholder, get_table_columns, is_sqlite
-from adapters.prices import PriceAdapter
+from adapters.base import connect_db, get_placeholder, get_table_columns, is_sqlite
+from adapters.prices import PriceAdapter, PriceFetcher
 from etl.backtest_flow import decision_cutoff, enforce_no_lookahead, visible_holdings
 from utils.numeric import finite_float_or_none
 
@@ -36,8 +39,8 @@ def _is_missing_postgres_table_error(exc: Exception) -> bool:
 def ensure_manager_attribution_table(conn: Any) -> None:
     """Create ``manager_attribution`` on SQLite; fail fast when Postgres has no schema."""
     if isinstance(conn, sqlite3.Connection):
-        # Declared types mirror migration 019's SQLite rendering exactly; the schema
-        # parity test compares PRAGMA table_info types, not just column names.
+        # Declared types mirror migration 020's SQLite rendering exactly; the schema
+        # parity test compares declared column types, not just column names.
         conn.execute("""CREATE TABLE IF NOT EXISTS manager_attribution (
                 attribution_id INTEGER PRIMARY KEY,
                 manager_id BIGINT NOT NULL,
@@ -454,6 +457,52 @@ def query_manager_attribution(
     return [dict(zip(keys, row, strict=False)) for row in rows]
 
 
+def load_deterministic_prices(path: Path) -> dict[str, dict[date, float]]:
+    """Load offline ticker closes from JSON: ``{TICKER: {"YYYY-MM-DD": close}}``."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping):
+        raise ValueError("prices JSON must be an object keyed by ticker")
+    prices: dict[str, dict[date, float]] = {}
+    for ticker, series in payload.items():
+        if not isinstance(series, Mapping):
+            raise ValueError(f"prices for {ticker!r} must be an object keyed by date")
+        parsed: dict[date, float] = {}
+        for raw_date, close in series.items():
+            row_date = _coerce_date(raw_date)
+            value = finite_float_or_none(close, min_value=0.0)
+            if row_date is None or value is None:
+                raise ValueError(f"invalid price row for {ticker!r} on {raw_date!r}")
+            parsed[row_date] = value
+        prices[str(ticker).strip().upper()] = parsed
+    return prices
+
+
+def deterministic_price_fetcher(prices: Mapping[str, Mapping[date, float]]) -> PriceFetcher:
+    """Build a fetcher that serves only the supplied fixture window."""
+
+    def fetcher(ticker: str, start: date, end: date) -> dict[date, float]:
+        window = prices.get(str(ticker).strip().upper(), {})
+        return {
+            price_date: close for price_date, close in window.items() if start <= price_date <= end
+        }
+
+    return fetcher
+
+
+def attribution_run_summary(report: AttributionReport, *, rows_persisted: int) -> dict[str, Any]:
+    """Machine-readable CLI summary aligned with manager aggregates."""
+    summary = summarize_manager_attribution(report.positions)
+    return {
+        "manager_id": report.manager_id,
+        "as_of_date": report.as_of_date.isoformat(),
+        "positions": int(summary["positions"]),
+        "positions_skipped": int(summary["positions_skipped"]),
+        "realized_return": summary["realized_return"],
+        "hit_rate": summary["hit_rate"],
+        "rows_persisted": int(rows_persisted),
+    }
+
+
 def summarize_manager_attribution(positions: Sequence[PositionAttribution]) -> dict[str, Any]:
     """Manager-level realized return + hit-rate over filled positions."""
     filled = [p for p in positions if p.status == "filled" and p.position_return is not None]
@@ -473,15 +522,82 @@ def summarize_manager_attribution(positions: Sequence[PositionAttribution]) -> d
     }
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Offline entry point: ``python -m etl.attribution_flow --manager-id N --as-of DATE``.
+
+    Supply deterministic closes through ``--prices-json`` so operators can run the same
+    fixture path the acceptance tests use without calling a market data provider.
+    """
+    parser = argparse.ArgumentParser(
+        description="Attribute disclosed positions for one manager and persist derived returns."
+    )
+    parser.add_argument("--manager-id", type=int, required=True)
+    parser.add_argument(
+        "--as-of", type=date.fromisoformat, required=True, help="As-of date (YYYY-MM-DD)"
+    )
+    parser.add_argument(
+        "--prices-json",
+        type=Path,
+        required=True,
+        help='Offline closes as {"TICKER": {"YYYY-MM-DD": close}}',
+    )
+    parser.add_argument(
+        "--db-path",
+        default=None,
+        help="Optional SQLite database path override when DB_URL is unset.",
+    )
+    parser.add_argument(
+        "--no-persist",
+        action="store_true",
+        help="Compute the report without writing manager_attribution rows.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    prices = load_deterministic_prices(args.prices_json)
+    conn = connect_db(args.db_path) if args.db_path is not None else connect_db()
+    report: AttributionReport | None = None
+    rows_persisted = 0
+    try:
+        adapter = PriceAdapter(
+            conn,
+            source="fixture",
+            fetcher=deterministic_price_fetcher(prices),
+            use_cache=False,
+        )
+        report = run_attribution(
+            conn,
+            args.manager_id,
+            args.as_of,
+            price_adapter=adapter,
+            persist=not args.no_persist,
+        )
+        if not args.no_persist:
+            rows_persisted = len(report.positions)
+    finally:
+        conn.close()
+    assert report is not None
+    print(
+        json.dumps(attribution_run_summary(report, rows_persisted=rows_persisted), sort_keys=True)
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
 # Re-export the look-ahead helpers so tests can demonstrate the deliberate break
 # against the same decision cutoff the production path uses.
 __all__ = [
     "AttributionReport",
     "PositionAttribution",
+    "attribution_run_summary",
     "attribute_position",
     "decision_cutoff",
+    "deterministic_price_fetcher",
     "enforce_no_lookahead",
     "ensure_manager_attribution_table",
+    "load_deterministic_prices",
+    "main",
     "persist_attribution",
     "query_manager_attribution",
     "run_attribution",
