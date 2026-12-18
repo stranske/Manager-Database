@@ -118,6 +118,22 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
         "tests/test_db_snapshot_restore.py tests/test_crowded_contrarian.py" in audit
     )
 
+    crowded_replay = inventory["events"]["crowded_trade_change"]["replay"]
+    contrarian_replay = inventory["events"]["contrarian_signal"]["replay"]
+    assert "report_date" in crowded_replay and "report_date" in contrarian_replay
+    assert "alerts/db.py:_delivery_event_key" in crowded_replay
+    assert "_delivery_event_key" in contrarian_replay
+    assert (
+        inventory["events"]["crowded_trade_change"]["tests"]
+        == inventory["events"]["contrarian_signal"]["tests"]
+    )
+
+    for event_type in ("crowded_trade_change", "contrarian_signal"):
+        assert (
+            f"| `{event_type}` | `etl/conviction_flow.py:dispatch_conviction_alerts` "
+            "| connected; stable delivery identity |"
+        ) in audit
+
 
 def test_f22_r2_delivery_event_key_matches_inventory_stable_payload_claim() -> None:
     """Live _delivery_event_key must match F22-R2 inventory (payload + report_date, no occurred_at)."""
