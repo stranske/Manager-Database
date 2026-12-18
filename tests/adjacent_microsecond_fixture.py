@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Iterator
 
 AMENDMENT_INSTANT = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
 JUST_BEFORE_AMENDMENT = AMENDMENT_INSTANT - timedelta(microseconds=1)
