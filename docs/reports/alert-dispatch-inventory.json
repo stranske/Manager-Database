@@ -176,11 +176,14 @@
         }
       ],
       "tests": [
-        "tests/test_crowded_contrarian.py:test_dispatch_conviction_alerts_emits_events_for_detected_rows"
+        "tests/test_crowded_contrarian.py:test_dispatch_conviction_alerts_emits_events_for_detected_rows",
+        "tests/test_crowded_contrarian.py:test_conviction_delivery_event_key_ignores_occurred_at",
+        "tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim"
       ],
-      "replay": "rule/type/manager, payload including report_date, plus occurred_at; producer generates a new wall time on each replay",
+      "replay": "rule/type/manager plus conviction payload including stable report_date; alerts/db.py:_delivery_event_key omits occurred_at so retained-batch retries reuse the delivery key",
       "owners": [
-        1791
+        1791,
+        1916
       ],
       "disposition": "connected",
       "evidence_kind": "source-call graph plus named executable tests; no live channel-delivery claim",
@@ -190,7 +193,7 @@
           "function": "dispatch_conviction_alerts"
         }
       ],
-      "ownership_scope": "Issue #1791 owns this inventory and returned evidence only. No production repair is assigned or authorized by this row."
+      "ownership_scope": "Issue #1791 owns the inventory; issue #1916 owns the stable conviction delivery-identity repair."
     },
     "contrarian_signal": {
       "producer": "etl/conviction_flow.py:dispatch_conviction_alerts",
@@ -217,11 +220,14 @@
         }
       ],
       "tests": [
-        "tests/test_crowded_contrarian.py:test_dispatch_conviction_alerts_emits_events_for_detected_rows"
+        "tests/test_crowded_contrarian.py:test_dispatch_conviction_alerts_emits_events_for_detected_rows",
+        "tests/test_crowded_contrarian.py:test_conviction_delivery_event_key_ignores_occurred_at",
+        "tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim"
       ],
-      "replay": "same key structure and replay-time risk as crowded_trade_change",
+      "replay": "same stable payload identity as crowded_trade_change (report_date in payload); alerts/db.py:_delivery_event_key without occurred_at",
       "owners": [
-        1791
+        1791,
+        1916
       ],
       "disposition": "connected",
       "evidence_kind": "source-call graph plus named executable tests; no live channel-delivery claim",
@@ -231,7 +237,7 @@
           "function": "dispatch_conviction_alerts"
         }
       ],
-      "ownership_scope": "Issue #1791 owns this inventory and returned evidence only. No production repair is assigned or authorized by this row."
+      "ownership_scope": "Issue #1791 owns the inventory; issue #1916 owns the stable conviction delivery-identity repair."
     },
     "etl_failure": {
       "producer": "etl/evaluation_flow.py:fire_quality_alerts; etl/data_quality_flow.py:data_quality_flow",
@@ -546,13 +552,13 @@
     },
     {
       "id": "F22-R2",
-      "disposition": "source-confirmed retry risk; no live duplicate claim",
+      "disposition": "stable delivery identity implemented in #1916",
       "events": [
         "crowded_trade_change",
         "contrarian_signal"
       ],
-      "evidence": "etl/conviction_flow.py:dispatch_conviction_alerts -> AlertEvent default occurred_at; alerts/db.py:_delivery_event_key",
-      "scope": "Persisted report_date is in payload, but the real delivery key also includes newly generated occurred_at. Review a separately scoped retained event-time contract before any production repair."
+      "evidence": "alerts/db.py:_delivery_event_key; tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim",
+      "scope": "Delivery key uses rule/type/manager plus conviction payload (report_date retained). Producer may still set occurred_at for rule windows, but occurred_at is omitted from the durable key. SQLite replay regression verifies one history identity per event type across clock moves; distinct payloads or report dates still mint new identities. No live provider-delivery claim."
     },
     {
       "id": "F22-U1",
