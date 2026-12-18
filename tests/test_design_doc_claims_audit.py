@@ -117,6 +117,7 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
         "python -m pytest -q tests/test_design_doc_claims_audit.py "
         "tests/test_db_snapshot_restore.py tests/test_crowded_contrarian.py" in audit
     )
+    assert "test_conviction_delivery_event_key_documents_deliberate_break_regression" in audit
 
     crowded_replay = inventory["events"]["crowded_trade_change"]["replay"]
     contrarian_replay = inventory["events"]["contrarian_signal"]["replay"]
