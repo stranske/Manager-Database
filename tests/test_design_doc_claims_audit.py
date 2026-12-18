@@ -109,6 +109,7 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
     assert "F22-R2" in audit
     assert "alerts/db.py:_delivery_event_key" in audit
     assert "test_conviction_dispatch_replay_reuses_delivery_claim" in audit
+    assert "test_conviction_delivery_event_key_ignores_occurred_at" in audit
     assert "Original source review (issue #1791)" in audit
     assert "Current disposition (#1916)" in audit
     assert "stable `report_date`" in audit or "stable report_date" in audit
@@ -121,9 +122,8 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
 
     crowded_replay = inventory["events"]["crowded_trade_change"]["replay"]
     contrarian_replay = inventory["events"]["contrarian_signal"]["replay"]
-    assert "report_date" in crowded_replay and "report_date" in contrarian_replay
+    assert crowded_replay == contrarian_replay
     assert "alerts/db.py:_delivery_event_key" in crowded_replay
-    assert "_delivery_event_key" in contrarian_replay
     assert (
         inventory["events"]["crowded_trade_change"]["tests"]
         == inventory["events"]["contrarian_signal"]["tests"]

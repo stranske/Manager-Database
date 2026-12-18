@@ -224,7 +224,7 @@
         "tests/test_crowded_contrarian.py:test_conviction_delivery_event_key_ignores_occurred_at",
         "tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim"
       ],
-      "replay": "same stable payload identity as crowded_trade_change (report_date in payload); alerts/db.py:_delivery_event_key without occurred_at",
+      "replay": "rule/type/manager plus conviction payload including stable report_date; alerts/db.py:_delivery_event_key omits occurred_at so retained-batch retries reuse the delivery key",
       "owners": [
         1791,
         1916
