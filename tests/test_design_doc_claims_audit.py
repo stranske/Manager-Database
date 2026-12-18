@@ -68,6 +68,33 @@ def test_design_doc_claims_audit_snapshot_row_records_workflow_and_gaps() -> Non
     assert "(2) terraform reprovisioning" in content
 
 
+def test_alert_dispatch_audit_snapshot_verification_matches_design_doc_disposition() -> None:
+    """#2039 audit block must mirror the three-part snapshot disposition in the design-doc row."""
+    design = REPORT.read_text(encoding="utf-8")
+    audit = DISPATCH_AUDIT.read_text(encoding="utf-8")
+
+    assert "F22-R2 and snapshot audit verification (2026-12-18, #2039)" in audit
+
+    # Implemented workflow
+    assert ".github/workflows/database-snapshot.yml" in design
+    assert "**Implemented workflow:**" in audit
+    assert ".github/workflows/database-snapshot.yml" in audit
+
+    # Tested restore-plan behavior
+    assert "scripts/db_snapshot_restore.py" in design
+    assert "**Tested restore-plan behavior:**" in audit
+    assert "scripts/db_snapshot_restore.py" in audit
+    assert "tests/test_db_snapshot_restore.py" in design
+    assert "tests/test_db_snapshot_restore.py" in audit
+
+    # Live verification gaps (two capabilities)
+    assert "(1) observed production snapshot upload" in design
+    assert "(2) terraform reprovisioning" in design
+    assert "**Live verification still missing:**" in audit
+    assert "(1) observed production snapshot upload" in audit
+    assert "(2) terraform reprovisioning" in audit
+
+
 def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity() -> None:
     audit = DISPATCH_AUDIT.read_text(encoding="utf-8")
     inventory = json.loads(INVENTORY.read_text(encoding="utf-8"))
