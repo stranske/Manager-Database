@@ -39,8 +39,8 @@ def _is_missing_postgres_table_error(exc: Exception) -> bool:
 def ensure_manager_attribution_table(conn: Any) -> None:
     """Create ``manager_attribution`` on SQLite; fail fast when Postgres has no schema."""
     if isinstance(conn, sqlite3.Connection):
-        # Declared types mirror migration 019's SQLite rendering exactly; the schema
-        # parity test compares PRAGMA table_info types, not just column names.
+        # Declared types mirror migration 020's SQLite rendering exactly; the schema
+        # parity test compares declared column types, not just column names.
         conn.execute("""CREATE TABLE IF NOT EXISTS manager_attribution (
                 attribution_id INTEGER PRIMARY KEY,
                 manager_id BIGINT NOT NULL,
