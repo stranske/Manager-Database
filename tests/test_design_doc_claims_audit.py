@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
+
+from alerts.db import _delivery_event_key
+from alerts.models import AlertEvent, AlertRule, FiredAlert
+
+UTC = timezone.utc
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPORT = REPO_ROOT / "docs/reports/design-doc-behavioral-claims-audit.md"
@@ -60,8 +66,8 @@ def test_design_doc_claims_audit_snapshot_row_records_workflow_and_gaps() -> Non
     assert "scripts/db_snapshot_restore.py" in content
     assert "tests/test_db_snapshot_restore.py" in content
     assert "**Live verification still missing:**" in content
-    assert "terraform reprovisioning" in content
-    assert "production snapshot upload" in content
+    assert "(1) observed production snapshot upload" in content
+    assert "(2) terraform reprovisioning" in content
 
 
 def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity() -> None:
@@ -83,8 +89,17 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
             "tests/test_crowded_contrarian.py:test_conviction_dispatch_replay_reuses_delivery_claim"
             in tests
         )
+        assert (
+            "tests/test_crowded_contrarian.py:test_conviction_delivery_event_key_ignores_occurred_at"
+            in tests
+        )
+        assert "alerts/db.py" in replay
 
     f22 = next(row for row in inventory["new_findings"] if row["id"] == "F22-R2")
+    assert set(f22["events"]) == {"crowded_trade_change", "contrarian_signal"}
+    scope_lower = f22["scope"].lower()
+    assert "report_date" in scope_lower
+    assert "omit" in scope_lower and "occurred_at" in scope_lower
     assert f22["disposition"] == "stable delivery identity implemented in #1916"
     assert "alerts/db.py:_delivery_event_key" in f22["evidence"]
     assert (
@@ -97,3 +112,53 @@ def test_alert_dispatch_audit_and_inventory_agree_on_conviction_replay_identity(
     assert "test_conviction_dispatch_replay_reuses_delivery_claim" in audit
     assert "Original source review (issue #1791)" in audit
     assert "Current disposition (#1916)" in audit
+    assert "stable `report_date`" in audit or "stable report_date" in audit
+
+
+def test_f22_r2_delivery_event_key_matches_inventory_stable_payload_claim() -> None:
+    """Live _delivery_event_key must match F22-R2 inventory (payload + report_date, no occurred_at)."""
+    anchor = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+    payload = {
+        "cusip": "037833100",
+        "report_date": "2024-05-01",
+        "manager_count": 5,
+    }
+    morning = datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+    evening = datetime(2026, 1, 1, 18, 0, tzinfo=UTC)
+
+    for event_type in ("crowded_trade_change", "contrarian_signal"):
+        rule = AlertRule(
+            rule_id=1,
+            name="conviction",
+            event_type=event_type,
+            condition_json={},
+            channels=["email"],
+            enabled=True,
+            created_at=anchor,
+            updated_at=anchor,
+        )
+        morning_key = _delivery_event_key(
+            FiredAlert(
+                rule=rule,
+                event=AlertEvent(
+                    event_type=event_type,
+                    payload=dict(payload),
+                    occurred_at=morning,
+                    manager_id=1,
+                ),
+                channels=["email"],
+            )
+        )
+        evening_key = _delivery_event_key(
+            FiredAlert(
+                rule=rule,
+                event=AlertEvent(
+                    event_type=event_type,
+                    payload=dict(payload),
+                    occurred_at=evening,
+                    manager_id=1,
+                ),
+                channels=["email"],
+            )
+        )
+        assert morning_key == evening_key
