@@ -630,16 +630,12 @@ class RAGSearchChain:
                 campaign_snapshot_status="unavailable",
             ).model_dump()
         manager_ids = _normalize_manager_ids(entities.get("manager_ids"))
-        documents = (
-            []
-            if campaign_requested
-            else self._vector_search(
-                question,
-                k=5,
-                manager_id=manager_ids[0] if len(manager_ids) == 1 else None,
-                manager_ids=manager_ids or None,
-            )
-        )
+        vector_kwargs: dict[str, Any] = {"k": 5}
+        if len(manager_ids) > 1:
+            vector_kwargs["manager_ids"] = manager_ids
+        else:
+            vector_kwargs["manager_id"] = manager_ids[0] if manager_ids else None
+        documents = [] if campaign_requested else self._vector_search(question, **vector_kwargs)
         document_context, document_sources = self._document_context(documents)
         all_sources = document_sources + structured_sources
         confidence = self._confidence(all_sources)
