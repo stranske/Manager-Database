@@ -38,6 +38,11 @@ ISSUE_2042_TIME_VISIBILITY_CONTROLS = (
     "test_holdings_as_of_superseded_at_subsecond_boundary",
 )
 
+ISSUE_2042_DIFF_REGRESSION_GUARDS = (
+    "test_correction_removing_all_current_positions_keeps_filing_authority",
+    "test_correction_exact_knowledge_boundary_includes_new_version",
+)
+
 ISSUE_2042_TIME_VISIBILITY_K_EXPRESSION = (
     "subsecond_knowledge_cutoff or subsecond_microsecond_boundary or "
     "equivalent_instant_forms or offset_timezone_knowledge_matches_visibility_sql or "
@@ -94,6 +99,16 @@ def test_issue_2042_time_visibility_controls_with_adjacent_microsecond_exits_zer
             f"tests/test_bitemporal_holdings.py::{name}"
             for name in ISSUE_2042_TIME_VISIBILITY_CONTROLS
         ),
+    ]
+    _run_issue_2042_acceptance_pytest(["-q", *targets, "-m", "not slow"])
+
+
+def test_issue_2042_adjacent_microsecond_retains_supersession_and_timezone_guards():
+    """Adjacent-microsecond authority plus existing supersession and timezone regressions."""
+    targets = [
+        f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}",
+        *(f"tests/test_diff_holdings.py::{name}" for name in ISSUE_2042_DIFF_REGRESSION_GUARDS),
+        "tests/test_bitemporal_holdings.py::test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql",
     ]
     _run_issue_2042_acceptance_pytest(["-q", *targets, "-m", "not slow"])
 
