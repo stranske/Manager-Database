@@ -856,3 +856,165 @@ def test_generic_activism_retains_legacy_retrieval(monkeypatch, question):
     assert result["campaign_snapshot_status"] is None
     assert result["sources"]
     conn.close()
+
+
+def _build_multi_manager_retrieval_fixture(
+    tmp_path: Path,
+) -> tuple[Path, sqlite3.Connection, dict[str, int]]:
+    from embeddings import store_document
+
+    db_path = tmp_path / "multi_manager_rag.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT)")
+    conn.execute(
+        "CREATE TABLE filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, filed_date TEXT, url TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings (holding_id INTEGER PRIMARY KEY, filing_id INTEGER, cusip TEXT, name_of_issuer TEXT, shares INTEGER, value_usd REAL)"
+    )
+    conn.execute(
+        "CREATE TABLE news_items (news_id INTEGER PRIMARY KEY, manager_id INTEGER, published_at TEXT, source TEXT, headline TEXT, url TEXT, body_snippet TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE activism_filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER, filing_type TEXT, subject_company TEXT, filed_date TEXT, url TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE crowded_trades (crowd_id INTEGER PRIMARY KEY, cusip TEXT, name_of_issuer TEXT, manager_count INTEGER, manager_ids TEXT, total_value_usd REAL, report_date TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO managers(manager_id, name, cik) VALUES (?, ?, ?)",
+        [
+            (1, "Alpha Partners", "0000000001"),
+            (2, "Beta Capital", "0000000002"),
+            (3, "Gamma Advisors", "0000000003"),
+        ],
+    )
+    unselected_doc_id = store_document(
+        "qqqqq zzzzz margin catalyst",
+        manager_id=3,
+        kind="memo",
+        filename="gamma-exact.md",
+        connection=conn,
+    )
+    alpha_doc_id = store_document(
+        "qqqqq zzzzz margin catalyst alpha thesis",
+        manager_id=1,
+        kind="memo",
+        filename="alpha-note.md",
+        connection=conn,
+    )
+    beta_doc_id = store_document(
+        "qqqqq zzzzz margin catalyst beta thesis",
+        manager_id=2,
+        kind="memo",
+        filename="beta-note.md",
+        connection=conn,
+    )
+    shared_doc_id = store_document(
+        "qqqqq zzzzz margin catalyst shared review",
+        manager_id=1,
+        kind="memo",
+        filename="shared-review.md",
+        connection=conn,
+    )
+    assert (
+        store_document(
+            "qqqqq zzzzz margin catalyst shared review",
+            manager_id=2,
+            kind="memo",
+            filename="shared-review.md",
+            connection=conn,
+        )
+        == shared_doc_id
+    )
+    conn.commit()
+    return (
+        db_path,
+        conn,
+        {
+            "unselected": unselected_doc_id,
+            "alpha": alpha_doc_id,
+            "beta": beta_doc_id,
+            "shared": shared_doc_id,
+        },
+    )
+
+
+def test_multi_manager_retrieval_scopes_citations_and_deduplicates_shared_doc(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("USE_SIMPLE_EMBED", "1")
+    monkeypatch.delenv("DB_URL", raising=False)
+    _db_path, conn, doc_ids = _build_multi_manager_retrieval_fixture(tmp_path)
+    query = "qqqqq zzzzz margin catalyst"
+    try:
+        multi_llm = FakeLLM("Scoped multi-manager answer.")
+        chain = RAGSearchChain(llm=multi_llm, db_conn=conn)
+        multi_result = chain.run(query, context={"manager_ids": [1, 2]})
+        multi_docs = [s for s in multi_result["sources"] if s["source_type"] == "document"]
+        multi_doc_ids = [int(s["document_id"]) for s in multi_docs]
+
+        assert len(multi_doc_ids) == 3
+        assert set(multi_doc_ids) == {doc_ids["alpha"], doc_ids["beta"], doc_ids["shared"]}
+        assert multi_doc_ids.count(doc_ids["shared"]) == 1
+        assert doc_ids["unselected"] not in multi_doc_ids
+        assert "gamma-exact.md" not in multi_llm.prompts[0]
+        assert "alpha-note.md" in multi_llm.prompts[0]
+        assert "beta-note.md" in multi_llm.prompts[0]
+        assert "shared-review.md" in multi_llm.prompts[0]
+
+        single_llm = FakeLLM("Scoped single-manager answer.")
+        single_result = RAGSearchChain(llm=single_llm, db_conn=conn).run(
+            query, context={"manager_ids": [1]}
+        )
+        single_doc_ids = [
+            int(s["document_id"])
+            for s in single_result["sources"]
+            if s["source_type"] == "document"
+        ]
+        assert set(single_doc_ids) == {doc_ids["alpha"], doc_ids["shared"]}
+        assert len(single_doc_ids) == 2
+
+        unfiltered_llm = FakeLLM("Unfiltered answer.")
+        unfiltered_result = RAGSearchChain(llm=unfiltered_llm, db_conn=conn).run(query)
+        unfiltered_doc_ids = [
+            int(s["document_id"])
+            for s in unfiltered_result["sources"]
+            if s["source_type"] == "document"
+        ]
+        assert unfiltered_doc_ids[0] == doc_ids["unselected"]
+        assert set(unfiltered_doc_ids) == set(doc_ids.values())
+        assert unfiltered_doc_ids.count(doc_ids["shared"]) == 1
+    finally:
+        conn.close()
+
+
+def test_chat_api_carries_normalized_manager_ids_to_rag_vector_retrieval(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    import api.chat as chat_api
+
+    monkeypatch.setenv("USE_SIMPLE_EMBED", "1")
+    monkeypatch.delenv("DB_URL", raising=False)
+    db_path, conn, doc_ids = _build_multi_manager_retrieval_fixture(tmp_path)
+    conn.close()
+    monkeypatch.setenv("DB_PATH", str(db_path))
+
+    llm = FakeLLM("Scoped chat answer.")
+    _answer, sources, _sql, _trace_url = asyncio.run(
+        chat_api._run_chain(
+            "rag_search",
+            "qqqqq zzzzz margin catalyst",
+            {"manager_ids": ["1", 2, 1, "ignored"]},
+            SimpleNamespace(client=llm),
+        )
+    )
+
+    doc_sources = [s for s in sources if s.get("source_type") == "document"]
+    cited_ids = [int(s["document_id"]) for s in doc_sources]
+    assert len(cited_ids) == 3
+    assert set(cited_ids) == {doc_ids["alpha"], doc_ids["beta"], doc_ids["shared"]}
+    assert cited_ids.count(doc_ids["shared"]) == 1
+    assert doc_ids["unselected"] not in cited_ids
+    assert "gamma-exact.md" not in llm.prompts[0]
