@@ -43,6 +43,11 @@ ISSUE_2042_DIFF_REGRESSION_GUARDS = (
     "test_correction_exact_knowledge_boundary_includes_new_version",
 )
 
+ISSUE_2042_SUPERSESSION_AND_TIMEZONE_GUARDS = (
+    "test_holdings_as_of_superseded_at_subsecond_boundary",
+    "test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql",
+)
+
 ISSUE_2042_TIME_VISIBILITY_K_EXPRESSION = (
     "subsecond_knowledge_cutoff or subsecond_microsecond_boundary or "
     "equivalent_instant_forms or offset_timezone_knowledge_matches_visibility_sql or "
@@ -108,7 +113,10 @@ def test_issue_2042_adjacent_microsecond_retains_supersession_and_timezone_guard
     targets = [
         f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}",
         *(f"tests/test_diff_holdings.py::{name}" for name in ISSUE_2042_DIFF_REGRESSION_GUARDS),
-        "tests/test_bitemporal_holdings.py::test_holdings_as_of_offset_timezone_knowledge_matches_visibility_sql",
+        *(
+            f"tests/test_bitemporal_holdings.py::{name}"
+            for name in ISSUE_2042_SUPERSESSION_AND_TIMEZONE_GUARDS
+        ),
     ]
     _run_issue_2042_acceptance_pytest(["-q", *targets, "-m", "not slow"])
 

@@ -578,57 +578,17 @@ def test_correction_exact_knowledge_boundary_includes_new_version():
         assert next(r for r in rows if r["cusip"] == "KEEP")["shares_curr"] == 2000
 
 
-def _adjacent_microsecond_amendment_conn() -> sqlite3.Connection:
-    """Original and amendment knowledge times differ by one microsecond on the same period."""
-    conn = sqlite3.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
-    )
-    conn.execute(
-        "CREATE TABLE filings ("
-        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, "
-        "period_end TEXT, filed_date TEXT, source TEXT)"
-    )
-    conn.execute(
-        "CREATE TABLE holdings ("
-        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, filing_id INTEGER, "
-        "cusip TEXT, name_of_issuer TEXT, shares INTEGER, value_usd REAL, "
-        "knowledge_time TEXT, superseded_at TEXT)"
-    )
-    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'TestFund', '0000000000')")
-    conn.executemany(
-        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        [
-            (101, 1, "13F-HR", "2024-03-31", "2024-04-15", "edgar"),
-            (102, 1, "13F-HR/A", "2024-03-31", "2024-04-20", "edgar"),
-            (201, 1, "13F-HR", "2023-12-31", "2024-01-15", "edgar"),
-        ],
-    )
-    original_kt = "2024-06-01T12:00:00.000000Z"
-    amendment_kt = "2024-06-01T12:00:00.000001Z"
-    conn.executemany(
-        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
-        "knowledge_time, superseded_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
-        [
-            (101, "AAA", "CorpA", 100, 1000, original_kt),
-            (102, "AAA", "CorpA", 200, 2000, amendment_kt),
-            (201, "AAA", "CorpA", 50, 500, "2024-01-15T12:00:00Z"),
-        ],
-    )
-    return conn
-
-
 def test_adjacent_microsecond_authoritative_filing_id_flips_at_amendment_instant():
     """Filing authority (not only row deltas) uses original at T-1µs and amendment at T."""
-    from datetime import UTC, datetime, timedelta
+    from tests.adjacent_microsecond_fixture import (
+        AMENDMENT_INSTANT,
+        JUST_BEFORE_AMENDMENT,
+        open_adjacent_microsecond_amendment_conn,
+    )
 
-    conn = _adjacent_microsecond_amendment_conn()
-    amendment_instant = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
-    just_before = amendment_instant - timedelta(microseconds=1)
-
-    before = diff_holdings_module._select_authoritative_filings(1, conn, just_before)
-    at = diff_holdings_module._select_authoritative_filings(1, conn, amendment_instant)
+    conn = open_adjacent_microsecond_amendment_conn()
+    before = diff_holdings_module._select_authoritative_filings(1, conn, JUST_BEFORE_AMENDMENT)
+    at = diff_holdings_module._select_authoritative_filings(1, conn, AMENDMENT_INSTANT)
     conn.close()
 
     assert before[0][1] == 101
@@ -637,43 +597,30 @@ def test_adjacent_microsecond_authoritative_filing_id_flips_at_amendment_instant
 
 def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
     """One microsecond between original and amendment knowledge; authority flips at the amendment."""
-    from datetime import UTC, datetime, timedelta
+    from tests.adjacent_microsecond_fixture import (
+        AAA_DELTA_AT_AMENDMENT_INSTANT,
+        AAA_DELTA_JUST_BEFORE_AMENDMENT,
+        AMENDMENT_INSTANT,
+        JUST_BEFORE_AMENDMENT,
+        open_adjacent_microsecond_amendment_conn,
+    )
 
-    conn = _adjacent_microsecond_amendment_conn()
-    amendment_instant = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
-    just_before = amendment_instant - timedelta(microseconds=1)
-
-    before_rows = diff_holdings(1, conn, as_of=just_before).deltas
-    at_rows = diff_holdings(1, conn, as_of=amendment_instant).deltas
+    conn = open_adjacent_microsecond_amendment_conn()
+    before_rows = diff_holdings(1, conn, as_of=JUST_BEFORE_AMENDMENT).deltas
+    at_rows = diff_holdings(1, conn, as_of=AMENDMENT_INSTANT).deltas
     conn.close()
 
-    aaa_before = next(row for row in before_rows if row["cusip"] == "AAA")
-    aaa_at = next(row for row in at_rows if row["cusip"] == "AAA")
-    assert aaa_before == {
-        "cusip": "AAA",
-        "name_of_issuer": "CorpA",
-        "delta_type": "INCREASE",
-        "shares_prev": 50,
-        "shares_curr": 100,
-        "value_prev": 500,
-        "value_curr": 1000,
-    }
-    assert aaa_at == {
-        "cusip": "AAA",
-        "name_of_issuer": "CorpA",
-        "delta_type": "INCREASE",
-        "shares_prev": 50,
-        "shares_curr": 200,
-        "value_prev": 500,
-        "value_curr": 2000,
-    }
+    assert before_rows == [AAA_DELTA_JUST_BEFORE_AMENDMENT]
+    assert at_rows == [AAA_DELTA_AT_AMENDMENT_INSTANT]
 
 
 def test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond(monkeypatch):
     """#2042 deliberate break: julianday filing eligibility turns the increase into a false exit."""
-    from datetime import UTC, datetime, timedelta
-
     from adapters.base import get_placeholder
+    from tests.adjacent_microsecond_fixture import (
+        JUST_BEFORE_AMENDMENT,
+        open_adjacent_microsecond_amendment_conn,
+    )
 
     def julianday_instant_compare_sql(conn, column, op, table_alias=None):
         col = f"{table_alias}.{column}" if table_alias else column
@@ -682,9 +629,8 @@ def test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond
 
     monkeypatch.setattr(diff_holdings_module, "_instant_compare_sql", julianday_instant_compare_sql)
 
-    conn = _adjacent_microsecond_amendment_conn()
-    amendment_instant = datetime(2024, 6, 1, 12, 0, 0, 1, tzinfo=UTC)
-    just_before = amendment_instant - timedelta(microseconds=1)
+    conn = open_adjacent_microsecond_amendment_conn()
+    just_before = JUST_BEFORE_AMENDMENT
     before_rows = diff_holdings(1, conn, as_of=just_before).deltas
     conn.close()
 
