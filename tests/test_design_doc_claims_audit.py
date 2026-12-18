@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from alerts.db import _delivery_event_key
 from alerts.models import AlertEvent, AlertRule, FiredAlert
-
-UTC = timezone.utc
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REPORT = REPO_ROOT / "docs/reports/design-doc-behavioral-claims-audit.md"
