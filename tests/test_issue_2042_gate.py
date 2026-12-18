@@ -167,6 +167,28 @@ def test_issue_2042_acceptance_literal_checklist_pytest_command_exits_zero():
     )
 
 
+def test_issue_2042_additional_pr_tasks_checklist_gate_bundle_exits_zero():
+    """Subprocess gate for every unchecked *Additional PR tasks* checklist item."""
+    _run_issue_2042_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_issue_2042_gate.py",
+            "-k",
+            "recorded_acceptance_callables_exist or "
+            "select_authoritative_filings_uses_instant_compare_not_julianday or "
+            "filing_eligibility_and_holdings_visibility_are_distinct or "
+            "time_visibility_controls_with_adjacent_microsecond or "
+            "acceptance_literal_checklist_pytest_command or "
+            "adjacent_microsecond_retains_supersession_and_timezone or "
+            "deliberate_julianday_break_adjacent_microsecond_exits_zero or "
+            "subprocess_julianday_plugin_fails_named_adjacent_microsecond or "
+            "subprocess_restored_comparator_passes_named_adjacent_microsecond",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
 def test_issue_2042_deliberate_julianday_break_adjacent_microsecond_exits_zero():
     """Deliberate julianday in filing authority lookup must fail the guarded regression."""
     assert callable(getattr(diff_holdings_tests, ISSUE_2042_DELIBERATE_JULIANDAY_BREAK_TEST))
