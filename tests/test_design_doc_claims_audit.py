@@ -128,10 +128,13 @@ def test_f22_r2_delivery_event_key_matches_inventory_stable_payload_claim() -> N
         rule = AlertRule(
             rule_id=1,
             name="conviction",
+            description=None,
             event_type=event_type,
             condition_json={},
             channels=["email"],
             enabled=True,
+            manager_id=None,
+            created_by=None,
             created_at=anchor,
             updated_at=anchor,
         )
