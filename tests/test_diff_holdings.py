@@ -576,3 +576,65 @@ def test_correction_exact_knowledge_boundary_includes_new_version():
             1, conn, as_of=datetime.fromisoformat("2026-05-01T00:00:00+00:00")
         ).deltas
         assert next(r for r in rows if r["cusip"] == "KEEP")["shares_curr"] == 2000
+
+
+def test_adjacent_microsecond_authoritative_filing_id_flips_at_amendment_instant():
+    """Filing authority (not only row deltas) uses original at T-1µs and amendment at T."""
+    from tests.adjacent_microsecond_fixture import (
+        AMENDMENT_INSTANT,
+        JUST_BEFORE_AMENDMENT,
+        open_adjacent_microsecond_amendment_conn,
+    )
+
+    conn = open_adjacent_microsecond_amendment_conn()
+    before = diff_holdings_module._select_authoritative_filings(1, conn, JUST_BEFORE_AMENDMENT)
+    at = diff_holdings_module._select_authoritative_filings(1, conn, AMENDMENT_INSTANT)
+    conn.close()
+
+    assert before[0][1] == 101
+    assert at[0][1] == 102
+
+
+def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
+    """One microsecond between original and amendment knowledge; authority flips at the amendment."""
+    from tests.adjacent_microsecond_fixture import (
+        AAA_DELTA_AT_AMENDMENT_INSTANT,
+        AAA_DELTA_JUST_BEFORE_AMENDMENT,
+        AMENDMENT_INSTANT,
+        JUST_BEFORE_AMENDMENT,
+        open_adjacent_microsecond_amendment_conn,
+    )
+
+    conn = open_adjacent_microsecond_amendment_conn()
+    before_rows = diff_holdings(1, conn, as_of=JUST_BEFORE_AMENDMENT).deltas
+    at_rows = diff_holdings(1, conn, as_of=AMENDMENT_INSTANT).deltas
+    conn.close()
+
+    assert before_rows == [AAA_DELTA_JUST_BEFORE_AMENDMENT]
+    assert at_rows == [AAA_DELTA_AT_AMENDMENT_INSTANT]
+
+
+def test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond(monkeypatch):
+    """#2042 deliberate break: julianday filing eligibility turns the increase into a false exit."""
+    from adapters.base import get_placeholder
+    from tests.adjacent_microsecond_fixture import (
+        JUST_BEFORE_AMENDMENT,
+        open_adjacent_microsecond_amendment_conn,
+    )
+
+    def julianday_instant_compare_sql(conn, column, op, table_alias=None):
+        col = f"{table_alias}.{column}" if table_alias else column
+        marker = get_placeholder(conn)
+        return f"julianday({col}) <= julianday({marker})", marker
+
+    monkeypatch.setattr(diff_holdings_module, "_instant_compare_sql", julianday_instant_compare_sql)
+
+    conn = open_adjacent_microsecond_amendment_conn()
+    just_before = JUST_BEFORE_AMENDMENT
+    before_rows = diff_holdings(1, conn, as_of=just_before).deltas
+    conn.close()
+
+    aaa_before = next(row for row in before_rows if row["cusip"] == "AAA")
+    assert aaa_before["shares_prev"] == 50
+    assert aaa_before["shares_curr"] is None
+    assert aaa_before["delta_type"] == "EXIT"
