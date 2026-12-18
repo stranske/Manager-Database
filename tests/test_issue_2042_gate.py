@@ -15,6 +15,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from tests import test_bitemporal_holdings as bitemporal_tests
 from tests import test_diff_holdings as diff_holdings_tests
 
@@ -72,6 +74,18 @@ def test_issue_2042_select_authoritative_filings_uses_instant_compare_not_julian
     assert "_instant_compare_sql" in source
 
 
+def test_issue_2042_filing_eligibility_and_holdings_visibility_are_distinct():
+    """Period authority uses knowledge EXISTS; row visibility stays in the shared selector."""
+    import diff_holdings as diff_holdings_module
+
+    authority_source = inspect.getsource(diff_holdings_module._select_authoritative_filings)
+    assert "current_holdings_for_filing" not in authority_source
+    assert "_instant_compare_sql" in authority_source
+
+    fetch_source = inspect.getsource(diff_holdings_module._fetch_holdings_for_filing)
+    assert "current_holdings_for_filing" in fetch_source
+
+
 def test_issue_2042_time_visibility_controls_with_adjacent_microsecond_exits_zero():
     """Run bitemporal visibility controls alongside the targeted diff regression."""
     targets = [
@@ -123,3 +137,18 @@ def test_issue_2042_deliberate_julianday_break_adjacent_microsecond_exits_zero()
             "not slow",
         ]
     )
+
+
+def test_issue_2042_julianday_regresses_adjacent_microsecond_authority_test(monkeypatch):
+    """Reintroduced julianday must fail the live adjacent-microsecond authority regression."""
+    import diff_holdings as diff_holdings_module
+    from adapters.base import get_placeholder
+
+    def julianday_instant_compare_sql(conn, column, op, table_alias=None):
+        col = f"{table_alias}.{column}" if table_alias else column
+        marker = get_placeholder(conn)
+        return f"julianday({col}) <= julianday({marker})", marker
+
+    monkeypatch.setattr(diff_holdings_module, "_instant_compare_sql", julianday_instant_compare_sql)
+    with pytest.raises(AssertionError):
+        diff_holdings_tests.test_adjacent_microsecond_amendment_authority_governs_at_instant_only()

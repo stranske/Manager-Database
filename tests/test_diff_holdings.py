@@ -633,12 +633,24 @@ def test_adjacent_microsecond_amendment_authority_governs_at_instant_only():
 
     aaa_before = next(row for row in before_rows if row["cusip"] == "AAA")
     aaa_at = next(row for row in at_rows if row["cusip"] == "AAA")
-    assert aaa_before["shares_prev"] == 50
-    assert aaa_before["shares_curr"] == 100
-    assert aaa_before["delta_type"] == "INCREASE"
-    assert aaa_at["shares_prev"] == 50
-    assert aaa_at["shares_curr"] == 200
-    assert aaa_at["delta_type"] == "INCREASE"
+    assert aaa_before == {
+        "cusip": "AAA",
+        "name_of_issuer": "CorpA",
+        "delta_type": "INCREASE",
+        "shares_prev": 50,
+        "shares_curr": 100,
+        "value_prev": 500,
+        "value_curr": 1000,
+    }
+    assert aaa_at == {
+        "cusip": "AAA",
+        "name_of_issuer": "CorpA",
+        "delta_type": "INCREASE",
+        "shares_prev": 50,
+        "shares_curr": 200,
+        "value_prev": 500,
+        "value_curr": 2000,
+    }
 
 
 def test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond(monkeypatch):
