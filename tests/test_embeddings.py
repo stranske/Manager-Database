@@ -836,3 +836,175 @@ def test_association_only_legacy_schema_retains_manager_name(tmp_path, monkeypat
     assert hits[0]["doc_id"] == doc_id
     assert hits[0]["manager_name"] == "Legacy Manager"
     assert search_documents("memo", db_path)[0]["manager_name"] is None
+
+
+def test_search_documents_multi_manager_filters_before_ranking_with_controls(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_SIMPLE_EMBED", "1")
+    monkeypatch.delenv("DB_URL", raising=False)
+    db_path = str(tmp_path / "multi_manager.db")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT)")
+        conn.executemany(
+            "INSERT INTO managers VALUES (?, ?)",
+            [(1, "First"), (2, "Second"), (3, "Unselected")],
+        )
+
+    query = "qqqqq zzzzz catalyst"
+    unselected_ids = [
+        store_document(f"{query} {idx}", db_path, manager_id=3, filename=f"unselected-{idx}.md")
+        for idx in range(3)
+    ]
+    first_id = store_document(f"{query} alpha", db_path, manager_id=1, filename="first.md")
+    second_id = store_document(f"{query} beta", db_path, manager_id=2, filename="second.md")
+    shared_id = store_document(f"{query} shared", db_path, manager_id=1, filename="shared.md")
+    assert (
+        store_document(f"{query} shared", db_path, manager_id=2, filename="shared.md") == shared_id
+    )
+    # Shared across unselected manager 3 (original owner) and selected manager 1.
+    cross_shared_id = store_document(
+        f"{query} cross", db_path, manager_id=3, filename="cross-shared.md"
+    )
+    assert (
+        store_document(f"{query} cross", db_path, manager_id=1, filename="cross-shared.md")
+        == cross_shared_id
+    )
+
+    # Filtering must run before top-k ranking so unselected distance-0 docs cannot crowd out hits.
+    top_two = search_documents(query, db_path, k=2, manager_ids=[1, 2])
+    assert len(top_two) == 2
+    assert {hit["doc_id"] for hit in top_two}.isdisjoint(unselected_ids)
+
+    scoped = search_documents(query, db_path, k=10, manager_ids=[1, 2])
+    scoped_ids = [hit["doc_id"] for hit in scoped]
+    assert len(scoped_ids) == 4
+    assert set(scoped_ids) == {first_id, second_id, shared_id, cross_shared_id}
+    assert scoped_ids.count(shared_id) == 1
+    assert scoped_ids.count(cross_shared_id) == 1
+    by_id = {hit["doc_id"]: hit for hit in scoped}
+    assert by_id[first_id]["manager_name"] == "First"
+    assert by_id[second_id]["manager_name"] == "Second"
+    assert by_id[shared_id]["manager_name"] == "First, Second"
+    assert by_id[cross_shared_id]["manager_name"] == "First"
+
+    # Duplicate IDs in manager_ids still return each matching document once.
+    deduped = search_documents(query, db_path, k=10, manager_ids=[2, 1, 2])
+    assert [hit["doc_id"] for hit in deduped] == scoped_ids
+
+    # Single-manager control: manager_id=1 and manager_ids=[1] preserve identical semantics.
+    single_by_scalar = search_documents(query, db_path, k=10, manager_id=1)
+    single_by_set = search_documents(query, db_path, k=10, manager_ids=[1])
+    assert single_by_set == single_by_scalar
+    assert {hit["doc_id"] for hit in single_by_scalar} == {first_id, shared_id, cross_shared_id}
+    assert all(hit["manager_name"] == "First" for hit in single_by_scalar)
+
+    # Unfiltered control: unselected higher-ranked docs lead and shared docs appear once.
+    unfiltered = search_documents(query, db_path, k=10)
+    unfiltered_ids = [hit["doc_id"] for hit in unfiltered]
+    assert unfiltered_ids[:3] == unselected_ids
+    assert len(unfiltered_ids) == 7
+    assert unfiltered_ids.count(shared_id) == 1
+    assert unfiltered_ids.count(cross_shared_id) == 1
+
+
+def test_search_documents_multi_manager_legacy_sqlite_schemas(tmp_path, monkeypatch):
+    monkeypatch.setenv("USE_SIMPLE_EMBED", "1")
+    monkeypatch.delenv("DB_URL", raising=False)
+
+    # Legacy schema without document_managers table (only documents.manager_id).
+    legacy_path = str(tmp_path / "legacy_owner_only.db")
+    with sqlite3.connect(legacy_path) as conn:
+        conn.execute("CREATE TABLE managers (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.executemany(
+            "INSERT INTO managers VALUES (?, ?)",
+            [(1, "First"), (2, "Second"), (3, "Unselected")],
+        )
+        conn.execute(
+            "CREATE TABLE documents (doc_id INTEGER PRIMARY KEY, manager_id INTEGER, text TEXT, embedding TEXT)"
+        )
+        for doc_id, mgr_id, text in [
+            (1, 3, "qqqqq zzzzz"),
+            (2, 1, "qqqqq zzzzz alpha"),
+            (3, 2, "qqqqq zzzzz beta"),
+        ]:
+            conn.execute(
+                "INSERT INTO documents VALUES (?, ?, ?, ?)",
+                (doc_id, mgr_id, text, str(embed_text(text))),
+            )
+
+    legacy_hits = search_documents("qqqqq zzzzz", legacy_path, k=5, manager_ids=[1, 2])
+    assert {hit["doc_id"] for hit in legacy_hits} == {2, 3}
+    assert {hit["manager_name"] for hit in legacy_hits} == {"First", "Second"}
+
+    # Association-only legacy schema without documents.manager_id column.
+    assoc_path = str(tmp_path / "legacy_assoc_multi.db")
+    with sqlite3.connect(assoc_path) as conn:
+        conn.execute(
+            "CREATE TABLE documents (id INTEGER PRIMARY KEY, content TEXT, sha256 TEXT, embedding TEXT)"
+        )
+        conn.execute("CREATE TABLE managers (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.executemany(
+            "INSERT INTO managers VALUES (?, ?)",
+            [(1, "First"), (2, "Second"), (3, "Unselected")],
+        )
+    store_document("qqqqq zzzzz", assoc_path, manager_id=3)
+    shared = store_document("qqqqq zzzzz shared", assoc_path, manager_id=1)
+    assert store_document("qqqqq zzzzz shared", assoc_path, manager_id=2) == shared
+
+    assoc_hits = search_documents("qqqqq zzzzz", assoc_path, k=5, manager_ids=[1, 2])
+    assert [hit["doc_id"] for hit in assoc_hits] == [shared]
+    assert assoc_hits[0]["manager_name"] == "First, Second"
+
+
+def test_search_documents_postgres_multi_manager_filters_before_limit(monkeypatch):
+    class Connection:
+        def __init__(self):
+            self.info = object()
+            self.executed = []
+            self.closed = False
+
+        def execute(self, sql, params=None):
+            _assert_postgres_safe(sql)
+            self.executed.append((sql, params))
+            if sql.startswith("SELECT d.doc_id"):
+                return type(
+                    "Result",
+                    (),
+                    {
+                        "fetchall": lambda self: [
+                            (7, "shared memo", "memo", "shared.md", "First, Second", 0.15)
+                        ]
+                    },
+                )()
+            return type("Result", (), {"fetchall": lambda self: []})()
+
+        def close(self):
+            self.closed = True
+
+    conn = Connection()
+    monkeypatch.setattr("embeddings.connect_db", lambda _path=None: conn)
+    monkeypatch.setattr("embeddings.register_vector", None)
+    monkeypatch.setattr("embeddings.embed_text", lambda _text: [0.2, 0.8])
+
+    results = search_documents("shared memo", "ignored.db", k=3, manager_ids=[1, 2, 1])
+
+    assert len(results) == 1
+    assert results[0]["doc_id"] == 7
+    assert results[0]["manager_name"] == "First, Second"
+    sql, params = conn.executed[0]
+    assert "WHERE EXISTS (SELECT 1 FROM document_managers dm" in sql
+    assert "dm.manager_id IN (%s, %s)" in sql
+    assert "string_agg(am.name, ', ' ORDER BY am.manager_id)" in sql
+    assert sql.index("WHERE EXISTS") < sql.index("ORDER BY dist LIMIT %s")
+    assert params[0:2] == (1, 2)
+    assert params[2][:2] == [0.2, 0.8]
+    assert params[3:] == (1, 2, 3)
+    assert conn.closed is True
+
+    # Single ID via manager_ids preserves single-manager SQL and parameter ordering.
+    single_conn = Connection()
+    monkeypatch.setattr("embeddings.connect_db", lambda _path=None: single_conn)
+    search_documents("shared memo", "ignored.db", k=2, manager_ids=[42])
+    single_sql, single_params = single_conn.executed[0]
+    assert "dm.manager_id = %s" in single_sql
+    assert single_params[1:] == (42, 2)
+    assert single_conn.closed is True

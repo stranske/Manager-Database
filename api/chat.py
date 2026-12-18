@@ -557,13 +557,17 @@ def _manager_id_column(conn: Any) -> str:
 
 
 def _normalize_manager_ids(value: Any) -> list[int]:
-    raw_values = value if isinstance(value, list) else [value]
+    raw_values = value if isinstance(value, (list, tuple, set)) else [value]
     manager_ids: list[int] = []
     for raw_value in raw_values:
+        if isinstance(raw_value, bool):
+            continue
         try:
-            manager_ids.append(int(raw_value))
+            manager_id = int(raw_value)
         except (TypeError, ValueError):
             continue
+        if manager_id not in manager_ids:
+            manager_ids.append(manager_id)
     return manager_ids
 
 

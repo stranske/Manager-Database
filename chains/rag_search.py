@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import re
+from collections.abc import Collection
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -43,6 +45,39 @@ IMPORTANT:
 
 _CUSIP_RE = re.compile(r"\b[0-9A-Z]{8,9}\b")
 _DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+
+
+def _normalize_manager_ids(raw_manager_ids: Any) -> list[int]:
+    """Normalize manager ID input into a deduplicated ordered list of ints."""
+    if raw_manager_ids is None:
+        return []
+    raw_values = (
+        raw_manager_ids if isinstance(raw_manager_ids, (list, tuple, set)) else [raw_manager_ids]
+    )
+    normalized: list[int] = []
+    for raw_id in raw_values:
+        if isinstance(raw_id, bool):
+            continue
+        try:
+            manager_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if manager_id not in normalized:
+            normalized.append(manager_id)
+    return normalized
+
+
+def _supports_keyword(func: Any, name: str) -> bool:
+    """Return True if ``func`` accepts ``name`` as a keyword argument."""
+    try:
+        parameters = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        or (param.name == name and param.kind != inspect.Parameter.POSITIONAL_ONLY)
+        for param in parameters
+    )
 
 
 class RAGSearchResult(BaseModel):
@@ -111,10 +146,28 @@ class RAGSearchChain:
                 conn.close()
 
     def _vector_search(
-        self, query: str, k: int = 5, manager_id: int | None = None
+        self,
+        query: str,
+        k: int = 5,
+        manager_id: int | None = None,
+        manager_ids: Collection[int] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch the most relevant indexed documents for the question."""
-        return search_documents(query, k=k, manager_id=manager_id)
+        selected_manager_ids = _normalize_manager_ids(manager_ids)
+        if manager_id is not None and not isinstance(manager_id, bool):
+            single_id = int(manager_id)
+            if single_id not in selected_manager_ids:
+                selected_manager_ids.insert(0, single_id)
+
+        kwargs: dict[str, Any] = {"k": k}
+        if len(selected_manager_ids) > 1:
+            kwargs["manager_ids"] = selected_manager_ids
+        else:
+            kwargs["manager_id"] = selected_manager_ids[0] if selected_manager_ids else None
+
+        if self.db is not None and _supports_keyword(search_documents, "connection"):
+            kwargs["connection"] = self.db
+        return search_documents(query, **kwargs)
 
     def _entity_extraction(self, query: str) -> dict[str, Any]:
         """Extract manager, CUSIP, date, and keyword hints without another LLM call."""
@@ -151,7 +204,7 @@ class RAGSearchChain:
         self, entities: dict[str, Any], context: dict[str, Any] | None
     ) -> dict[str, Any]:
         merged = {
-            "manager_ids": list(entities.get("manager_ids", [])),
+            "manager_ids": _normalize_manager_ids(entities.get("manager_ids", [])),
             "manager_names": list(entities.get("manager_names", [])),
             "cusips": list(entities.get("cusips", [])),
             "date_range": entities.get("date_range"),
@@ -160,24 +213,16 @@ class RAGSearchChain:
         if not context:
             return merged
 
-        explicit_manager_ids: list[int] = []
-        raw_manager_ids = context.get("manager_ids")
-        if isinstance(raw_manager_ids, list):
-            for raw_id in raw_manager_ids:
-                try:
-                    explicit_manager_ids.append(int(raw_id))
-                except (TypeError, ValueError):
-                    continue
-        elif raw_manager_ids is not None:
-            try:
-                explicit_manager_ids.append(int(raw_manager_ids))
-            except (TypeError, ValueError):
-                pass
+        explicit_manager_ids = _normalize_manager_ids(context.get("manager_ids"))
+        if not explicit_manager_ids:
+            explicit_manager_ids = _normalize_manager_ids(context.get("manager_id"))
 
         if explicit_manager_ids:
             merged["manager_ids"] = explicit_manager_ids
         elif isinstance(context.get("manager_name"), str):
-            matched_ids = self._match_manager_ids(str(context["manager_name"]))
+            matched_ids = _normalize_manager_ids(
+                self._match_manager_ids(str(context["manager_name"]))
+            )
             if matched_ids:
                 merged["manager_ids"] = matched_ids
                 merged["manager_names"] = [str(context["manager_name"])]
@@ -584,12 +629,13 @@ class RAGSearchChain:
                 answer="No materialized campaign snapshot is available for the selected scope.",
                 campaign_snapshot_status="unavailable",
             ).model_dump()
-        manager_filter = entities["manager_ids"][0] if len(entities["manager_ids"]) == 1 else None
-        documents = (
-            []
-            if campaign_requested
-            else self._vector_search(question, k=5, manager_id=manager_filter)
-        )
+        manager_ids = _normalize_manager_ids(entities.get("manager_ids"))
+        vector_kwargs: dict[str, Any] = {"k": 5}
+        if len(manager_ids) > 1:
+            vector_kwargs["manager_ids"] = manager_ids
+        else:
+            vector_kwargs["manager_id"] = manager_ids[0] if manager_ids else None
+        documents = [] if campaign_requested else self._vector_search(question, **vector_kwargs)
         document_context, document_sources = self._document_context(documents)
         all_sources = document_sources + structured_sources
         confidence = self._confidence(all_sources)
