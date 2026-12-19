@@ -67,7 +67,9 @@ def validate_dashboard_source_binding(root, expected, *, binding=None):
     assert tool_successor["schema"] == "dashboard-tool-pin-successor/v1"
     assert tool_successor["previous_validator_sha256"] == binding["current_validator_sha256"]
     pin_successor = synced_tool_pin_successor(python_floor_successor(tool_successor))
-    runtime_successor = renovate_runtime_pin_successor(pin_successor)
+    runtime_successor = streamlit_168_runtime_successor(
+        renovate_runtime_pin_successor(pin_successor)
+    )
     assert (
         digest((root / "tests/test_dashboard_read_failure_evidence.py").read_bytes())
         == runtime_successor["current_validator_sha256"]
@@ -121,6 +123,25 @@ def renovate_runtime_successor_data():
     )
 
 
+def streamlit_168_runtime_successor(runtime_successor):
+    """Issue 2013: Renovate non-major bump of the streamlit runtime pin to 1.68.0 only."""
+    folder = ROOT / "docs/evidence/issue-2013"
+    successor = streamlit_168_successor_data()
+    assert successor["schema"] == "dashboard-renovate-runtime-pin-successor/v1"
+    assert successor["previous_validator_sha256"] == runtime_successor["current_validator_sha256"]
+    assert (
+        digest((folder / "previous-validator.py.txt").read_bytes())
+        == successor["previous_validator_sha256"]
+    )
+    return successor
+
+
+def streamlit_168_successor_data():
+    return json.loads(
+        (ROOT / "docs/evidence/issue-2013/renovate-runtime-pin-successor.json").read_text()
+    )
+
+
 # Each admitted change is (table path, key, historical value, current value). Nothing else in
 # pyproject.toml may differ from the archived input.
 PYTHON_FLOOR_CHANGES = [
@@ -143,7 +164,11 @@ def apply_python_floor_changes(project):
 
 def apply_renovate_runtime_changes(project):
     dependencies = project["project"]["dependencies"]
-    for before, after in renovate_runtime_successor_data()["dependency_replacements"]:
+    replacements = (
+        renovate_runtime_successor_data()["dependency_replacements"]
+        + streamlit_168_successor_data()["dependency_replacements"]
+    )
+    for before, after in replacements:
         assert before in dependencies, before
         assert dependencies.count(before) == 1, before
         dependencies[dependencies.index(before)] = after
@@ -494,7 +519,9 @@ def validate_review_recovery_current_inputs(root, manifest):
         tool_successor["previous_validator_sha256"] == source_successor["current_validator_sha256"]
     )
     pin_successor = synced_tool_pin_successor(python_floor_successor(tool_successor))
-    runtime_successor = renovate_runtime_pin_successor(pin_successor)
+    runtime_successor = streamlit_168_runtime_successor(
+        renovate_runtime_pin_successor(pin_successor)
+    )
     assert (
         digest((root / "tests/test_dashboard_read_failure_evidence.py").read_bytes())
         == runtime_successor["current_validator_sha256"]
