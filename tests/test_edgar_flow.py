@@ -1,9 +1,10 @@
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -758,6 +759,224 @@ def _connect_bitemporal_holdings_db(tmp_path: Path) -> sqlite3.Connection:
         INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Test', '0');
     """)
     return conn
+
+
+AMENDMENT_CIK = "0001791786"
+# Oldest first: two quarterly originals, then a later restatement of the second.
+AMENDMENT_TIMELINE = [
+    {
+        "accession": "0001791786-24-000001",
+        "form": "13F-HR",
+        "filed": "2024-02-14",
+        "period_end": "2023-12-31",
+        "holdings": [("AAA", "CorpA", 100, 1000), ("BBB", "CorpB", 50, 500)],
+    },
+    {
+        "accession": "0001791786-24-000002",
+        "form": "13F-HR",
+        "filed": "2024-05-15",
+        "period_end": "2024-03-31",
+        "holdings": [("AAA", "CorpA", 120, 1200), ("BBB", "CorpB", 50, 500)],
+    },
+    {
+        "accession": "0001791786-24-000003",
+        "form": "13F-HR/A",
+        "filed": "2024-06-10",
+        "period_end": "2024-03-31",
+        "holdings": [("AAA", "CorpA", 300, 3000), ("BBB", "CorpB", 50, 500)],
+    },
+]
+ORIGINAL_Q1_DELTAS = [
+    {
+        "cusip": "AAA",
+        "name_of_issuer": "CorpA",
+        "delta_type": "INCREASE",
+        "shares_prev": 100,
+        "shares_curr": 120,
+        "value_prev": 1000,
+        "value_curr": 1200,
+    }
+]
+CORRECTED_Q1_DELTAS = [
+    {
+        "cusip": "AAA",
+        "name_of_issuer": "CorpA",
+        "delta_type": "INCREASE",
+        "shares_prev": 100,
+        "shares_curr": 300,
+        "value_prev": 1000,
+        "value_curr": 3000,
+    }
+]
+
+
+def _submissions_payload(timeline: list[dict]) -> dict:
+    # SEC lists recent filings newest first; non-13F rows carry an empty reportDate.
+    rows = [*timeline, {"accession": "0001791786-24-000009", "form": "10-K", "filed": "2024-03-01"}]
+    rows.sort(key=lambda row: row["filed"], reverse=True)
+    return {
+        "filings": {
+            "recent": {
+                "accessionNumber": [row["accession"] for row in rows],
+                "form": [row["form"] for row in rows],
+                "filingDate": [row["filed"] for row in rows],
+                "reportDate": [row.get("period_end", "") for row in rows],
+            }
+        }
+    }
+
+
+def _info_table_xml(holdings: list[tuple[str, str, int, int]]) -> str:
+    tables = "".join(
+        f"<infoTable><nameOfIssuer>{name}</nameOfIssuer><cusip>{cusip}</cusip>"
+        f"<value>{value}</value><shrsOrPrnAmt><sshPrnamt>{shares}</sshPrnamt>"
+        "</shrsOrPrnAmt></infoTable>"
+        for cusip, name, shares, value in holdings
+    )
+    return f"<informationTable>{tables}</informationTable>"
+
+
+class _SecResponder:
+    def __init__(self, timeline: list[dict]) -> None:
+        self.payload = _submissions_payload(timeline)
+        self.documents = {
+            row["accession"].replace("-", ""): _info_table_xml(row["holdings"]) for row in timeline
+        }
+
+    def __call__(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def get(self, url, headers=None, params=None):
+        import httpx
+
+        request = httpx.Request("GET", url)
+        if url.endswith(f"/submissions/CIK{AMENDMENT_CIK}.json"):
+            return httpx.Response(200, request=request, json=self.payload)
+        for accession, xml in self.documents.items():
+            if f"/{accession}/primary_doc.xml" in url:
+                return httpx.Response(200, request=request, text=xml)
+        return httpx.Response(404, request=request)
+
+
+def create_bitemporal_edgar_sqlite(db_path: Path) -> None:
+    """Canonical bitemporal schema with one manager and no filings."""
+    conn = sqlite3.connect(db_path)
+    conn.executescript(f"""
+        CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE);
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY,
+            manager_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            period_end TEXT,
+            filed_date TEXT,
+            source TEXT NOT NULL,
+            url TEXT,
+            raw_key TEXT UNIQUE,
+            storage_key TEXT,
+            parsed_payload TEXT,
+            schema_version INTEGER
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filing_id INTEGER NOT NULL,
+            cusip TEXT,
+            name_of_issuer TEXT,
+            shares INTEGER,
+            value_usd REAL,
+            content_hash TEXT,
+            knowledge_time TEXT NOT NULL,
+            superseded_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Amending Fund', '{AMENDMENT_CIK}');
+    """)
+    conn.commit()
+    conn.close()
+
+
+async def ingest_edgar_submissions(monkeypatch, tmp_path: Path, db_target: str, timeline):
+    """Run the scheduled EDGAR store step against mocked SEC HTTP responses."""
+    from adapters import edgar
+
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "api_usage.db"))
+    if db_target.startswith("postgres"):
+        monkeypatch.setenv("DB_URL", db_target)
+    else:
+        monkeypatch.delenv("DB_URL", raising=False)
+    monkeypatch.setattr(edgar, "EDGAR_MIN_REQUEST_INTERVAL", 0.0)
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", _SecResponder(timeline))
+    monkeypatch.setattr(flow, "ADAPTER", edgar)
+    monkeypatch.setattr(flow, "DB_PATH", db_target)
+    monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: None)
+    monkeypatch.setattr(flow, "store_document", lambda *args, **kwargs: None)
+    monkeypatch.setattr(flow, "resolve_holding_identifiers", Mock())
+    return await flow.fetch_and_store.fn(AMENDMENT_CIK, "2024-01-01")
+
+
+def _assert_amendment_round_trip(conn, manager_id: int) -> None:
+    from diff_holdings import diff_holdings
+
+    # The diff runs first: without stored periods it exits with
+    # "Manager not found or has no filings", the scheduled-path symptom.
+    assert diff_holdings(manager_id, conn).deltas == CORRECTED_Q1_DELTAS
+    filings = [
+        (row[0], str(row[1]), str(row[2]))
+        for row in conn.execute(
+            "SELECT type, period_end, filed_date FROM filings "
+            "WHERE manager_id = " + ("?" if isinstance(conn, sqlite3.Connection) else "%s") + " "
+            "ORDER BY filed_date",
+            (manager_id,),
+        ).fetchall()
+    ]
+    assert filings == [
+        ("13F-HR", "2023-12-31", "2024-02-14"),
+        ("13F-HR", "2024-03-31", "2024-05-15"),
+        ("13F-HR/A", "2024-03-31", "2024-06-10"),
+    ]
+    assert len({period for _, period, _ in filings}) == 2
+
+
+@pytest.mark.asyncio
+async def test_submissions_amendment_round_trip_without_preseeding_sqlite(monkeypatch, tmp_path):
+    db_path = tmp_path / "edgar_amendment.db"
+    create_bitemporal_edgar_sqlite(db_path)
+
+    rows = await ingest_edgar_submissions(monkeypatch, tmp_path, str(db_path), AMENDMENT_TIMELINE)
+
+    assert len(rows) == 6
+    with closing(sqlite3.connect(db_path)) as conn:
+        _assert_amendment_round_trip(conn, manager_id=1)
+
+
+@pytest.mark.asyncio
+async def test_submissions_amendment_round_trip_without_preseeding_postgres(monkeypatch, tmp_path):
+    from tests.test_bitemporal_holdings import _postgres_disposable_conn
+
+    setup = _postgres_disposable_conn()
+    try:
+        manager_id = int(
+            setup.execute(
+                "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
+                ("Amending Fund", AMENDMENT_CIK),
+            ).fetchone()[0]
+        )
+        setup.commit()
+    finally:
+        setup.close()
+
+    url = os.environ["MGRDB_PG_TEST_URL"]
+    rows = await ingest_edgar_submissions(monkeypatch, tmp_path, url, AMENDMENT_TIMELINE)
+
+    assert len(rows) == 6
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(url, autocommit=True) as conn:
+        _assert_amendment_round_trip(conn, manager_id=manager_id)
 
 
 def test_reverse_order_original_keeps_amendment_current(monkeypatch, tmp_path):

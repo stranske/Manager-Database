@@ -529,6 +529,7 @@ async def test_list_new_filings_includes_13f_and_activism_forms(monkeypatch):
             "accession": "0001791786-24-000010",
             "cik": "0001791786",
             "filed": "2024-05-01",
+            "form": "13F-HR",
         },
         {
             "accession": "0001791786-24-000012",

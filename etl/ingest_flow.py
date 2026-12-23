@@ -515,17 +515,36 @@ def _supersede_prior_period_holdings(
     if "period_end" not in filing_columns and "filed_date" not in filing_columns:
         return True
     marker = get_placeholder(conn)
-    period_expr = (
-        "COALESCE(period_end, filed_date)" if "period_end" in filing_columns else "filed_date"
-    )
-    period_row = conn.execute(
-        f"SELECT {period_expr}, manager_id FROM filings WHERE filing_id = {marker}",
-        (filing_id,),
-    ).fetchone()
-    if not period_row or period_row[0] is None:
+    if "period_end" in filing_columns:
+        period_row = conn.execute(
+            f"SELECT period_end, filed_date, manager_id FROM filings WHERE filing_id = {marker}",
+            (filing_id,),
+        ).fetchone()
+        if not period_row:
+            return True
+        if period_row[0] is not None:
+            # A known report period matches only filings with that period, never a
+            # legacy NULL-period row whose filing date happens to equal it.
+            period_expr = "period_end"
+            event_time = period_row[0]
+        else:
+            # filed_date stands in only for filings whose period is genuinely missing.
+            period_expr = "CASE WHEN period_end IS NULL THEN filed_date END"
+            event_time = period_row[1]
+        owner_value = period_row[2]
+    else:
+        period_row = conn.execute(
+            f"SELECT filed_date, manager_id FROM filings WHERE filing_id = {marker}",
+            (filing_id,),
+        ).fetchone()
+        if not period_row:
+            return True
+        period_expr = "filed_date"
+        event_time = period_row[0]
+        owner_value = period_row[1]
+    if event_time is None:
         return True
-    event_time = period_row[0]
-    owner_id = int(period_row[1]) if period_row[1] is not None else manager_id
+    owner_id = int(owner_value) if owner_value is not None else manager_id
     authority_id = _authority_filing_id_for_period(
         conn,
         manager_id=owner_id,

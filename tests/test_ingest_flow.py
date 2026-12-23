@@ -985,3 +985,59 @@ def test_ingest_document_import_failure_is_not_silently_ignored(monkeypatch):
     monkeypatch.setitem(sys.modules, "embeddings", None)
     with pytest.raises(ModuleNotFoundError):
         ingest_flow.store_document("raw filing")
+
+
+def _period_supersession_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript("""
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT,
+            period_end TEXT, filed_date TEXT
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY AUTOINCREMENT, filing_id INTEGER, cusip TEXT,
+            knowledge_time TEXT, superseded_at TEXT, version INTEGER
+        );
+        INSERT INTO filings VALUES
+            (1, 7, '13F-HR', NULL, '2024-03-31'),
+            (2, 7, '13F-HR', '2024-03-31', '2024-05-15'),
+            (3, 7, '13F-HR', NULL, '2024-08-14'),
+            (4, 7, '13F-HR/A', NULL, '2024-08-14');
+        INSERT INTO holdings(filing_id, cusip, knowledge_time, version) VALUES
+            (1, 'LEGACY', '2024-04-01T00:00:00Z', 1),
+            (2, 'AAA', '2024-05-16T00:00:00Z', 1),
+            (3, 'OLD', '2024-08-15T00:00:00Z', 1),
+            (4, 'NEW', '2024-08-16T00:00:00Z', 1);
+    """)
+    return conn
+
+
+def _superseded(conn: sqlite3.Connection) -> dict[str, str | None]:
+    return dict(conn.execute("SELECT cusip, superseded_at FROM holdings").fetchall())
+
+
+def test_known_period_does_not_supersede_null_period_row_on_matching_filed_date():
+    conn = _period_supersession_db()
+
+    assert ingest_flow._supersede_prior_period_holdings(
+        conn, manager_id=7, filing_id=2, knowledge_time="2024-05-16T00:00:00Z"
+    )
+
+    assert _superseded(conn)["LEGACY"] is None
+    conn.close()
+
+
+def test_missing_period_falls_back_to_filed_date_among_null_period_rows_only():
+    conn = _period_supersession_db()
+
+    assert ingest_flow._supersede_prior_period_holdings(
+        conn, manager_id=7, filing_id=4, knowledge_time="2024-08-16T00:00:00Z"
+    )
+
+    assert _superseded(conn) == {
+        "LEGACY": None,
+        "AAA": None,
+        "OLD": "2024-08-16T00:00:00Z",
+        "NEW": None,
+    }
+    conn.close()

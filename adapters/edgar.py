@@ -21,7 +21,7 @@ from .base import tracked_call
 USER_AGENT = os.getenv("EDGAR_UA", "manager-intel/0.1")
 BASE_URL = "https://data.sec.gov"
 EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
-DEFAULT_FORM_TYPES = ["13F-HR"]
+DEFAULT_FORM_TYPES = ["13F-HR", "13F-HR/A"]
 THIRTEEN_F_FORMS = {"13F-HR", "13F-HR/A", "13-F"}
 ACTIVISM_FORMS = {"SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A"}
 logger = logging.getLogger(__name__)
@@ -361,16 +361,24 @@ async def list_new_filings(
             forms = _json_iterable(recent.get("form"))
             dates = _json_iterable(recent.get("filingDate"))
             accessions = _json_iterable(recent.get("accessionNumber"))
-            for form, filed, accession in zip(forms, dates, accessions, strict=False):
+            # reportDate is the 13F period of report; a short or missing column
+            # must not truncate the filing list, so it is indexed separately.
+            report_dates = list(_json_iterable(recent.get("reportDate")))
+            for index, (form, filed, accession) in enumerate(
+                zip(forms, dates, accessions, strict=False)
+            ):
                 normalized = _normalize_form_type(str(form))
                 if normalized in requested_forms and str(filed) > since:
-                    filings.append(
-                        {
-                            "accession": str(accession),
-                            "cik": cik,
-                            "filed": str(filed),
-                        }
-                    )
+                    filing = {
+                        "accession": str(accession),
+                        "cik": cik,
+                        "filed": str(filed),
+                        "form": normalized,
+                    }
+                    report_date = report_dates[index] if index < len(report_dates) else None
+                    if report_date and str(report_date).strip():
+                        filing["period_end"] = str(report_date).strip()
+                    filings.append(filing)
 
         activism_forms = [form for form in requested_forms if _is_activism_form(form)]
         if activism_forms:

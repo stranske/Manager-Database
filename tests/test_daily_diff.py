@@ -10,7 +10,7 @@ import pytest
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from alerts.db import ensure_alert_tables
-from etl.daily_diff_flow import compute_manager_diffs, daily_diff_flow
+from etl.daily_diff_flow import _ensure_daily_diffs_table, compute_manager_diffs, daily_diff_flow
 from tools.run_contract import RunResult
 
 
@@ -700,6 +700,115 @@ def test_large_delta_dispatch_commits_before_send_and_suppresses_replay(
         assert sends.count("email") == sends.count("slack") == 2
     if failure in ["channel", "outcome"]:
         assert first.warnings
+
+
+def test_submissions_amendment_corrects_diff_after_knowledge_time_and_alerts_once(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from datetime import UTC, datetime
+
+    from diff_holdings import diff_holdings
+    from tests.test_edgar_flow import (
+        AMENDMENT_TIMELINE,
+        CORRECTED_Q1_DELTAS,
+        ORIGINAL_Q1_DELTAS,
+        create_bitemporal_edgar_sqlite,
+        ingest_edgar_submissions,
+    )
+
+    originals_known = "2024-05-15T21:00:00Z"
+    amendment_known = "2024-06-10T21:00:00Z"
+    db_path = tmp_path / "amendment.db"
+    create_bitemporal_edgar_sqlite(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        _ensure_daily_diffs_table(conn)
+        ensure_alert_tables(conn)
+        conn.execute(
+            "INSERT INTO alert_rules(name,event_type,condition_json,channels,enabled,manager_id) "
+            "VALUES (?,?,?,?,?,?)",
+            (
+                "Corrected buy",
+                "large_delta",
+                '{"delta_type":"buy","value_usd_gt":1000}',
+                '["streamlit"]',
+                1,
+                1,
+            ),
+        )
+        conn.commit()
+
+    def daily_rows(conn, report_date):
+        return [
+            {
+                "cusip": row[0],
+                "name_of_issuer": row[1],
+                "delta_type": row[2],
+                "shares_prev": row[3],
+                "shares_curr": row[4],
+                "value_prev": row[5],
+                "value_curr": row[6],
+            }
+            for row in conn.execute(
+                "SELECT cusip, name_of_issuer, delta_type, shares_prev, shares_curr, "
+                "value_prev, value_curr FROM daily_diffs WHERE manager_id = 1 "
+                "AND report_date = ? ORDER BY cusip",
+                (report_date,),
+            )
+        ]
+
+    # Nightly run before the amendment exists: SEC lists only the two originals.
+    asyncio.run(
+        ingest_edgar_submissions(monkeypatch, tmp_path, str(db_path), AMENDMENT_TIMELINE[:2])
+    )
+    with closing(sqlite3.connect(db_path)) as conn:
+        # Pin ingestion stamps so the knowledge boundary is deterministic.
+        conn.execute("UPDATE holdings SET knowledge_time = ?", (originals_known,))
+        assert compute_manager_diffs.fn(1, "2024-05-16", conn) == 1
+        conn.commit()
+        assert daily_rows(conn, "2024-05-16") == ORIGINAL_Q1_DELTAS
+
+    # Later nightly run: the same response now carries the Q1 restatement.
+    asyncio.run(ingest_edgar_submissions(monkeypatch, tmp_path, str(db_path), AMENDMENT_TIMELINE))
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "UPDATE holdings SET knowledge_time = ? WHERE knowledge_time <> ?",
+            (amendment_known, originals_known),
+        )
+        conn.execute(
+            "UPDATE holdings SET superseded_at = ? WHERE superseded_at IS NOT NULL",
+            (amendment_known,),
+        )
+        assert conn.execute(
+            "SELECT type, period_end FROM filings ORDER BY filed_date"
+        ).fetchall() == [
+            ("13F-HR", "2023-12-31"),
+            ("13F-HR", "2024-03-31"),
+            ("13F-HR/A", "2024-03-31"),
+        ]
+        assert compute_manager_diffs.fn(1, "2024-06-11", conn) == 1
+        conn.commit()
+        assert daily_rows(conn, "2024-06-11") == CORRECTED_Q1_DELTAS
+        assert daily_rows(conn, "2024-05-16") == ORIGINAL_Q1_DELTAS
+        before = datetime(2024, 6, 10, 20, 59, 59, tzinfo=UTC)
+        at = datetime(2024, 6, 10, 21, 0, 0, tzinfo=UTC)
+        assert diff_holdings(1, conn, as_of=before).deltas == ORIGINAL_Q1_DELTAS
+        assert diff_holdings(1, conn, as_of=at).deltas == CORRECTED_Q1_DELTAS
+
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.delenv("DB_URL", raising=False)
+    runs = [daily_diff_flow.fn(date="2024-06-11") for _ in range(2)]
+
+    assert [run.outputs["managers_skipped"] for run in runs] == [0, 0]
+    assert [run.outputs["total_changes"] for run in runs] == [1, 1]
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert daily_rows(conn, "2024-06-11") == CORRECTED_Q1_DELTAS
+        history = conn.execute("""SELECT ah.payload_json FROM alert_history ah
+               JOIN alert_rules ar ON ar.rule_id = ah.rule_id
+               WHERE ar.name = 'Corrected buy'""").fetchall()
+    assert len(history) == 1
+    assert '"value_curr":3000.0' in history[0][0]
+    assert '"value_prev":1000.0' in history[0][0]
 
 
 def _dispatch_inventory_errors(event_types=None, overrides=None, inventory_override=None):

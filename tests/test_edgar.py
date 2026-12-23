@@ -69,7 +69,48 @@ async def test_list_new_filings_filters_13f(monkeypatch):
     monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
     filings = await edgar.list_new_filings("1234", "2024-01-01")
 
-    assert filings == [{"accession": "0001-01", "cik": "1234", "filed": "2024-02-01"}]
+    assert filings == [
+        {"accession": "0001-01", "cik": "1234", "filed": "2024-02-01", "form": "13F-HR"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_new_filings_includes_amendments_with_report_period(monkeypatch):
+    payload = {
+        "filings": {
+            "recent": {
+                "form": ["13F-HR/A", "10-K", "13F-HR"],
+                "filingDate": ["2024-06-10", "2024-03-01", "2024-05-15"],
+                "accessionNumber": ["0003-03", "0002-02", "0001-01"],
+                # Shorter than the other columns: the last filing has no period.
+                "reportDate": ["2024-03-31", ""],
+            }
+        }
+    }
+
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, *a, **k):
+            return httpx.Response(200, request=httpx.Request("GET", "x"), json=payload)
+
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
+    filings = await edgar.list_new_filings("1234", "2024-01-01")
+
+    assert filings == [
+        {
+            "accession": "0003-03",
+            "cik": "1234",
+            "filed": "2024-06-10",
+            "form": "13F-HR/A",
+            "period_end": "2024-03-31",
+        },
+        {"accession": "0001-01", "cik": "1234", "filed": "2024-05-15", "form": "13F-HR"},
+    ]
 
 
 @pytest.mark.asyncio

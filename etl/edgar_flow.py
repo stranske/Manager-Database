@@ -177,7 +177,12 @@ def _ensure_legacy_tables(conn: Any) -> None:
 
 
 def _upsert_filing_legacy(
-    conn: Any, manager_id: int | None, filing_type: str, filed_date: str | None, raw_key: str
+    conn: Any,
+    manager_id: int | None,
+    filing_type: str,
+    filed_date: str | None,
+    raw_key: str,
+    period_end: str | None = None,
 ) -> int:
     if manager_id is None:
         return 0
@@ -187,6 +192,7 @@ def _upsert_filing_legacy(
         values: dict[str, Any] = {
             "manager_id": manager_id,
             "type": filing_type,
+            "period_end": period_end,
             "filed_date": filed_date,
             "source": "edgar",
             "raw_key": raw_key,
@@ -197,9 +203,17 @@ def _upsert_filing_legacy(
         if not insert_columns or "raw_key" not in insert_columns:
             return 0
         update_columns = [column for column in insert_columns if column != "raw_key"]
+        # A rerun without a known period must not erase a stored report period.
         conflict_action = (
             "DO UPDATE SET "
-            + ", ".join(f"{column} = excluded.{column}" for column in update_columns)
+            + ", ".join(
+                (
+                    f"{column} = COALESCE(excluded.{column}, filings.{column})"
+                    if column == "period_end"
+                    else f"{column} = excluded.{column}"
+                )
+                for column in update_columns
+            )
             if update_columns
             else "DO NOTHING"
         )
@@ -219,20 +233,29 @@ def _upsert_filing_legacy(
         ).fetchone()
         return int(existing[0]) if existing and existing[0] is not None else 0
     columns = get_table_columns(conn, "filings")
+    has_period = "period_end" in columns
     storage_columns = ", storage_key" if "storage_key" in columns else ""
     storage_values = ", %s" if "storage_key" in columns else ""
     storage_update = ", storage_key = EXCLUDED.storage_key" if "storage_key" in columns else ""
+    period_columns = ", period_end" if has_period else ""
+    period_values = ", %s" if has_period else ""
+    period_update = (
+        ", period_end = COALESCE(EXCLUDED.period_end, filings.period_end)" if has_period else ""
+    )
     params: tuple[Any, ...] = (manager_id, filing_type, filed_date, "edgar", raw_key, payload)
     if "storage_key" in columns:
         params = (*params, raw_key)
+    if has_period:
+        params = (*params, period_end)
     row = conn.execute(
         "INSERT INTO filings(manager_id, type, filed_date, source, raw_key, parsed_payload"
-        f"{storage_columns}) VALUES (%s, %s, %s, %s, %s, %s::jsonb{storage_values}) "
+        f"{storage_columns}{period_columns}) "
+        f"VALUES (%s, %s, %s, %s, %s, %s::jsonb{storage_values}{period_values}) "
         "ON CONFLICT (raw_key) WHERE raw_key IS NOT NULL DO UPDATE SET "
         "manager_id = EXCLUDED.manager_id, "
         "type = EXCLUDED.type, "
         "filed_date = EXCLUDED.filed_date, "
-        f"parsed_payload = EXCLUDED.parsed_payload{storage_update} "
+        f"parsed_payload = EXCLUDED.parsed_payload{storage_update}{period_update} "
         "RETURNING filing_id",
         params,
     ).fetchone()
@@ -446,12 +469,14 @@ async def fetch_and_store(cik: str, since: str):
                 )
 
             parsed_rows = await ADAPTER.parse(raw)
+            filing_type = str(filing.get("form") or "13F-HR")
             filing_id = _upsert_filing_legacy(
                 conn,
                 manager_id=manager_id,
-                filing_type=str(filing.get("form") or "13F-HR"),
+                filing_type=filing_type,
                 filed_date=filing.get("filed"),
                 raw_key=raw_key,
+                period_end=filing.get("period_end") or None,
             )
             _replace_holdings_for_filing(
                 conn,
@@ -471,7 +496,7 @@ async def fetch_and_store(cik: str, since: str):
                 build_new_filing_event(
                     filing_id=filing_id if filing_id > 0 else None,
                     manager_id=manager_id,
-                    filing_type=str(filing.get("form") or "13F-HR"),
+                    filing_type=filing_type,
                     filed_date=filing.get("filed"),
                     payload={"accession": accession, "source": "edgar"},
                 ),

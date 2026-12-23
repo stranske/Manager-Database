@@ -389,6 +389,53 @@ def test_fetch_latest_sets_ignores_missing_period_end_when_period_column_exists(
     ]
 
 
+def test_mixed_legacy_null_period_filings_yield_no_third_period():
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, "
+        "period_end TEXT, filed_date TEXT, source TEXT, raw_key TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, filing_id INTEGER, "
+        "cusip TEXT, name_of_issuer TEXT, shares INTEGER, value_usd REAL)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'TestFund', '0000000000')")
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            # Legacy nightly rows written without a period, one filed after every
+            # real period and one filed on a date equal to a real period end.
+            (301, 1, "13F-HR", None, "2024-08-14", "edgar"),
+            (302, 1, "13F-HR", None, "2024-03-31", "edgar"),
+            (102, 1, "13F-HR", "2024-03-31", "2024-05-15", "edgar"),
+            (201, 1, "13F-HR", "2023-12-31", "2024-02-14", "edgar"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+        "VALUES (?, ?, ?, ?, ?)",
+        [
+            (301, "ZZZ", "Legacy", 1, 10),
+            (302, "YYY", "Legacy", 2, 20),
+            (102, "AAA", "CorpA", 130, 1300),
+            (201, "AAA", "CorpA", 90, 900),
+        ],
+    )
+
+    selected = diff_holdings_module._select_authoritative_filings(1, conn)
+    rows = diff_holdings(1, conn).deltas
+    conn.close()
+
+    assert selected == [("2024-03-31", 102), ("2023-12-31", 201)]
+    assert [row["cusip"] for row in rows] == ["AAA"]
+
+
 def test_fetch_latest_sets_ignores_filings_without_holdings():
     conn = _setup_canonical_db()
     conn.execute(

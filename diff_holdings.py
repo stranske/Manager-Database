@@ -37,6 +37,10 @@ def _select_authoritative_filings(
     Raw EDGAR rows remain queryable in ``filings``/``holdings``. This selector is
     the reconciliation boundary for downstream diffs: per manager-period, use the
     latest amendment when present, otherwise the latest original filing.
+
+    ``filed_date`` stands in for the period only on schemas without a
+    ``period_end`` column. Where the column exists, legacy NULL-period rows are
+    skipped so a filing date can never form an extra period.
     """
     ph = _placeholder(conn)
     filing_columns = get_table_columns(conn, "filings")
