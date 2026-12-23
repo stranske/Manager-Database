@@ -236,6 +236,62 @@ def test_load_schema_ddl_omits_internal_api_usage_table(sqlite_conn: sqlite3.Con
     assert "CREATE TABLE IF NOT EXISTS api_usage" not in chain._schema_ddl
 
 
+def test_scoped_run_returns_only_selected_manager_rows():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT)")
+    conn.execute(
+        "CREATE TABLE filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, filed_date TEXT, url TEXT)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Elliott', '0001')")
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (2, 'Other', '0002')")
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (10, 1, '13F-HR', '2026-03-01', 'u1')"
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (11, 2, '13F-HR', '2026-03-01', 'u2')"
+    )
+    llm = FakeLLM(
+        '{"sql": "SELECT manager_id, name FROM managers ORDER BY manager_id", "columns": ["manager_id", "name"]}'
+    )
+    chain = NLQueryChain(llm=llm, db_conn=conn)
+
+    payload = chain.run("List managers", context={"manager_ids": [1]})
+
+    manager_ids = {row["manager_id"] for row in payload["results"]}
+    assert manager_ids == {1}
+    assert "Other" not in payload["answer"]
+    conn.close()
+
+
+def test_scoped_aggregate_counts_only_selected_manager_filings():
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT)")
+    conn.execute(
+        "CREATE TABLE filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, filed_date TEXT, url TEXT)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Elliott', '0001')")
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (2, 'Other', '0002')")
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (10, 1, '13F-HR', '2026-03-01', 'u1')"
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (11, 2, '13F-HR', '2026-03-01', 'u2')"
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (12, 2, '13F-HR', '2026-03-02', 'u3')"
+    )
+    llm = FakeLLM(
+        '{"sql": "SELECT COUNT(*) AS filing_count FROM filings", "columns": ["filing_count"]}'
+    )
+    chain = NLQueryChain(llm=llm, db_conn=conn)
+
+    payload = chain.run("How many filings?", context={"manager_ids": [1]})
+
+    assert payload["results"][0]["filing_count"] == 1
+    assert "2" not in payload["answer"]
+    conn.close()
+
+
 def test_prompt_includes_context_filters(sqlite_conn: sqlite3.Connection):
     llm = FakeLLM(
         '{"sql": "SELECT manager_id, name FROM managers ORDER BY manager_id", "columns": ["manager_id", "name"]}'
