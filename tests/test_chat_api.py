@@ -1206,3 +1206,103 @@ def test_weekly_review_resolve_unique_manager_aliases_and_keep_explicit_chat_sel
     seen.clear()
     assert ask({"manager_name": "Alpha"})["answer"] == "scoped answer"
     assert seen[0]["manager_ids"] == [1]
+
+
+def _build_nl_query_manager_db(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, aliases TEXT, cik TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, filed_date TEXT, url TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO managers(manager_id, name, aliases, cik) VALUES (?, ?, ?, ?)",
+        [
+            (1, "Elliott", '["Elliott Management"]', "0001"),
+            (2, "Other Capital", "[]", "0002"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (?, ?, ?, ?, ?)",
+        [
+            (10, 1, "13F-HR", "2026-03-01", "https://example.com/1"),
+            (11, 2, "13F-HR", "2026-03-01", "https://example.com/2"),
+            (12, 2, "13F-HR", "2026-03-02", "https://example.com/3"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_chat_api_nl_query_scopes_manager_selection_and_filings_aggregates(tmp_path, monkeypatch):
+    from tests.test_nl_query_chain import FakeLLM
+
+    db_path = tmp_path / "nl_query_scope.db"
+    _build_nl_query_manager_db(db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.delenv("CHAT_CHAIN_FALLBACK_MODE", raising=False)
+    monkeypatch.delenv("LLM_ZONE", raising=False)
+
+    count_llm = FakeLLM(
+        '{"sql": "SELECT COUNT(*) AS filing_count FROM filings", "columns": ["filing_count"]}'
+    )
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(client=count_llm, provider_label="openai/test"),
+    )
+
+    scoped = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "chain": "nl_query",
+                "question": "How many filings?",
+                "context": {"manager_name": "Elliott Management"},
+            },
+        )
+    )
+    assert scoped.status_code == 200
+    scoped_body = scoped.json()
+    assert scoped_body["chain_used"] == "nl_query"
+    assert "1 row" in scoped_body["answer"].lower() or "filing_count" in scoped_body["answer"]
+    assert "| 1 |" in scoped_body["answer"] or " 1 " in scoped_body["answer"]
+
+    unresolved = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "chain": "nl_query",
+                "question": "How many filings?",
+                "context": {"manager_name": "Nobody Capital"},
+            },
+        )
+    )
+    assert unresolved.status_code == 200
+    unresolved_body = unresolved.json()
+    assert "unavailable" in unresolved_body["answer"].lower()
+    assert unresolved_body["sources"] == []
+
+    list_llm = FakeLLM(
+        '{"sql": "SELECT manager_id, name FROM managers ORDER BY manager_id",'
+        ' "columns": ["manager_id", "name"]}'
+    )
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(client=list_llm, provider_label="openai/test"),
+    )
+    unfiltered = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={"chain": "nl_query", "question": "List all managers"},
+        )
+    )
+    assert unfiltered.status_code == 200
+    unfiltered_body = unfiltered.json()
+    assert "Elliott" in unfiltered_body["answer"]
+    assert "Other Capital" in unfiltered_body["answer"]

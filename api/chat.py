@@ -1009,7 +1009,9 @@ async def _run_chain(
     finally:
         conn.close()
 
-    if chain_name == "rag_search" and normalized_context.get("manager_selection_unresolved"):
+    if chain_name in ("rag_search", "nl_query") and normalized_context.get(
+        "manager_selection_unresolved"
+    ):
         return (
             "Manager selection is unavailable: the selected manager name is unresolved or ambiguous.",
             [],

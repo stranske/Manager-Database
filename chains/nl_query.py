@@ -46,6 +46,24 @@ Database schema:
 """
 
 MAX_RESULT_ROWS = 100
+# Application tables that expose a direct ``manager_id`` column for analyst scoping.
+_MANAGER_ID_TABLES = frozenset(
+    {
+        "activism_campaigns",
+        "activism_events",
+        "activism_filings",
+        "contrarian_signals",
+        "conviction_scores",
+        "daily_diffs",
+        "document_managers",
+        "documents",
+        "filings",
+        "manager_attribution",
+        "managers",
+        "news_items",
+    }
+)
+_MANAGER_SCOPE_UNSUPPORTED_TABLES = frozenset({"manager_similarity"})
 _SQLITE_UNSUPPORTED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bilike\b", re.I), "ILIKE is PostgreSQL-only; use LIKE for SQLite"),
     (re.compile(r"\bdate_trunc\s*\(", re.I), "date_trunc() is PostgreSQL-only"),
@@ -133,6 +151,34 @@ _SUPPORTED_CAST_TYPES = frozenset(
         exp.DataType.Type.VARCHAR,
     }
 )
+
+
+def _normalize_manager_ids(raw_manager_ids: Any) -> list[int]:
+    if raw_manager_ids is None:
+        return []
+    values = (
+        raw_manager_ids if isinstance(raw_manager_ids, (list, tuple, set)) else [raw_manager_ids]
+    )
+    normalized: list[int] = []
+    for value in values:
+        try:
+            manager_id = int(value)
+        except (TypeError, ValueError):
+            continue
+        if manager_id not in normalized:
+            normalized.append(manager_id)
+    return normalized
+
+
+def _manager_id_in_predicate(table_ref: str, manager_ids: list[int]) -> exp.Expression:
+    column = exp.Column(
+        this=exp.to_identifier("manager_id"),
+        table=exp.to_identifier(table_ref),
+    )
+    literals = [exp.Literal.number(manager_id) for manager_id in manager_ids]
+    if len(literals) == 1:
+        return exp.EQ(this=column, expression=literals[0])
+    return exp.In(this=column, expressions=literals)
 
 
 def _validate_query_function(node: exp.Func, dialect: str) -> None:
@@ -324,8 +370,90 @@ class NLQueryChain:
                 return False, message
         return True, None
 
-    def _execute_query(self, sql: str) -> list[dict[str, Any]]:
+    def _scope_sql_to_managers(self, sql: str, manager_ids: list[int]) -> str:
+        """Inject manager_id filters or reject query shapes that cannot be scoped."""
+        if not manager_ids:
+            return sql
+        query = self._parse_query(sql)
+        if isinstance(query, exp.SetOperation):
+            raise ValueError("Manager scope cannot be applied to UNION queries")
+        if not isinstance(query, exp.Select):
+            raise ValueError("Manager scope cannot be applied to this query shape")
+
+        root_scope = next(iter(traverse_scope(query)), None)
+        if root_scope is None:
+            raise ValueError("Manager scope cannot be applied to this query shape")
+
+        predicates: list[exp.Expression] = []
+        seen_refs: set[str] = set()
+        has_holdings = False
+        has_filings = False
+        for alias_name, (_node, source) in root_scope.selected_sources.items():
+            if isinstance(source, Scope):
+                raise ValueError("Manager scope cannot be applied to derived table sources")
+            if not isinstance(source, exp.Table) or not isinstance(source.this, exp.Identifier):
+                raise ValueError("Manager scope cannot be applied to this query shape")
+            table_name = source.name.lower()
+            if table_name in _MANAGER_SCOPE_UNSUPPORTED_TABLES:
+                raise ValueError(f"Manager scope cannot restrict queries against {table_name}")
+            if table_name == "holdings":
+                has_holdings = True
+                continue
+            if table_name == "filings":
+                has_filings = True
+            if table_name not in _MANAGER_ID_TABLES:
+                raise ValueError(f"Manager scope cannot restrict queries against {table_name}")
+            table_ref = alias_name or source.name
+            if table_ref in seen_refs:
+                continue
+            seen_refs.add(table_ref)
+            predicates.append(_manager_id_in_predicate(table_ref, manager_ids))
+
+        if has_holdings and not has_filings:
+            raise ValueError(
+                "Manager scope cannot restrict holdings queries without a filings relation"
+            )
+        if not predicates:
+            raise ValueError("Manager scope cannot be applied: no manager-scoped tables in query")
+
+        combined = predicates[0]
+        for predicate in predicates[1:]:
+            combined = exp.And(this=combined, expression=predicate)
+        existing_where = query.args.get("where")
+        if existing_where is not None:
+            combined = exp.And(this=existing_where.this, expression=combined)
+        query.set("where", exp.Where(this=combined))
+        return query.sql(dialect=self._connection_dialect())
+
+    def _filter_rows_to_managers(
+        self, rows: list[dict[str, Any]], manager_ids: list[int]
+    ) -> list[dict[str, Any]]:
+        if not manager_ids or not rows:
+            return rows
+        allowed = set(manager_ids)
+        if not any("manager_id" in row for row in rows):
+            return rows
+        filtered: list[dict[str, Any]] = []
+        for row in rows:
+            if "manager_id" not in row:
+                filtered.append(row)
+                continue
+            try:
+                manager_id = int(row["manager_id"])
+            except (TypeError, ValueError):
+                continue
+            if manager_id in allowed:
+                filtered.append(row)
+        return filtered
+
+    def _execute_query(
+        self, sql: str, context: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         """Execute a validated SQL query and return rows as dictionaries."""
+        manager_ids = _normalize_manager_ids(context.get("manager_ids") if context else None)
+        if manager_ids:
+            sql = self._scope_sql_to_managers(sql, manager_ids)
+
         conn, should_close = acquire_connection(self.db)
         try:
             is_valid_dialect, dialect_error = self._validate_sql_for_connection(sql, conn)
@@ -338,7 +466,8 @@ class NLQueryChain:
                 description = cursor.description or []
                 columns = [column[0] for column in description]
                 rows = cursor.fetchall()
-                return [dict(zip(columns, row, strict=False)) for row in rows]
+                results = [dict(zip(columns, row, strict=False)) for row in rows]
+                return self._filter_rows_to_managers(results, manager_ids)
         finally:
             if should_close:
                 conn.close()
@@ -476,7 +605,7 @@ class NLQueryChain:
         is_safe, error_message = self._validate_sql(normalized_sql)
         if not is_safe:
             raise ValueError(error_message or "Unsafe SQL rejected")
-        results = self._execute_query(normalized_sql)
+        results = self._execute_query(normalized_sql, context)
         answer = self._format_results(results, question)
         return {
             "sql": normalized_sql,

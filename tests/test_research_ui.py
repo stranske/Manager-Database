@@ -177,6 +177,38 @@ def test_chat_input_triggers_api_call(monkeypatch):
     assert fake_st.session_state.messages[1]["role"] == "assistant"
 
 
+def test_run_chat_turn_surfaces_manager_selection_refusal_from_api(monkeypatch):
+    """Unresolved manager names are shown in the chat answer, not sidebar hints."""
+    research = _load_research_module()
+    fake_st = FakeStreamlit()
+    refusal = (
+        "Manager selection is unavailable: the selected manager name is unresolved or ambiguous."
+    )
+
+    def _fake_call(_question: str, _chain_mode: str, _context):
+        return {
+            "answer": refusal,
+            "chain_used": "nl_query",
+            "sources": [],
+            "sql": None,
+            "trace_url": None,
+            "latency_ms": 4,
+        }
+
+    monkeypatch.setattr(research, "st", fake_st)
+    monkeypatch.setattr(research, "_call_chat_api", _fake_call)
+    research._init_session_state()
+    research._run_chat_turn(
+        "How many filings?",
+        "Database Query",
+        {"manager_name": "Nobody Capital"},
+    )
+
+    assert refusal in fake_st.markdown_calls
+    assert fake_st.session_state.messages[-1]["content"] == refusal
+    assert fake_st.session_state.messages[-1]["chain_used"] == "nl_query"
+
+
 def test_chat_disabled_response_renders_warning_without_error(monkeypatch):
     research = _load_research_module()
     fake_st = FakeStreamlit(chat_inputs=["Can I use Research?"])
