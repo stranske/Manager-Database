@@ -35,7 +35,7 @@ apprise==1.12.0
     # via prefect
 asgi-lifespan==2.1.0
     # via prefect
-ast-serialize==0.12.1
+ast-serialize==0.13.1
     # via mypy
 asyncpg==0.31.0
     # via prefect
@@ -274,7 +274,7 @@ langsmith==0.10.10
     # via
     #   manager-database (pyproject.toml)
     #   langchain-core
-librt==0.16.0 ; platform_python_implementation != 'PyPy'
+librt==0.17.0 ; platform_python_implementation != 'PyPy'
     # via mypy
 lxml==6.2.1
     # via edgartools
@@ -290,11 +290,12 @@ markupsafe==3.0.3
     #   mako
 mdurl==0.1.2
     # via markdown-it-py
-mypy==2.4.1
+mypy==2.5.0
     # via manager-database (pyproject.toml)
-mypy-extensions==1.1.0
+mypy-extensions==1.2.0
     # via
     #   black
+    #   librt
     #   mypy
 narwhals==2.24.0
     # via altair
@@ -532,7 +533,7 @@ ruamel-yaml==0.19.1
     # via prefect
 ruamel-yaml-clib==0.2.15 ; platform_python_implementation == 'CPython'
     # via prefect
-ruff==0.17.7
+ruff==0.17.8
     # via manager-database (pyproject.toml)
 s3transfer==0.19.2
     # via boto3
@@ -608,6 +609,7 @@ types-pyyaml==6.0.12.20260724
 typing-extensions==4.16.0
     # via
     #   alembic
+    #   altair
     #   anthropic
     #   beautifulsoup4
     #   fastapi
