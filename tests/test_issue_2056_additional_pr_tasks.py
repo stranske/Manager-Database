@@ -126,6 +126,15 @@ def test_additional_pr_task_acceptance_pytest_edgar_flow_sqlite_and_postgres():
 
 def test_additional_pr_task_acceptance_pytest_daily_diff_alert_once():
     """Mirror: python -m pytest -q tests/test_daily_diff.py (amendment knowledge replay)."""
+    assert callable(getattr(daily_diff_tests, ISSUE_2056_DAILY_DIFF_AMENDMENT_TEST))
+    _run_issue_2056_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_daily_diff.py::{ISSUE_2056_DAILY_DIFF_AMENDMENT_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )
     _run_issue_2056_acceptance_pytest(
         [
             "-q",
