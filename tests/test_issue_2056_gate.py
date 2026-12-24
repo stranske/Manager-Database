@@ -29,6 +29,13 @@ ISSUE_2056_IGNORE_MISSING_PERIOD_TEST = (
     "test_fetch_latest_sets_ignores_missing_period_end_when_period_column_exists"
 )
 ISSUE_2056_MIXED_LEGACY_PERIOD_TEST = "test_mixed_legacy_null_period_filings_yield_no_third_period"
+ISSUE_2056_FILED_DATE_PERIOD_FALLBACK_TEST = (
+    "test_select_authoritative_filings_keys_by_filed_date_without_period_end_column"
+)
+ISSUE_2056_INGEST_NULL_PERIOD_COALESCE_TESTS = (
+    "test_known_period_does_not_supersede_null_period_row_on_matching_filed_date",
+    "test_missing_period_falls_back_to_filed_date_among_null_period_rows_only",
+)
 ISSUE_2056_DELIBERATE_PERIOD_END_BREAK_TEST = (
     "test_deliberate_break_omitting_period_end_upsert_raises_no_filings"
 )

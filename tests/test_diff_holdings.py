@@ -436,6 +436,15 @@ def test_mixed_legacy_null_period_filings_yield_no_third_period():
     assert [row["cusip"] for row in rows] == ["AAA"]
 
 
+def test_select_authoritative_filings_keys_by_filed_date_without_period_end_column():
+    """Schemas without ``period_end`` still group filings by ``filed_date``."""
+    conn = _setup_canonical_db()
+    selected = diff_holdings_module._select_authoritative_filings(1, conn)
+    conn.close()
+
+    assert selected == [("2024-04-01", 101), ("2024-01-01", 102)]
+
+
 def test_fetch_latest_sets_ignores_filings_without_holdings():
     conn = _setup_canonical_db()
     conn.execute(

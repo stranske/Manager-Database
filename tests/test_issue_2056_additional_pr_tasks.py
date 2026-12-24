@@ -13,7 +13,9 @@ from tests.test_issue_2056_gate import (
     ISSUE_2056_DELIBERATE_PERIOD_END_BREAK_TEST,
     ISSUE_2056_EDGAR_AMENDMENT_POSTGRES_TEST,
     ISSUE_2056_EDGAR_AMENDMENT_SQLITE_TEST,
+    ISSUE_2056_FILED_DATE_PERIOD_FALLBACK_TEST,
     ISSUE_2056_IGNORE_MISSING_PERIOD_TEST,
+    ISSUE_2056_INGEST_NULL_PERIOD_COALESCE_TESTS,
     ISSUE_2056_LIST_NEW_FILINGS_AMENDMENT_TEST,
     ISSUE_2056_MIXED_LEGACY_PERIOD_TEST,
     ISSUE_2056_PERIOD_END_PLUGIN,
@@ -27,6 +29,14 @@ def test_additional_pr_task_edgar_default_form_types_and_list_new_filings_metada
     assert "period_end" in source
     assert "reportDate" in source
     assert callable(getattr(edgar_tests, ISSUE_2056_LIST_NEW_FILINGS_AMENDMENT_TEST))
+    _run_issue_2056_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_edgar.py::{ISSUE_2056_LIST_NEW_FILINGS_AMENDMENT_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )
 
 
 def test_additional_pr_task_edgar_flow_upsert_period_end():
@@ -36,6 +46,14 @@ def test_additional_pr_task_edgar_flow_upsert_period_end():
     assert "period_end" in upsert_source
     fetch_source = inspect.getsource(edgar_flow_module.fetch_and_store.fn)
     assert "period_end" in fetch_source
+    _run_issue_2056_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_edgar_flow.py::{ISSUE_2056_EDGAR_AMENDMENT_SQLITE_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )
 
 
 def test_additional_pr_task_diff_holdings_null_period_skip():
@@ -44,6 +62,12 @@ def test_additional_pr_task_diff_holdings_null_period_skip():
     source = inspect.getsource(diff_holdings_module._select_authoritative_filings)
     assert "period_key is None" in source
     assert "filed_date" in source
+    targets = [
+        f"tests/test_diff_holdings.py::{ISSUE_2056_IGNORE_MISSING_PERIOD_TEST}",
+        f"tests/test_diff_holdings.py::{ISSUE_2056_MIXED_LEGACY_PERIOD_TEST}",
+        f"tests/test_diff_holdings.py::{ISSUE_2056_FILED_DATE_PERIOD_FALLBACK_TEST}",
+    ]
+    _run_issue_2056_acceptance_pytest(["-q", *targets, "-m", "not slow"])
 
 
 def test_additional_pr_task_ingest_flow_coalesce_alignment():
@@ -51,6 +75,11 @@ def test_additional_pr_task_ingest_flow_coalesce_alignment():
 
     source = inspect.getsource(ingest_flow_module._supersede_prior_period_holdings)
     assert "CASE WHEN period_end IS NULL THEN filed_date END" in source
+    ingest_targets = [
+        f"tests/test_ingest_flow.py::{name}"
+        for name in ISSUE_2056_INGEST_NULL_PERIOD_COALESCE_TESTS
+    ]
+    _run_issue_2056_acceptance_pytest(["-q", *ingest_targets, "-m", "not slow"])
 
 
 def test_additional_pr_task_edgar_flow_regression_submissions():
