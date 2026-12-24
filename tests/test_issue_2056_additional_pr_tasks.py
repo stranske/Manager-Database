@@ -6,7 +6,6 @@ import inspect
 
 from adapters import edgar as edgar_adapter
 from tests import test_daily_diff as daily_diff_tests
-from tests import test_diff_holdings as diff_holdings_tests
 from tests import test_edgar as edgar_tests
 from tests import test_edgar_flow as edgar_flow_tests
 from tests.test_issue_2056_gate import (
