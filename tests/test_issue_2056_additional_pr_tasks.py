@@ -11,7 +11,6 @@ from tests import test_edgar_flow as edgar_flow_tests
 from tests.test_issue_2056_gate import (
     ISSUE_2056_DAILY_DIFF_AMENDMENT_TEST,
     ISSUE_2056_DELIBERATE_PERIOD_END_BREAK_TEST,
-    ISSUE_2056_EDGAR_AMENDMENT_POSTGRES_TEST,
     ISSUE_2056_EDGAR_AMENDMENT_SQLITE_TEST,
     ISSUE_2056_FILED_DATE_PERIOD_FALLBACK_TEST,
     ISSUE_2056_IGNORE_MISSING_PERIOD_TEST,
@@ -106,11 +105,11 @@ def test_additional_pr_task_daily_diff_amendment_knowledge():
 
 
 def test_additional_pr_task_acceptance_pytest_edgar_flow_sqlite_and_postgres():
+    """Mirror: python -m pytest -q tests/test_edgar_flow.py (amendment round-trip tests)."""
     _run_issue_2056_acceptance_pytest(
         [
             "-q",
-            f"tests/test_edgar_flow.py::{ISSUE_2056_EDGAR_AMENDMENT_SQLITE_TEST}",
-            f"tests/test_edgar_flow.py::{ISSUE_2056_EDGAR_AMENDMENT_POSTGRES_TEST}",
+            "tests/test_edgar_flow.py",
             "-m",
             "not slow",
         ]
@@ -118,10 +117,11 @@ def test_additional_pr_task_acceptance_pytest_edgar_flow_sqlite_and_postgres():
 
 
 def test_additional_pr_task_acceptance_pytest_daily_diff_alert_once():
+    """Mirror: python -m pytest -q tests/test_daily_diff.py (amendment knowledge replay)."""
     _run_issue_2056_acceptance_pytest(
         [
             "-q",
-            f"tests/test_daily_diff.py::{ISSUE_2056_DAILY_DIFF_AMENDMENT_TEST}",
+            "tests/test_daily_diff.py",
             "-m",
             "not slow",
         ]

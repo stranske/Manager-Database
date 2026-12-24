@@ -106,8 +106,7 @@ def test_issue_2056_acceptance_pytest_edgar_flow_amendment_round_trip():
     _run_issue_2056_acceptance_pytest(
         [
             "-q",
-            f"tests/test_edgar_flow.py::{ISSUE_2056_EDGAR_AMENDMENT_SQLITE_TEST}",
-            f"tests/test_edgar_flow.py::{ISSUE_2056_EDGAR_AMENDMENT_POSTGRES_TEST}",
+            "tests/test_edgar_flow.py",
             "-m",
             "not slow",
         ]
@@ -119,7 +118,7 @@ def test_issue_2056_acceptance_pytest_daily_diff_amendment_knowledge():
     _run_issue_2056_acceptance_pytest(
         [
             "-q",
-            f"tests/test_daily_diff.py::{ISSUE_2056_DAILY_DIFF_AMENDMENT_TEST}",
+            "tests/test_daily_diff.py",
             "-m",
             "not slow",
         ]
