@@ -7,10 +7,10 @@ import etl.edgar_flow as edgar_flow
 _real_get_table_columns = edgar_flow.get_table_columns
 
 
-def _filings_table_without_period_end(conn, table_name: str) -> list[str]:
+def _filings_table_without_period_end(conn, table_name: str) -> set[str]:
     columns = _real_get_table_columns(conn, table_name)
     if table_name == "filings":
-        return [column for column in columns if column != "period_end"]
+        return {column for column in columns if column != "period_end"}
     return columns
 
 
