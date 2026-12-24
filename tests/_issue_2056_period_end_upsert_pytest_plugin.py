@@ -4,26 +4,15 @@ from __future__ import annotations
 
 import etl.edgar_flow as edgar_flow
 
-_real_upsert = edgar_flow._upsert_filing_legacy
+_real_get_table_columns = edgar_flow.get_table_columns
 
 
-def _upsert_without_period_end(
-    conn,
-    manager_id,
-    filing_type,
-    filed_date,
-    raw_key,
-    period_end=None,
-):
-    return _real_upsert(
-        conn,
-        manager_id,
-        filing_type,
-        filed_date,
-        raw_key,
-        period_end=None,
-    )
+def _filings_table_without_period_end(conn, table_name: str) -> list[str]:
+    columns = _real_get_table_columns(conn, table_name)
+    if table_name == "filings":
+        return [column for column in columns if column != "period_end"]
+    return columns
 
 
 def pytest_configure(config):
-    edgar_flow._upsert_filing_legacy = _upsert_without_period_end
+    edgar_flow.get_table_columns = _filings_table_without_period_end

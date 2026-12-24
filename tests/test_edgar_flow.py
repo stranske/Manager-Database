@@ -950,19 +950,15 @@ async def test_deliberate_break_omitting_period_end_upsert_raises_no_filings(mon
     """Scheduled-path symptom when nightly upsert drops report periods (#2056)."""
     from diff_holdings import diff_holdings
 
-    real_upsert = flow._upsert_filing_legacy
+    real_get_columns = flow.get_table_columns
 
-    def upsert_without_period(conn, manager_id, filing_type, filed_date, raw_key, period_end=None):
-        return real_upsert(
-            conn,
-            manager_id,
-            filing_type,
-            filed_date,
-            raw_key,
-            period_end=None,
-        )
+    def filings_columns_without_period_end(conn, table_name: str):
+        columns = real_get_columns(conn, table_name)
+        if table_name == "filings":
+            return [column for column in columns if column != "period_end"]
+        return columns
 
-    monkeypatch.setattr(flow, "_upsert_filing_legacy", upsert_without_period)
+    monkeypatch.setattr(flow, "get_table_columns", filings_columns_without_period_end)
     db_path = tmp_path / "edgar_amendment_break.db"
     create_bitemporal_edgar_sqlite(db_path)
     await ingest_edgar_submissions(monkeypatch, tmp_path, str(db_path), AMENDMENT_TIMELINE)
