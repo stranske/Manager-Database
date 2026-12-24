@@ -316,7 +316,7 @@ async def test_scheduled_edgar_alert_transaction(
     monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: None)
     observed_filings = []
 
-    async def dispatch(db_conn, event):
+    async def dispatch(db_conn, event, **kwargs):
         assert db_conn is conn
         assert not conn.autocommit
         with psycopg_module.connect(pg_url, autocommit=True) as reader:
@@ -329,7 +329,7 @@ async def test_scheduled_edgar_alert_transaction(
             )
         observed_filings.append(event.payload["filing_id"])
         ids = await fire_alerts_for_event(
-            db_conn, event, channels={"streamlit": MockStreamlitChannel()}
+            db_conn, event, channels={"streamlit": MockStreamlitChannel()}, **kwargs
         )
         assert ids
         assert db_conn.execute(
@@ -396,12 +396,12 @@ async def test_fetch_and_store_rollback_boundary_calls_quietly_only_on_exception
     monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: None)
     observed_filings: list[int] = []
 
-    async def dispatch(db_conn, event):
+    async def dispatch(db_conn, event, **kwargs):
         assert db_conn is conn
         assert not conn.autocommit
         observed_filings.append(event.payload["filing_id"])
         ids = await fire_alerts_for_event(
-            db_conn, event, channels={"streamlit": MockStreamlitChannel()}
+            db_conn, event, channels={"streamlit": MockStreamlitChannel()}, **kwargs
         )
         assert ids
         # Uncommitted marker write: must disappear on exception rollback only.
@@ -499,6 +499,8 @@ async def test_external_delivery_commit_failure_retry(
 
     class Adapter:
         async def list_new_filings(self, cik, since):
+            if since >= "2026-04-15":
+                return []
             return [{"accession": accession, "filed": "2026-04-15", "form": "13F-HR"}]
 
         async def download(self, filing):
@@ -518,24 +520,25 @@ async def test_external_delivery_commit_failure_retry(
                     "SELECT COUNT(*) FROM filings WHERE filing_id = %s",
                     (alert.event.payload["filing_id"],),
                 ).fetchone() == (1,)
-                assert (
-                    reader.execute(
-                        """SELECT COUNT(*) FROM alert_delivery_attempts a
+                attempt_count = reader.execute(
+                    """SELECT COUNT(*) FROM alert_delivery_attempts a
                     JOIN alert_history h USING (alert_id)
                     WHERE h.payload_json->>'accession' = %s AND a.channel = %s""",
-                        (accession, self.channel_name),
-                    ).fetchone()
-                    == (1,)
-                )
+                    (accession, self.channel_name),
+                ).fetchone()
+                assert attempt_count == (1,)
             deliveries.append(self.channel_name)
             if not injected:
                 injected = True
                 fail_next_commit = True
             return DeliveryResult(success=True, channel=self.channel_name)
 
-    async def dispatch(conn, event):
+    async def dispatch(conn, event, **kwargs):
         return await fire_alerts_for_event(
-            conn, event, channels={name: ExternalChannel(name) for name in ["email", "slack"]}
+            conn,
+            event,
+            channels={name: ExternalChannel(name) for name in ["email", "slack"]},
+            **kwargs,
         )
 
     monkeypatch.setattr(flow, "connect_db", connect)
@@ -547,7 +550,7 @@ async def test_external_delivery_commit_failure_retry(
             await flow.fetch_and_store.fn("0001791786", "2026-01-01")
         assert connections[0].closed
         assert deliveries == ["email"]
-        await flow.fetch_and_store.fn("0001791786", "2026-01-01")
+        await flow.fetch_and_store.fn("0001791786", "2026-04-15")
         assert connections[1].closed
         assert deliveries == ["email", "slack"]
         with psycopg_module.connect(pg_url, autocommit=True) as reader:
@@ -556,6 +559,11 @@ async def test_external_delivery_commit_failure_retry(
                 (accession,),
             ).fetchall()
             assert rows == [(["email", "slack"] if commit_reached_server else ["slack"],)]
+            assert reader.execute(
+                "SELECT finished FROM edgar_filing_alert_intents WHERE event_json::jsonb"
+                "->'payload'->>'accession' = %s",
+                (accession,),
+            ).fetchone() == (True,)
     finally:
         pg_conn.conn.execute(
             "UPDATE alert_rules SET channels = %s WHERE rule_id = %s",

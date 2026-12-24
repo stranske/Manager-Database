@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from prefect import flow, task
@@ -21,7 +22,10 @@ from adapters.base import (
     get_table_columns,
 )
 from adapters.openfigi import resolve_holding_identifiers
+from alerts.db import deserialize_json_object, serialize_json
+from alerts.engine import AlertEngine
 from alerts.integration import build_new_filing_event, fire_alerts_for_event
+from alerts.models import AlertEvent
 from etl.logging_setup import configure_logging, log_outcome
 from services.manager_deletion import (
     acquire_manager_ingestion_lock,
@@ -55,6 +59,7 @@ S3 = ingest_module.S3
 BUCKET = ingest_module.BUCKET
 DB_PATH = os.getenv("DB_PATH", DEFAULT_SQLITE_DB_PATH)
 ADAPTER = get_adapter("edgar")
+EDGAR_ALERT_LOOKBACK = timedelta(days=7)
 
 configure_logging("edgar_flow")
 logger = logging.getLogger(__name__)
@@ -139,6 +144,16 @@ def _ensure_legacy_tables(conn: Any) -> None:
                 resolution_source TEXT,
                 FOREIGN KEY(filing_id) REFERENCES filings(filing_id)
             )""")
+        if "filing_id" in filing_columns:
+            conn.execute("""CREATE TABLE IF NOT EXISTS edgar_filing_alert_intents (
+                filing_id INTEGER PRIMARY KEY REFERENCES filings(filing_id) ON DELETE CASCADE,
+                observed_at TEXT NOT NULL,
+                event_json TEXT NOT NULL,
+                observed_channels TEXT NOT NULL,
+                finished BOOLEAN NOT NULL DEFAULT FALSE
+            )""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS idx_edgar_filing_alert_intents_pending
+                ON edgar_filing_alert_intents (observed_at) WHERE NOT finished""")
         return
     conn.execute("""CREATE TABLE IF NOT EXISTS filings (
             filing_id bigserial PRIMARY KEY,
@@ -400,16 +415,60 @@ def _latest_filed_date_for_cik(cik: str) -> str | None:
         conn.close()
 
 
+def _stage_edgar_alert(conn: Any, engine: AlertEngine, filing_id: int, event: AlertEvent):
+    observed_channels = {
+        str(alert.rule.rule_id): alert.channels for alert in engine.evaluate(event)
+    }
+    ph = get_placeholder(conn)
+    inserted = conn.execute(
+        "INSERT INTO edgar_filing_alert_intents "
+        "(filing_id, observed_at, event_json, observed_channels) "
+        f"VALUES ({ph}, {ph}, {ph}, {ph}) ON CONFLICT (filing_id) DO NOTHING RETURNING filing_id",
+        (
+            filing_id,
+            event.occurred_at.isoformat(),
+            event.model_dump_json(),
+            serialize_json(observed_channels),
+        ),
+    ).fetchone()
+    return observed_channels if inserted else None
+
+
+def _next_pending_edgar_alert(conn: Any, manager_id: int):
+    ph = get_placeholder(conn)
+    cutoff = (datetime.now(UTC) - EDGAR_ALERT_LOOKBACK).isoformat()
+    return conn.execute(
+        "SELECT intent.filing_id, intent.event_json, intent.observed_channels "
+        "FROM edgar_filing_alert_intents intent JOIN filings f ON f.filing_id = intent.filing_id "
+        f"WHERE f.manager_id = {ph} AND NOT intent.finished AND intent.observed_at >= {ph} "
+        "ORDER BY intent.observed_at, intent.filing_id LIMIT 1",
+        (manager_id, cutoff),
+    ).fetchone()
+
+
+async def _dispatch_edgar_alert(
+    conn: Any, filing_id: int, event: AlertEvent, observed_channels: dict[str, list[str]]
+) -> None:
+    await fire_alerts_for_event(conn, event, observed_channels=observed_channels)
+    ph = get_placeholder(conn)
+    conn.execute(
+        f"UPDATE edgar_filing_alert_intents SET finished = TRUE WHERE filing_id = {ph}",
+        (filing_id,),
+    )
+    conn.commit()
+
+
 @task
 async def fetch_and_store(cik: str, since: str):
-    filings = await ADAPTER.list_new_filings(cik, since)
     conn = connect_db(DB_PATH)
     original_autocommit: bool | None = None
     manager_lock_id: int | None = None
     try:
         original_autocommit = ingest_module._enable_transactional_writes(conn)
         _ensure_legacy_tables(conn)
-        # Release compatibility-schema locks before downloads and filing work.
+        # SQLite's AlertEngine initializes its compatibility tables and commits.
+        # Do this before any filing or document write.
+        engine = AlertEngine(conn)
         conn.commit()
 
         manager_cols = get_table_columns(conn, "managers")
@@ -418,6 +477,27 @@ async def fetch_and_store(cik: str, since: str):
             logger.warning("Manager not found; skipping filings", extra={"cik": cik})
             return []
 
+        filing_columns = get_table_columns(conn, "filings")
+        if manager_id is not None and "filing_id" in filing_columns:
+            while _next_pending_edgar_alert(conn, manager_id) is not None:
+                if not acquire_manager_ingestion_lock(conn, manager_id):
+                    return []
+                manager_lock_id = manager_id
+                # A concurrent recovery may finish the intent while we wait.
+                # Reacquire for each dispatch because SQLite commits end its lock.
+                pending = _next_pending_edgar_alert(conn, manager_id)
+                if pending is not None:
+                    filing_id, event_json, observed_channels = pending
+                    await _dispatch_edgar_alert(
+                        conn,
+                        filing_id,
+                        AlertEvent.model_validate_json(event_json),
+                        deserialize_json_object(observed_channels),
+                    )
+                release_manager_ingestion_lock(conn, manager_lock_id)
+                manager_lock_id = None
+
+        filings = await ADAPTER.list_new_filings(cik, since)
         all_rows: list[dict[str, Any]] = []
         for filing in filings:
             raw = await ADAPTER.download(filing)
@@ -446,10 +526,20 @@ async def fetch_and_store(cik: str, since: str):
                 )
 
             parsed_rows = await ADAPTER.parse(raw)
+            ph = get_placeholder(conn)
+            already_stored = (
+                manager_id is not None
+                and "raw_key" in filing_columns
+                and conn.execute(
+                    f"SELECT 1 FROM filings WHERE raw_key = {ph}", (raw_key,)
+                ).fetchone()
+                is not None
+            )
+            filing_type = str(filing.get("form") or "13F-HR")
             filing_id = _upsert_filing_legacy(
                 conn,
                 manager_id=manager_id,
-                filing_type=str(filing.get("form") or "13F-HR"),
+                filing_type=filing_type,
                 filed_date=filing.get("filed"),
                 raw_key=raw_key,
             )
@@ -462,22 +552,25 @@ async def fetch_and_store(cik: str, since: str):
                 accession=accession,
                 filed_date=filing.get("filed"),
             )
-            # Filing, holdings and document durability precedes all external
-            # delivery. The dispatcher commits its outbox and channel claims
-            # before sending; a later failure must not erase those claims.
-            conn.commit()
-            await fire_alerts_for_event(
-                conn,
-                build_new_filing_event(
-                    filing_id=filing_id if filing_id > 0 else None,
-                    manager_id=manager_id,
-                    filing_type=str(filing.get("form") or "13F-HR"),
-                    filed_date=filing.get("filed"),
-                    payload={"accession": accession, "source": "edgar"},
-                ),
+            event = build_new_filing_event(
+                filing_id=filing_id if filing_id > 0 else None,
+                manager_id=manager_id,
+                filing_type=filing_type,
+                filed_date=filing.get("filed"),
+                payload={"accession": accession, "source": "edgar"},
+                occurred_at=datetime.now(UTC),
             )
-            # Persist any remaining callback writes before final cleanup.
+            observed_channels = None
+            if filing_id > 0 and not already_stored:
+                observed_channels = _stage_edgar_alert(conn, engine, filing_id, event)
+            # Domain writes and alert intent become durable together, before delivery.
             conn.commit()
+            if observed_channels is not None:
+                await _dispatch_edgar_alert(conn, filing_id, event, observed_channels)
+            elif filing_id <= 0:
+                # Some compatibility feeds have no durable filing identity.
+                await fire_alerts_for_event(conn, event)
+                conn.commit()
             if manager_lock_id is not None:
                 release_manager_ingestion_lock(conn, manager_lock_id)
                 manager_lock_id = None

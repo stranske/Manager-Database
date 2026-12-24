@@ -32,11 +32,19 @@ outcomes are committed after each attempt. If the outcome commit is rolled back,
 the earlier claim survives; if the database committed but its response was lost,
 the same claim still suppresses replay.
 
-The dispatcher owns commits on its supplied connection. EDGAR commits documents,
-filings and holdings before invoking alerts. Callback failure or cleanup cannot
-erase those filings or previously committed claims. This does not add a worker
-that recovers a crash between the filing commit and alert creation; replaying the
-filing is still required to recover that gap.
+The dispatcher owns commits on its supplied connection. EDGAR commits new
+filings, documents, holdings and filing-alert intent together before invoking
+the dispatcher. The intent retains the filing ID, the UTC observation time,
+and the rule IDs and channels eligible at observation.
+
+Each EDGAR run recovers unfinished intent for the manager over the preceding
+**seven days**, measured from the observation time, before querying for newer
+filings. Recovery rechecks the saved event against current rules and overlaps
+the currently eligible channels with the original rule/channel pairs. The
+existing delivery claims suppress sends already attempted or of unknown
+outcome. Finished and expired intents cannot be rearmed by ingesting the same
+filing again. Previously stored filings without intent are excluded from this
+recovery.
 
 ## ETL quality-failure observations
 

@@ -544,6 +544,17 @@ CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
     PRIMARY KEY (alert_id, channel)
 );
 
+CREATE TABLE IF NOT EXISTS edgar_filing_alert_intents (
+    filing_id bigint PRIMARY KEY REFERENCES filings(filing_id) ON DELETE CASCADE,
+    observed_at text NOT NULL,
+    event_json text NOT NULL,
+    observed_channels text NOT NULL,
+    finished boolean NOT NULL DEFAULT false
+);
+
+CREATE INDEX IF NOT EXISTS idx_edgar_filing_alert_intents_pending
+    ON edgar_filing_alert_intents (observed_at) WHERE NOT finished;
+
 CREATE TABLE IF NOT EXISTS chat_feedback (
     feedback_id bigserial PRIMARY KEY,
     response_id text NOT NULL,
