@@ -61,8 +61,11 @@ def _run_issue_2056_acceptance_pytest(extra_args: list[str]) -> None:
 
 def test_issue_2056_recorded_acceptance_callables_exist():
     """Stable names for operators mirroring the issue checklist."""
-    assert callable(getattr(edgar_flow_tests, ISSUE_2056_EDGAR_AMENDMENT_SQLITE_TEST))
-    assert callable(getattr(edgar_flow_tests, ISSUE_2056_EDGAR_AMENDMENT_POSTGRES_TEST))
+    for name in (
+        ISSUE_2056_EDGAR_AMENDMENT_SQLITE_TEST,
+        ISSUE_2056_EDGAR_AMENDMENT_POSTGRES_TEST,
+    ):
+        assert callable(getattr(edgar_flow_tests, name))
     assert callable(getattr(daily_diff_tests, ISSUE_2056_DAILY_DIFF_AMENDMENT_TEST))
     assert callable(getattr(diff_holdings_tests, ISSUE_2056_IGNORE_MISSING_PERIOD_TEST))
     assert callable(getattr(diff_holdings_tests, ISSUE_2056_MIXED_LEGACY_PERIOD_TEST))
