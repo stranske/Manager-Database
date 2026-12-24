@@ -94,6 +94,11 @@ def test_issue_2056_ingest_flow_aligns_null_period_coalesce():
 
     source = inspect.getsource(ingest_flow_module._supersede_prior_period_holdings)
     assert "CASE WHEN period_end IS NULL THEN filed_date END" in source
+    ingest_targets = [
+        f"tests/test_ingest_flow.py::{name}"
+        for name in ISSUE_2056_INGEST_NULL_PERIOD_COALESCE_TESTS
+    ]
+    _run_issue_2056_acceptance_pytest(["-q", *ingest_targets, "-m", "not slow"])
 
 
 def test_issue_2056_acceptance_pytest_edgar_flow_amendment_round_trip():
