@@ -520,12 +520,13 @@ async def test_external_delivery_commit_failure_retry(
                     "SELECT COUNT(*) FROM filings WHERE filing_id = %s",
                     (alert.event.payload["filing_id"],),
                 ).fetchone() == (1,)
-                assert reader.execute(
+                attempt_count = reader.execute(
                     """SELECT COUNT(*) FROM alert_delivery_attempts a
                     JOIN alert_history h USING (alert_id)
                     WHERE h.payload_json->>'accession' = %s AND a.channel = %s""",
                     (accession, self.channel_name),
-                ).fetchone() == (1,)
+                ).fetchone()
+                assert attempt_count == (1,)
             deliveries.append(self.channel_name)
             if not injected:
                 injected = True
