@@ -181,6 +181,70 @@ def _manager_id_in_predicate(table_ref: str, manager_ids: list[int]) -> exp.Expr
     return exp.In(this=column, expressions=literals)
 
 
+def _and_conjuncts(expression: exp.Expression | None) -> list[exp.Expression]:
+    if expression is None:
+        return []
+    if isinstance(expression, exp.And):
+        return _and_conjuncts(expression.this) + _and_conjuncts(expression.expression)
+    return [expression]
+
+
+def _qualified_column(node: exp.Expression) -> tuple[str, str] | None:
+    if not isinstance(node, exp.Column):
+        return None
+    table = node.table
+    if isinstance(table, str):
+        alias = table
+    elif isinstance(table, exp.Identifier):
+        alias = table.name
+    else:
+        return None
+    col_name = node.name if isinstance(node.this, exp.Identifier) else None
+    if not col_name:
+        return None
+    return alias, col_name.lower()
+
+
+def _filing_id_link_holdings_alias(
+    predicate: exp.Expression,
+    holdings_aliases: set[str],
+    filings_aliases: set[str],
+) -> str | None:
+    if not isinstance(predicate, exp.EQ):
+        return None
+    left = _qualified_column(predicate.this)
+    right = _qualified_column(predicate.expression)
+    if not left or not right:
+        return None
+    for holdings_ref, filings_ref in ((left, right), (right, left)):
+        if (
+            holdings_ref[0] in holdings_aliases
+            and holdings_ref[1] == "filing_id"
+            and filings_ref[0] in filings_aliases
+            and filings_ref[1] == "filing_id"
+        ):
+            return holdings_ref[0]
+    return None
+
+
+def _linked_holdings_aliases(
+    query: exp.Select,
+    holdings_aliases: set[str],
+    filings_aliases: set[str],
+) -> set[str]:
+    linked: set[str] = set()
+    for join in query.args.get("joins") or []:
+        if join.side:
+            continue
+        for conjunct in _and_conjuncts(join.args.get("on")):
+            holdings_alias = _filing_id_link_holdings_alias(
+                conjunct, holdings_aliases, filings_aliases
+            )
+            if holdings_alias is not None:
+                linked.add(holdings_alias)
+    return linked
+
+
 def _validate_query_function(node: exp.Func, dialect: str) -> None:
     # Qualified calls can resolve to application routines even with a built-in name.
     if isinstance(node.parent, (exp.Column, exp.Dot)):
@@ -380,14 +444,17 @@ class NLQueryChain:
         if not isinstance(query, exp.Select):
             raise ValueError("Manager scope cannot be applied to this query shape")
 
-        root_scope = next(iter(traverse_scope(query)), None)
-        if root_scope is None:
-            raise ValueError("Manager scope cannot be applied to this query shape")
+        scopes = list(traverse_scope(query))
+        if len(scopes) != 1 or scopes[0].expression is not query:
+            raise ValueError("Manager scope cannot be applied to nested queries")
+        root_scope = scopes[0]
 
         predicates: list[exp.Expression] = []
         seen_refs: set[str] = set()
         has_holdings = False
         has_filings = False
+        holdings_aliases: set[str] = set()
+        filings_aliases: set[str] = set()
         for alias_name, (_node, source) in root_scope.selected_sources.items():
             if isinstance(source, Scope):
                 raise ValueError("Manager scope cannot be applied to derived table sources")
@@ -398,9 +465,11 @@ class NLQueryChain:
                 raise ValueError(f"Manager scope cannot restrict queries against {table_name}")
             if table_name == "holdings":
                 has_holdings = True
+                holdings_aliases.add(alias_name or source.name)
                 continue
             if table_name == "filings":
                 has_filings = True
+                filings_aliases.add(alias_name or source.name)
             if table_name not in _MANAGER_ID_TABLES:
                 raise ValueError(f"Manager scope cannot restrict queries against {table_name}")
             table_ref = alias_name or source.name
@@ -413,6 +482,13 @@ class NLQueryChain:
             raise ValueError(
                 "Manager scope cannot restrict holdings queries without a filings relation"
             )
+        if has_holdings:
+            linked_holdings = _linked_holdings_aliases(query, holdings_aliases, filings_aliases)
+            if linked_holdings != holdings_aliases:
+                raise ValueError(
+                    "Manager scope cannot restrict holdings queries without a filings "
+                    "join on filing_id"
+                )
         if not predicates:
             raise ValueError("Manager scope cannot be applied: no manager-scoped tables in query")
 
