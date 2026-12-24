@@ -434,16 +434,16 @@ def _stage_edgar_alert(conn: Any, engine: AlertEngine, filing_id: int, event: Al
     return observed_channels if inserted else None
 
 
-def _pending_edgar_alerts(conn: Any, manager_id: int):
+def _next_pending_edgar_alert(conn: Any, manager_id: int):
     ph = get_placeholder(conn)
     cutoff = (datetime.now(UTC) - EDGAR_ALERT_LOOKBACK).isoformat()
     return conn.execute(
         "SELECT intent.filing_id, intent.event_json, intent.observed_channels "
         "FROM edgar_filing_alert_intents intent JOIN filings f ON f.filing_id = intent.filing_id "
         f"WHERE f.manager_id = {ph} AND NOT intent.finished AND intent.observed_at >= {ph} "
-        "ORDER BY intent.observed_at, intent.filing_id",
+        "ORDER BY intent.observed_at, intent.filing_id LIMIT 1",
         (manager_id, cutoff),
-    ).fetchall()
+    ).fetchone()
 
 
 async def _dispatch_edgar_alert(
@@ -479,12 +479,15 @@ async def fetch_and_store(cik: str, since: str):
 
         filing_columns = get_table_columns(conn, "filings")
         if manager_id is not None and "filing_id" in filing_columns:
-            pending = _pending_edgar_alerts(conn, manager_id)
-            if pending:
+            while _next_pending_edgar_alert(conn, manager_id) is not None:
                 if not acquire_manager_ingestion_lock(conn, manager_id):
                     return []
                 manager_lock_id = manager_id
-                for filing_id, event_json, observed_channels in pending:
+                # A concurrent recovery may finish the intent while we wait.
+                # Reacquire for each dispatch because SQLite commits end its lock.
+                pending = _next_pending_edgar_alert(conn, manager_id)
+                if pending is not None:
+                    filing_id, event_json, observed_channels = pending
                     await _dispatch_edgar_alert(
                         conn,
                         filing_id,

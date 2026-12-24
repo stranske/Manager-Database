@@ -1204,7 +1204,10 @@ def test_missing_filing_unsupported_rule_regression_for_edgar_contract():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["pending", "nonmatch", "expired", "disabled"])
+@pytest.mark.parametrize(
+    "recovery",
+    ["pending", "nonmatch", "expired", "disabled", "already-finished", "deleted-manager"],
+)
 async def test_default_restart_recovers_only_recent_eligible_edgar_alerts(
     tmp_path, monkeypatch, recovery
 ):
@@ -1280,6 +1283,45 @@ async def test_default_restart_recovers_only_recent_eligible_edgar_alerts(
                 "UPDATE edgar_filing_alert_intents SET observed_at = ?", (old.isoformat(),)
             )
 
+    if recovery == "already-finished":
+        real_lock = flow.acquire_manager_ingestion_lock
+
+        def lock_after_other_run_finishes(conn, manager_id):
+            with sqlite3.connect(db_path) as writer:
+                writer.execute("UPDATE edgar_filing_alert_intents SET finished = TRUE")
+            return real_lock(conn, manager_id)
+
+        monkeypatch.setattr(flow, "acquire_manager_ingestion_lock", lock_after_other_run_finishes)
+
+    if recovery == "deleted-manager":
+        second_event = observation["event"].model_copy(
+            update={"payload": {**observation["event"].payload, "filing_id": 2, "accession": "2"}}
+        )
+        with sqlite3.connect(db_path) as writer:
+            writer.execute(
+                "INSERT INTO filings(filing_id, manager_id, type, filed_date, source, raw_key) "
+                "VALUES (2, 100, '13F-HR', '2024-05-01', 'edgar', 'second.xml')"
+            )
+            writer.execute(
+                "INSERT INTO edgar_filing_alert_intents "
+                "(filing_id, observed_at, event_json, observed_channels) "
+                "SELECT 2, observed_at, ?, observed_channels FROM edgar_filing_alert_intents "
+                "WHERE filing_id = 1",
+                (second_event.model_dump_json(),),
+            )
+        real_release = flow.release_manager_ingestion_lock
+        deleted = False
+
+        def release_then_delete_manager(conn, manager_id):
+            nonlocal deleted
+            real_release(conn, manager_id)
+            if not deleted:
+                with sqlite3.connect(db_path) as writer:
+                    writer.execute("DELETE FROM managers WHERE manager_id = ?", (manager_id,))
+                deleted = True
+
+        monkeypatch.setattr(flow, "release_manager_ingestion_lock", release_then_delete_manager)
+
     async def run_ingestion(*, jurisdiction, identifiers, since, fetcher):
         assert jurisdiction == "us" and since is None
         return await fetcher(identifiers[0], "1970-01-01")
@@ -1288,12 +1330,14 @@ async def test_default_restart_recovers_only_recent_eligible_edgar_alerts(
     monkeypatch.setattr(flow, "fetch_and_store", flow.fetch_and_store.fn)
     assert await flow.edgar_flow.fn(cik_list=["0"]) == []
     assert await flow.edgar_flow.fn(cik_list=["0"]) == []
-    assert [call.args[1] for call in discover.await_args_list] == [
-        "1970-01-01",
-        "2024-05-01",
-        "2024-05-01",
-    ]
-    assert email.deliver.await_count == (1 if recovery == "pending" else 0)
+    expected_sends = int(recovery in {"pending", "deleted-manager"})
+    assert email.deliver.await_count == expected_sends
+    if recovery != "deleted-manager":
+        assert [call.args[1] for call in discover.await_args_list] == [
+            "1970-01-01",
+            "2024-05-01",
+            "2024-05-01",
+        ]
     slack.deliver.assert_not_awaited()
     if recovery == "pending":
         replay.assert_awaited_once()
