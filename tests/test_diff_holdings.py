@@ -429,10 +429,18 @@ def test_mixed_legacy_null_period_filings_yield_no_third_period():
     )
 
     selected = diff_holdings_module._select_authoritative_filings(1, conn)
+    assert selected == [("2024-03-31", 102), ("2023-12-31", 201)]
+    # Legacy NULL-period rows must not add a third reporting period (e.g. 2024-08-14).
+    assert len(selected) == 2
+
+    latest, prior = _fetch_latest_sets(1, conn)
+    assert latest["AAA"]["shares"] == 130
+    assert prior["AAA"]["shares"] == 90
+    assert "ZZZ" not in latest and "YYY" not in latest
+
     rows = diff_holdings(1, conn).deltas
     conn.close()
 
-    assert selected == [("2024-03-31", 102), ("2023-12-31", 201)]
     assert [row["cusip"] for row in rows] == ["AAA"]
 
 
