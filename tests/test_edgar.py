@@ -9,6 +9,11 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 import adapters.edgar as edgar
 
 
+def test_default_form_types_include_hr_and_amendment():
+    """Nightly EDGAR polling must request originals and /A amendments (#2056)."""
+    assert edgar.DEFAULT_FORM_TYPES == ["13F-HR", "13F-HR/A"]
+
+
 @pytest.mark.asyncio
 async def test_parse_sample_xml():
     raw = Path("tests/data/sample_13f.xml").read_text()

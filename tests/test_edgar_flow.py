@@ -952,10 +952,10 @@ async def test_deliberate_break_omitting_period_end_upsert_raises_no_filings(mon
 
     real_get_columns = flow.get_table_columns
 
-    def filings_columns_without_period_end(conn, table_name: str):
+    def filings_columns_without_period_end(conn, table_name: str) -> set[str]:
         columns = real_get_columns(conn, table_name)
         if table_name == "filings":
-            return [column for column in columns if column != "period_end"]
+            return {column for column in columns if column != "period_end"}
         return columns
 
     monkeypatch.setattr(flow, "get_table_columns", filings_columns_without_period_end)
