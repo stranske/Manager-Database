@@ -111,9 +111,21 @@ async def fire_alerts_for_event(
     conn: Any,
     event: AlertEvent,
     channels: dict[str, NotificationChannel] | None = None,
+    *,
+    observed_channels: Mapping[str, list[str]] | None = None,
 ) -> list[int]:
     """Evaluate one event and deliver matching alerts through configured channels."""
+    if observed_channels == {}:
+        return []
     fired = AlertEngine(conn).evaluate(event)
+    if observed_channels is not None:
+        eligible = []
+        for alert in fired:
+            candidates = observed_channels.get(str(alert.rule.rule_id), ())
+            matching_channels = [channel for channel in alert.channels if channel in candidates]
+            if matching_channels:
+                eligible.append(alert.model_copy(update={"channels": matching_channels}))
+        fired = eligible
     if not fired:
         return []
     dispatcher = AlertDispatcher(conn, channels or build_configured_channels())

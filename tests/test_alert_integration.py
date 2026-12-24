@@ -274,3 +274,47 @@ def test_persistence_only_does_not_report_unattempted_external_delivery(tmp_path
         )
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_recovering_observation_suppresses_claimed_delivery(tmp_path):
+    from unittest.mock import AsyncMock, Mock
+
+    from alerts.channels import DeliveryResult
+
+    db_path = tmp_path / "interrupted-delivery.db"
+    event = build_new_filing_event(
+        filing_id=42, manager_id=1, filing_type="13F-HR", occurred_at=datetime.now(UTC)
+    )
+    email = Mock(deliver=AsyncMock(side_effect=RuntimeError("delivery interrupted")))
+    slack = Mock(deliver=AsyncMock(return_value=DeliveryResult(success=True, channel="slack")))
+    channels = {"email": email, "slack": slack}
+    conn = _setup_db(db_path)
+    try:
+        rule_id = _insert_rule(conn)
+        conn.execute(
+            "UPDATE alert_rules SET channels = ? WHERE rule_id = ?",
+            ('["email","slack"]', rule_id),
+        )
+        conn.commit()
+        observed = {str(rule_id): ["email", "slack"]}
+        with pytest.raises(RuntimeError, match="delivery interrupted"):
+            await fire_alerts_for_event(conn, event, channels, observed_channels=observed)
+    finally:
+        conn.close()
+
+    conn = sqlite3.connect(db_path)
+    try:
+        alert_ids = await fire_alerts_for_event(conn, event, channels, observed_channels=observed)
+        assert (
+            await fire_alerts_for_event(conn, event, channels, observed_channels=observed)
+            == alert_ids
+        )
+        assert len(alert_ids) == 1
+        assert conn.execute(
+            "SELECT channel FROM alert_delivery_attempts ORDER BY channel"
+        ).fetchall() == [("email",), ("slack",)]
+        email.deliver.assert_awaited_once()
+        slack.deliver.assert_awaited_once()
+    finally:
+        conn.close()
