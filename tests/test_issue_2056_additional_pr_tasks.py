@@ -180,3 +180,6 @@ def test_additional_pr_task_deliberate_period_end_break_then_restore_upsert():
     )
     combined = broken.stdout + broken.stderr
     assert broken.returncode != 0, f"expected deliberate-break failure:\n{combined[-4000:]}"
+    assert (
+        "Manager not found or has no filings" in combined or "SystemExit" in combined
+    ), f"expected scheduled-path symptom in output:\n{combined[-4000:]}"

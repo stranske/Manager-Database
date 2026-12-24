@@ -941,6 +941,7 @@ def _assert_amendment_round_trip(conn, manager_id: int) -> None:
         ("13F-HR", "2024-03-31", "2024-05-15"),
         ("13F-HR/A", "2024-03-31", "2024-06-10"),
     ]
+    assert len(filings) == 3
     assert len({period for _, period, _ in filings}) == 2
 
 
