@@ -50,6 +50,7 @@ def sample_filing_payload():
                 "form": ["13F-HR"],
                 "filingDate": ["2024-05-01"],
                 "accessionNumber": ["0000000000-24-000001"],
+                "reportDate": ["2023-12-31"],
             }
         }
     }
@@ -133,8 +134,12 @@ async def test_edgar_flow_full_cycle(monkeypatch, tmp_path):
     assert json.loads(parsed_path.read_text()) == rows
     conn = sqlite3.connect(db_path)
     row = conn.execute("SELECT cik, accession, cusip, value, sshPrnamt FROM holdings").fetchone()
-    conn.close()
     assert row == ("0000000000", "0000000000-24-000001", "123456789", 1000, 100)
+    filing = conn.execute(
+        "SELECT type, period_end, filed_date FROM filings WHERE manager_id = 10"
+    ).fetchone()
+    conn.close()
+    assert filing == ("13F-HR", "2023-12-31", "2024-05-01")
 
 
 @pytest.mark.integration
@@ -156,6 +161,7 @@ async def test_fetch_step_with_mocked_http(monkeypatch, tmp_path):
             "cik": "0000000000",
             "filed": "2024-05-01",
             "form": "13F-HR",
+            "period_end": "2023-12-31",
         }
     ]
 
