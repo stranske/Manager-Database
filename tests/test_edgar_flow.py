@@ -294,6 +294,8 @@ class StrictPostgresConnection:
         if "INSERT INTO filings" in sql:
             self.filings.append(tuple(params))
             return StrictPostgresCursor([(9001,)])
+        if "INSERT INTO edgar_filing_alert_intents" in sql:
+            return StrictPostgresCursor([(params[0],)])
         if "INSERT INTO holdings" in sql:
             self.holdings.append(tuple(params))
             return StrictPostgresCursor([])
@@ -436,7 +438,7 @@ async def test_fetch_and_store_fires_new_filing_alerts(monkeypatch, tmp_path):
 
     events = []
 
-    async def fake_fire_alerts_for_event(conn, event):
+    async def fake_fire_alerts_for_event(conn, event, **kwargs):
         _ = conn
         events.append(event)
         return [1]
@@ -546,7 +548,7 @@ async def test_fetch_and_store_uses_postgres_safe_persistence(monkeypatch):
     monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: put_calls.append(kwargs))
     monkeypatch.setattr(flow, "store_document", lambda raw, **kwargs: stored.append((raw, kwargs)))
 
-    async def fake_fire_alerts_for_event(db_conn, event):
+    async def fake_fire_alerts_for_event(db_conn, event, **kwargs):
         assert db_conn is conn
         assert conn.commits == 2  # Schema and filing are durable before alert dispatch.
         events.append(event)
@@ -1068,7 +1070,7 @@ async def test_scheduled_index_and_filing_share_transaction(tmp_path, monkeypatc
                 for table in ("documents", "filings", "holdings")
             )
 
-    async def event_after_commit(db_conn, event):
+    async def event_after_commit(db_conn, event, **kwargs):
         assert db_conn is conn
         assert counts() == (1, 1, 1)
         events.append(event)
@@ -1131,7 +1133,7 @@ async def test_scheduled_second_filing_failure_preserves_committed_first(tmp_pat
     monkeypatch.setattr(flow, "ADAPTER", adapter)
     events = []
 
-    async def event(db_conn, event):
+    async def event(db_conn, event, **kwargs):
         events.append(event)
 
     monkeypatch.setattr(flow, "fire_alerts_for_event", event)
@@ -1199,3 +1201,106 @@ def test_missing_filing_unsupported_rule_regression_for_edgar_contract():
     )
     assert (stored.rule_id, stored.condition_json) == (42, {"manager_id": 7})
     assert AlertRuleCreate(name="Ok", event_type="new_filing").event_type == "new_filing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovery", ["pending", "nonmatch", "expired", "disabled"])
+async def test_default_restart_recovers_only_recent_eligible_edgar_alerts(
+    tmp_path, monkeypatch, recovery
+):
+    from datetime import timedelta
+
+    from alerts import integration
+    from alerts.channels import DeliveryResult
+    from alerts.db import ensure_alert_tables
+
+    db_path = tmp_path / "restart.db"
+    _setup_relational_schema(db_path)
+    with sqlite3.connect(db_path) as conn:
+        ensure_alert_tables(conn)
+        matching_type = "13D" if recovery == "nonmatch" else "13F-HR"
+        conn.execute(
+            "INSERT INTO alert_rules(name, event_type, condition_json, channels) VALUES (?, ?, ?, ?)",
+            (
+                "When observed",
+                "new_filing",
+                json.dumps({"filing_type": matching_type}),
+                '["email"]',
+            ),
+        )
+
+    monkeypatch.delenv("DB_URL", raising=False)
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "RAW_DIR", tmp_path)
+    monkeypatch.setattr(flow.S3, "put_object", Mock())
+    monkeypatch.setattr(flow, "store_document", Mock())
+    monkeypatch.setattr(flow, "resolve_holding_identifiers", Mock())
+    adapter = DummyAdapter()
+    discover = AsyncMock(
+        side_effect=lambda cik, since: (
+            [{"accession": "1", "cik": cik, "filed": "2024-05-01"}] if since < "2024-05-01" else []
+        )
+    )
+    monkeypatch.setattr(adapter, "list_new_filings", discover)
+    monkeypatch.setattr(flow, "ADAPTER", adapter)
+
+    class ProcessInterrupted(BaseException):
+        pass
+
+    real_dispatch = flow.fire_alerts_for_event
+    observation = {}
+
+    async def interrupt_after_commit(conn, event, **kwargs):
+        observation["event"] = event
+        with sqlite3.connect(db_path) as read:
+            assert read.execute("SELECT filing_id FROM filings").fetchall() == [(1,)]
+        raise ProcessInterrupted
+
+    monkeypatch.setattr(flow, "fire_alerts_for_event", interrupt_after_commit)
+    with pytest.raises(ProcessInterrupted):
+        await flow.fetch_and_store.fn("0", "1970-01-01")
+
+    email = Mock(deliver=AsyncMock(return_value=DeliveryResult(success=True, channel="email")))
+    slack = Mock(deliver=AsyncMock(return_value=DeliveryResult(success=True, channel="slack")))
+    monkeypatch.setattr(
+        integration, "build_configured_channels", lambda: {"email": email, "slack": slack}
+    )
+    replay = AsyncMock(wraps=real_dispatch)
+    monkeypatch.setattr(flow, "fire_alerts_for_event", replay)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE alert_rules SET channels = ?, condition_json = ?",
+            ('["email","slack"]', '{"filing_type":"13F-HR"}'),
+        )
+        if recovery == "disabled":
+            conn.execute("UPDATE alert_rules SET enabled = FALSE")
+        if recovery == "expired":
+            old = datetime.now(UTC) - timedelta(days=8)
+            conn.execute(
+                "UPDATE edgar_filing_alert_intents SET observed_at = ?", (old.isoformat(),)
+            )
+
+    async def run_ingestion(*, jurisdiction, identifiers, since, fetcher):
+        assert jurisdiction == "us" and since is None
+        return await fetcher(identifiers[0], "1970-01-01")
+
+    monkeypatch.setattr(flow.ingest_module, "ingest_flow", run_ingestion)
+    monkeypatch.setattr(flow, "fetch_and_store", flow.fetch_and_store.fn)
+    assert await flow.edgar_flow.fn(cik_list=["0"]) == []
+    assert await flow.edgar_flow.fn(cik_list=["0"]) == []
+    assert [call.args[1] for call in discover.await_args_list] == [
+        "1970-01-01",
+        "2024-05-01",
+        "2024-05-01",
+    ]
+    assert email.deliver.await_count == (1 if recovery == "pending" else 0)
+    slack.deliver.assert_not_awaited()
+    if recovery == "pending":
+        replay.assert_awaited_once()
+        event = replay.await_args.args[1]
+        assert event.payload["filing_id"] == 1
+        assert event.occurred_at == observation["event"].occurred_at
+        with sqlite3.connect(db_path) as conn:
+            assert conn.execute(
+                "SELECT filing_id, observed_at, finished FROM edgar_filing_alert_intents"
+            ).fetchone() == (1, event.occurred_at.isoformat(), 1)

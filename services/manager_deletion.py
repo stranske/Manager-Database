@@ -500,6 +500,13 @@ def _purge_relational(conn: Any, manager_id: int, operation_id: str) -> bool:
         _delete_where(conn, "alert_rules", f"manager_id = {marker}", (manager_id,))
 
     if filing_id:
+        if table_exists(conn, "edgar_filing_alert_intents"):
+            _delete_where(
+                conn,
+                "edgar_filing_alert_intents",
+                f"filing_id IN (SELECT {filing_id} FROM filings WHERE manager_id = {marker})",
+                (manager_id,),
+            )
         _delete_where(conn, "filings", f"manager_id = {marker}", (manager_id,))
     if table_exists(conn, "manager_similarity"):
         _delete_where(
