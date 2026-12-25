@@ -181,6 +181,68 @@ def _manager_id_in_predicate(table_ref: str, manager_ids: list[int]) -> exp.Expr
     return exp.In(this=column, expressions=literals)
 
 
+def _and_conjuncts(expression: exp.Expression | None) -> list[exp.Expression]:
+    if expression is None:
+        return []
+    if isinstance(expression, exp.And):
+        return _and_conjuncts(expression.this) + _and_conjuncts(expression.expression)
+    return [expression]
+
+
+def _qualified_column(node: exp.Expression) -> tuple[str, str] | None:
+    if not isinstance(node, exp.Column):
+        return None
+    table = node.table
+    if isinstance(table, str):
+        alias = table
+    elif isinstance(table, exp.Identifier):
+        alias = table.name
+    else:
+        return None
+    col_name = node.name if isinstance(node.this, exp.Identifier) else None
+    if not col_name:
+        return None
+    return alias.lower(), col_name.lower()
+
+
+def _filing_id_link_holdings_alias(
+    predicate: exp.Expression,
+    holdings_aliases: set[str],
+    filings_aliases: set[str],
+) -> str | None:
+    if not isinstance(predicate, exp.EQ):
+        return None
+    left = _qualified_column(predicate.this)
+    right = _qualified_column(predicate.expression)
+    if not left or not right:
+        return None
+    for holdings_ref, filings_ref in ((left, right), (right, left)):
+        if (
+            holdings_ref[0] in holdings_aliases
+            and holdings_ref[1] == "filing_id"
+            and filings_ref[0] in filings_aliases
+            and filings_ref[1] == "filing_id"
+        ):
+            return holdings_ref[0]
+    return None
+
+
+def _linked_holdings_aliases(
+    query: exp.Select,
+    holdings_aliases: set[str],
+    filings_aliases: set[str],
+) -> set[str]:
+    linked: set[str] = set()
+    for join in query.args.get("joins") or []:
+        for conjunct in _and_conjuncts(join.args.get("on")):
+            holdings_alias = _filing_id_link_holdings_alias(
+                conjunct, holdings_aliases, filings_aliases
+            )
+            if holdings_alias is not None:
+                linked.add(holdings_alias)
+    return linked
+
+
 def _validate_query_function(node: exp.Func, dialect: str) -> None:
     # Qualified calls can resolve to application routines even with a built-in name.
     if isinstance(node.parent, (exp.Column, exp.Dot)):
@@ -292,7 +354,7 @@ class NLQueryChain:
                 raise ValueError("Only read-only SELECT queries are allowed")
             if node.args.get("locks"):
                 raise ValueError("Locking SELECT queries are not allowed")
-            if isinstance(node, exp.Func):
+            if isinstance(node, exp.Func) and not isinstance(node, exp.Connector):
                 _validate_query_function(node, dialect)
             if isinstance(node, exp.DataType) and node.this not in _SUPPORTED_CAST_TYPES:
                 raise ValueError("Unsupported SQL type conversion")
@@ -380,14 +442,17 @@ class NLQueryChain:
         if not isinstance(query, exp.Select):
             raise ValueError("Manager scope cannot be applied to this query shape")
 
-        root_scope = next(iter(traverse_scope(query)), None)
-        if root_scope is None:
-            raise ValueError("Manager scope cannot be applied to this query shape")
+        scopes = list(traverse_scope(query))
+        if len(scopes) != 1 or scopes[0].expression is not query:
+            raise ValueError("Manager scope cannot be applied to queries with nested subqueries")
+        root_scope = scopes[0]
 
         predicates: list[exp.Expression] = []
         seen_refs: set[str] = set()
         has_holdings = False
         has_filings = False
+        holdings_aliases: set[str] = set()
+        filings_aliases: set[str] = set()
         for alias_name, (_node, source) in root_scope.selected_sources.items():
             if isinstance(source, Scope):
                 raise ValueError("Manager scope cannot be applied to derived table sources")
@@ -396,14 +461,17 @@ class NLQueryChain:
             table_name = source.name.lower()
             if table_name in _MANAGER_SCOPE_UNSUPPORTED_TABLES:
                 raise ValueError(f"Manager scope cannot restrict queries against {table_name}")
+            table_ref = alias_name or source.name
+            normalized_ref = table_ref.lower()
             if table_name == "holdings":
                 has_holdings = True
+                holdings_aliases.add(normalized_ref)
                 continue
             if table_name == "filings":
                 has_filings = True
+                filings_aliases.add(normalized_ref)
             if table_name not in _MANAGER_ID_TABLES:
                 raise ValueError(f"Manager scope cannot restrict queries against {table_name}")
-            table_ref = alias_name or source.name
             if table_ref in seen_refs:
                 continue
             seen_refs.add(table_ref)
@@ -413,6 +481,13 @@ class NLQueryChain:
             raise ValueError(
                 "Manager scope cannot restrict holdings queries without a filings relation"
             )
+        if has_holdings:
+            linked_holdings = _linked_holdings_aliases(query, holdings_aliases, filings_aliases)
+            if linked_holdings != holdings_aliases:
+                raise ValueError(
+                    "Manager scope cannot restrict holdings queries without a filings "
+                    "join on filing_id"
+                )
         if not predicates:
             raise ValueError("Manager scope cannot be applied: no manager-scoped tables in query")
 
@@ -421,7 +496,10 @@ class NLQueryChain:
             combined = exp.And(this=combined, expression=predicate)
         existing_where = query.args.get("where")
         if existing_where is not None:
-            combined = exp.And(this=existing_where.this, expression=combined)
+            combined = exp.And(
+                this=exp.Paren(this=existing_where.this),
+                expression=combined,
+            )
         query.set("where", exp.Where(this=combined))
         return query.sql(dialect=self._connection_dialect())
 

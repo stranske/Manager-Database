@@ -250,15 +250,13 @@ def test_scoped_run_returns_only_selected_manager_rows():
     conn.execute(
         "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (11, 2, '13F-HR', '2026-03-01', 'u2')"
     )
-    llm = FakeLLM(
-        '{"sql": "SELECT manager_id, name FROM managers ORDER BY manager_id", "columns": ["manager_id", "name"]}'
-    )
+    llm = FakeLLM('{"sql": "SELECT name FROM managers ORDER BY name", "columns": ["name"]}')
     chain = NLQueryChain(llm=llm, db_conn=conn)
 
     payload = chain.run("List managers", context={"manager_ids": [1]})
 
-    manager_ids = {row["manager_id"] for row in payload["results"]}
-    assert manager_ids == {1}
+    assert payload["results"] == [{"name": "Elliott"}]
+    assert payload["answer"].splitlines()[-1] == "Elliott"
     assert "Other" not in payload["answer"]
     conn.close()
 
@@ -288,7 +286,133 @@ def test_scoped_aggregate_counts_only_selected_manager_filings():
     payload = chain.run("How many filings?", context={"manager_ids": [1]})
 
     assert payload["results"][0]["filing_count"] == 1
-    assert "2" not in payload["answer"]
+    assert payload["answer"].splitlines()[-1] == "1"
+    conn.close()
+
+
+def _two_manager_scope_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT)")
+    conn.execute(
+        "CREATE TABLE filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER, type TEXT, filed_date TEXT, url TEXT)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Elliott', '0001')")
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (2, 'Other', '0002')")
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (10, 1, '13F-HR', '2026-03-01', 'u1')"
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, filed_date, url) VALUES (11, 2, '13F-HR', '2026-03-01', 'u2')"
+    )
+    return conn
+
+
+def test_scoped_run_rejects_scalar_subquery_before_execute():
+    conn = _two_manager_scope_db()
+    sql = "SELECT (SELECT COUNT(*) FROM filings) AS filing_count FROM managers"
+    chain = NLQueryChain(
+        llm=FakeLLM(f'{{"sql": "{sql}", "columns": ["filing_count"]}}'),
+        db_conn=conn,
+    )
+
+    with pytest.raises(ValueError, match="nested subqueries"):
+        chain.run("Scalar subquery", context={"manager_ids": [1]})
+
+    conn.close()
+
+
+def test_scoped_run_rejects_correlated_subquery_before_execute():
+    conn = _two_manager_scope_db()
+    sql = "SELECT name FROM managers WHERE EXISTS (SELECT 1 FROM filings)"
+    chain = NLQueryChain(
+        llm=FakeLLM(f'{{"sql": "{sql}", "columns": ["name"]}}'),
+        db_conn=conn,
+    )
+
+    with pytest.raises(ValueError, match="nested subqueries"):
+        chain.run("Correlated subquery", context={"manager_ids": [1]})
+
+    conn.close()
+
+
+def test_scoped_run_applies_manager_filter_with_top_level_or_where():
+    conn = _two_manager_scope_db()
+    sql = "SELECT name FROM managers WHERE manager_id = 2 OR name = 'Elliott'"
+    chain = NLQueryChain(
+        llm=FakeLLM(f'{{"sql": "{sql}", "columns": ["name"]}}'),
+        db_conn=conn,
+    )
+
+    payload = chain.run("Managers with OR predicate", context={"manager_ids": [1]})
+
+    assert payload["results"] == [{"name": "Elliott"}]
+    assert "Other" not in payload["answer"]
+    conn.close()
+
+
+def test_scoped_run_rejects_unlinked_holdings_join_before_execute():
+    conn = _two_manager_scope_db()
+    conn.execute(
+        "CREATE TABLE holdings (holding_id INTEGER PRIMARY KEY, filing_id INTEGER, cusip TEXT)"
+    )
+    conn.execute("INSERT INTO holdings(holding_id, filing_id, cusip) VALUES (1, 10, 'A')")
+    conn.execute("INSERT INTO holdings(holding_id, filing_id, cusip) VALUES (2, 11, 'B')")
+    sql = "SELECT COUNT(*) AS holding_count FROM holdings h JOIN filings f ON h.cusip = f.type"
+    chain = NLQueryChain(
+        llm=FakeLLM(f'{{"sql": "{sql}", "columns": ["holding_count"]}}'),
+        db_conn=conn,
+    )
+
+    with pytest.raises(ValueError, match="filing_id"):
+        chain.run("Holdings without filing link", context={"manager_ids": [1]})
+
+    conn.close()
+
+
+def test_scoped_holdings_join_counts_only_selected_manager_rows():
+    conn = _two_manager_scope_db()
+    conn.execute(
+        "CREATE TABLE holdings (holding_id INTEGER PRIMARY KEY, filing_id INTEGER, cusip TEXT)"
+    )
+    conn.execute("INSERT INTO holdings(holding_id, filing_id, cusip) VALUES (1, 10, 'A')")
+    conn.execute("INSERT INTO holdings(holding_id, filing_id, cusip) VALUES (2, 11, 'B')")
+    conn.execute("INSERT INTO holdings(holding_id, filing_id, cusip) VALUES (3, 11, 'C')")
+    sql = (
+        "SELECT COUNT(*) AS holding_count FROM holdings h "
+        "INNER JOIN filings f ON h.filing_id = f.filing_id"
+    )
+    chain = NLQueryChain(
+        llm=FakeLLM(f'{{"sql": "{sql}", "columns": ["holding_count"]}}'),
+        db_conn=conn,
+    )
+
+    payload = chain.run("How many holdings?", context={"manager_ids": [1]})
+
+    assert payload["results"] == [{"holding_count": 1}]
+    assert payload["answer"].splitlines()[-1] == "1"
+    conn.close()
+
+
+def test_scoped_holdings_outer_join_and_mixed_case_aliases():
+    conn = _two_manager_scope_db()
+    conn.execute(
+        "CREATE TABLE holdings (holding_id INTEGER PRIMARY KEY, filing_id INTEGER, cusip TEXT)"
+    )
+    conn.execute("INSERT INTO holdings(holding_id, filing_id, cusip) VALUES (1, 10, 'A')")
+    conn.execute("INSERT INTO holdings(holding_id, filing_id, cusip) VALUES (2, 11, 'B')")
+    sql = (
+        "SELECT COUNT(*) AS holding_count FROM Holdings H "
+        "LEFT JOIN Filings F ON H.filing_id = F.filing_id"
+    )
+    chain = NLQueryChain(
+        llm=FakeLLM(f'{{"sql": "{sql}", "columns": ["holding_count"]}}'),
+        db_conn=conn,
+    )
+
+    payload = chain.run("Holdings outer join", context={"manager_ids": [1]})
+
+    assert payload["results"] == [{"holding_count": 1}]
+    assert payload["answer"].splitlines()[-1] == "1"
     conn.close()
 
 

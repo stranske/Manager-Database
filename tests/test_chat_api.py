@@ -1267,8 +1267,12 @@ def test_chat_api_nl_query_scopes_manager_selection_and_filings_aggregates(tmp_p
     assert scoped.status_code == 200
     scoped_body = scoped.json()
     assert scoped_body["chain_used"] == "nl_query"
-    assert "1 row" in scoped_body["answer"].lower() or "filing_count" in scoped_body["answer"]
-    assert "| 1 |" in scoped_body["answer"] or " 1 " in scoped_body["answer"]
+    assert scoped_body["answer"].splitlines() == [
+        "Returned 1 row(s).",
+        "filing_count",
+        "---",
+        "1",
+    ]
 
     unresolved = asyncio.run(
         _request(
