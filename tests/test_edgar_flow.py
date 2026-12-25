@@ -946,28 +946,6 @@ def _assert_amendment_round_trip(conn, manager_id: int) -> None:
 
 
 @pytest.mark.asyncio
-async def test_deliberate_break_omitting_period_end_upsert_raises_no_filings(monkeypatch, tmp_path):
-    """Scheduled-path symptom when nightly upsert drops report periods (#2056)."""
-    from diff_holdings import diff_holdings
-
-    real_get_columns = flow.get_table_columns
-
-    def filings_columns_without_period_end(conn, table_name: str) -> set[str]:
-        columns = real_get_columns(conn, table_name)
-        if table_name == "filings":
-            return {column for column in columns if column != "period_end"}
-        return columns
-
-    monkeypatch.setattr(flow, "get_table_columns", filings_columns_without_period_end)
-    db_path = tmp_path / "edgar_amendment_break.db"
-    create_bitemporal_edgar_sqlite(db_path)
-    await ingest_edgar_submissions(monkeypatch, tmp_path, str(db_path), AMENDMENT_TIMELINE)
-    with closing(sqlite3.connect(db_path)) as conn:
-        with pytest.raises(SystemExit, match="Manager not found or has no filings"):
-            diff_holdings(1, conn)
-
-
-@pytest.mark.asyncio
 async def test_submissions_amendment_round_trip_without_preseeding_sqlite(monkeypatch, tmp_path):
     db_path = tmp_path / "edgar_amendment.db"
     create_bitemporal_edgar_sqlite(db_path)

@@ -145,12 +145,6 @@ async def test_health_app_invalid_summary_timeout_uses_default(tmp_path, monkeyp
     monkeypatch.setattr(chat, "_ping_minio", lambda timeout: observed.update(minio=timeout))
     monkeypatch.setattr(chat, "_ping_redis", lambda url, timeout: observed.update(redis=timeout))
 
-    async def run_inline(func, timeout_seconds, *args, **kwargs):
-        # Avoid real 0.2s executor timing, which flakes on loaded CI runners.
-        func(*args)
-
-    monkeypatch.setattr(chat, "_run_health_check_with_retries", run_inline)
-
     async def capture_wait(tasks, *, timeout):
         observed["deadline"] = timeout
         await chat.asyncio.gather(*tasks)
