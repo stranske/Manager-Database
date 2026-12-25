@@ -380,9 +380,10 @@ class NLQueryChain:
         if not isinstance(query, exp.Select):
             raise ValueError("Manager scope cannot be applied to this query shape")
 
-        root_scope = next(iter(traverse_scope(query)), None)
-        if root_scope is None:
-            raise ValueError("Manager scope cannot be applied to this query shape")
+        scopes = list(traverse_scope(query))
+        if len(scopes) != 1 or scopes[0].expression is not query:
+            raise ValueError("Manager scope cannot be applied to queries with nested subqueries")
+        root_scope = scopes[0]
 
         predicates: list[exp.Expression] = []
         seen_refs: set[str] = set()
@@ -421,7 +422,10 @@ class NLQueryChain:
             combined = exp.And(this=combined, expression=predicate)
         existing_where = query.args.get("where")
         if existing_where is not None:
-            combined = exp.And(this=existing_where.this, expression=combined)
+            combined = exp.And(
+                this=exp.Paren(this=existing_where.this),
+                expression=combined,
+            )
         query.set("where", exp.Where(this=combined))
         return query.sql(dialect=self._connection_dialect())
 
