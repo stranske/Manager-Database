@@ -408,10 +408,10 @@ def test_daily_diff_empty_database_emits_empty_artifact(monkeypatch):
     monkeypatch.setattr(
         ddf,
         "write_artifact_bundle",
-        lambda run_id, tool, files, *, inputs: captured.update(
-            {"run_id": run_id, "tool": tool, "files": files, "inputs": inputs}
-        )
-        or [{"name": "deltas.csv"}],
+        lambda run_id, tool, files, *, inputs: (
+            captured.update({"run_id": run_id, "tool": tool, "files": files, "inputs": inputs})
+            or [{"name": "deltas.csv"}]
+        ),
     )
 
     result = daily_diff_flow.fn(date="2024-05-01")
@@ -689,7 +689,9 @@ def test_large_delta_dispatch_commits_before_send_and_suppresses_replay(
         expected = (
             ["email", "slack"]
             if failure == "none"
-            else ["email"] if failure == "unconfigured" else ["slack"]
+            else ["email"]
+            if failure == "unconfigured"
+            else ["slack"]
         )
         assert delivered == expected
         assert observer.execute("SELECT COUNT(*) FROM daily_diffs").fetchone()[0] > 0
@@ -1504,23 +1506,21 @@ def test_inventory_accepts_discoverable_test_class_evidence():
 
 def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch):
     """Test that compute_manager_diffs handles amendments correctly with period_end.
-    
+
     Sets up two quarters (Q4-2023 and Q1-2024) with an amendment for Q1-2024.
     Checks that before the amendment filed_date, the diff uses the original filing,
     and after the amendment filed_date, the diff uses the amendment.
     Verifies that replay produces identical results.
     """
-    import json
-    from datetime import date as dt_date
 
     import alerts.integration as integration
     import etl.daily_diff_flow as flow_module
-    from etl.daily_diff_flow import daily_diff_flow
     from alerts.channels import DeliveryResult, NotificationChannel
+    from etl.daily_diff_flow import daily_diff_flow
 
     db_path = tmp_path / "dev_amendment.db"
     conn = sqlite3.connect(db_path)
-    
+
     # Set up schema with period_end
     conn.execute(
         "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
@@ -1548,47 +1548,49 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
             value_prev REAL,
             value_curr REAL
         )""")
-    
+
     # Insert manager
-    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Test Manager', '0000000001')")
-    
+    conn.execute(
+        "INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Test Manager', '0000000001')"
+    )
+
     # Insert filings: Q4-2023, Q1-2024 original, Q1-2024 amendment
     conn.execute(
         "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (101, 1, "13F-HR", "2023-12-31", "2024-02-01", "edgar", "q4-2023-key")
+        (101, 1, "13F-HR", "2023-12-31", "2024-02-01", "edgar", "q4-2023-key"),
     )
     conn.execute(
         "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (102, 1, "13F-HR", "2024-03-31", "2024-05-15", "edgar", "q1-2024-key")
+        (102, 1, "13F-HR", "2024-03-31", "2024-05-15", "edgar", "q1-2024-key"),
     )
     conn.execute(
         "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (103, 1, "13F-HR/A", "2024-03-31", "2024-05-20", "edgar", "q1-2024-a-key")
+        (103, 1, "13F-HR/A", "2024-03-31", "2024-05-20", "edgar", "q1-2024-a-key"),
     )
-    
+
     # Insert holdings: Q4 has AAPL=100, Q1 original has AAPL=110, Q1 amendment has AAPL=120
     conn.execute(
         "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
         "VALUES (?, ?, ?, ?, ?)",
-        (101, "AAPL", "Apple", 100, 10000)
+        (101, "AAPL", "Apple", 100, 10000),
     )
     conn.execute(
         "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
         "VALUES (?, ?, ?, ?, ?)",
-        (102, "AAPL", "Apple", 110, 11000)
+        (102, "AAPL", "Apple", 110, 11000),
     )
     conn.execute(
         "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
         "VALUES (?, ?, ?, ?, ?)",
-        (103, "AAPL", "Apple", 120, 12000)
+        (103, "AAPL", "Apple", 120, 12000),
     )
-    
+
     conn.commit()
     conn.close()
-    
+
     # Set up alert tables and rule
     with sqlite3.connect(db_path) as conn:
         ensure_alert_tables(conn)
@@ -1603,9 +1605,9 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
                 1,
             ),
         )
-    
+
     sends = []
-    
+
     class Channel(NotificationChannel):
         def __init__(self, name):
             self.channel_name = name
@@ -1615,17 +1617,17 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
             return DeliveryResult(channel=self.channel_name, success=True)
 
     channels = {"email": Channel("email")}
-    
+
     def connect():
         return sqlite3.connect(db_path)
-    
+
     monkeypatch.setattr(flow_module, "connect_db", connect)
     monkeypatch.setattr(integration, "build_configured_channels", lambda: channels)
-    
+
     # Run daily diff after amendment is filed (2024-05-20)
     # The amendment should be used as the authoritative filing for Q1-2024
-    result = daily_diff_flow.fn(date="2024-05-21")
-    
+    daily_diff_flow.fn(date="2024-05-21")
+
     # Check that we got diffs
     with sqlite3.connect(db_path) as conn:
         diffs = conn.execute(
@@ -1636,27 +1638,31 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
         # The delta should be based on Q4 (101) to Q1 amendment (103)
         # Tuple structure: (diff_id, manager_id, report_date, cusip, name_of_issuer, delta_type, shares_prev, shares_curr, value_prev, value_curr)
         aapl_diff = [d for d in diffs if d[3] == "AAPL"]
-        assert len(aapl_diff) == 1, f"Expected one AAPL diff, got {len(aapl_diff)}. All diffs: {diffs}"
+        assert len(aapl_diff) == 1, (
+            f"Expected one AAPL diff, got {len(aapl_diff)}. All diffs: {diffs}"
+        )
         assert aapl_diff[0][6] == 100, f"Expected shares_prev=100, got {aapl_diff[0][6]}"
         assert aapl_diff[0][7] == 120, f"Expected shares_curr=120, got {aapl_diff[0][7]}"
-    
+
     # Check alert history - should have one entry for the large delta
     with sqlite3.connect(db_path) as conn:
         alert_count = conn.execute(
             "SELECT COUNT(*) FROM alert_history WHERE event_type='large_delta'"
         ).fetchone()[0]
         assert alert_count == 1, f"Expected 1 alert history entry, got {alert_count}"
-    
+
     # Run again - should be identical (no duplicate alerts)
     sends.clear()
     daily_diff_flow.fn(date="2024-05-21")
-    
+
     # Should not generate new alerts for identical replay
     with sqlite3.connect(db_path) as conn:
         alert_count_after = conn.execute(
             "SELECT COUNT(*) FROM alert_history WHERE event_type='large_delta'"
         ).fetchone()[0]
-        assert alert_count_after == 1, f"Expected 1 alert history entry after replay, got {alert_count_after}"
+        assert alert_count_after == 1, (
+            f"Expected 1 alert history entry after replay, got {alert_count_after}"
+        )
 
 
 # TODO: Add test for mixed legacy/null-period case in daily diff (issue #2056)
