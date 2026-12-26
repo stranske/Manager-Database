@@ -366,9 +366,9 @@ async def list_new_filings(
             forms = _json_iterable(recent.get("form"))
             dates = _json_iterable(recent.get("filingDate"))
             accessions = _json_iterable(recent.get("accessionNumber"))
-            periods = _json_iterable(recent.get("periodOfReport"))
-            for form, filed, accession, period in zip(
-                forms, dates, accessions, periods, strict=False
+            periods = _json_iterable(recent.get("reportDate"))
+            for idx, (form, filed, accession) in enumerate(
+                zip(forms, dates, accessions, strict=False)
             ):
                 normalized = _normalize_form_type(str(form))
                 if normalized in requested_forms and str(filed) > since:
@@ -378,8 +378,8 @@ async def list_new_filings(
                         "filed": str(filed),
                         "form": normalized,
                     }
-                    if period:
-                        filing_dict["period_end"] = str(period)
+                    if idx < len(periods) and periods[idx]:
+                        filing_dict["period_end"] = str(periods[idx])
                     filings.append(filing_dict)
 
         activism_forms = [form for form in requested_forms if _is_activism_form(form)]

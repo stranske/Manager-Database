@@ -52,7 +52,7 @@ async def test_list_new_filings_filters_13f(monkeypatch):
                 "form": ["13F-HR", "10-K"],
                 "filingDate": ["2024-02-01", "2024-02-02"],
                 "accessionNumber": ["0001-01", "0002-02"],
-                "periodOfReport": ["2023-12-31", "2024-03-31"],
+                "reportDate": ["2023-12-31", "2024-03-31"],
             }
         }
     }
