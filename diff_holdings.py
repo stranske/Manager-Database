@@ -29,6 +29,61 @@ def _sort_key(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def _is_amendment_filing_type(filing_type: Any) -> bool:
+    return str(filing_type or "").strip().upper().endswith("/A")
+
+
+def _original_filing_for_period(
+    manager_id: int,
+    period_key: Any,
+    conn: Any,
+    amendment_filing_id: int,
+    as_of: date | datetime | None = None,
+) -> int | None:
+    """Return the authoritative non-amendment filing for the same reporting period."""
+    ph = _placeholder(conn)
+    filing_columns = get_table_columns(conn, "filings")
+    period_column = "period_end" if "period_end" in filing_columns else "filed_date"
+    holdings_columns = get_table_columns(conn, "holdings")
+    visible = "1=1"
+    visible_params: tuple[Any, ...] = ()
+    if as_of is not None and "knowledge_time" in holdings_columns:
+        visible, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
+        visible_params = (_as_of_literal(_normalize_as_of(as_of)),)
+    filing_cutoff = f"AND f.filed_date <= {ph}" if as_of is not None else ""
+    type_expr = "f.type" if "type" in filing_columns else "NULL"
+    params: list[Any] = [manager_id, period_key, amendment_filing_id]
+    if as_of is not None:
+        params.append(_normalize_as_of(as_of).date().isoformat())
+    params.extend(visible_params)
+    cursor = conn.execute(
+        f"""
+        SELECT f.filing_id, f.filed_date, {type_expr}
+        FROM filings f
+        WHERE f.manager_id = {ph}
+          AND f.{period_column} = {ph}
+          AND f.filing_id <> {ph}
+          AND EXISTS (
+            SELECT 1
+            FROM holdings h
+            WHERE h.filing_id = f.filing_id AND {visible}
+          )
+          {filing_cutoff}
+        """,
+        tuple(params),
+    )
+    best_id: int | None = None
+    best_rank: tuple[str, bool, int] | None = None
+    for filing_id, filed_date, filing_type in cursor:
+        if _is_amendment_filing_type(filing_type):
+            continue
+        rank = period_authority_sort_key(filed_date, filing_type, int(filing_id))
+        if best_rank is None or rank > best_rank:
+            best_id = int(filing_id)
+            best_rank = rank
+    return best_id
+
+
 def _select_authoritative_filings(
     manager_id: int, conn: Any, as_of: date | datetime | None = None
 ) -> list[tuple[Any, int]]:
@@ -107,6 +162,39 @@ def _fetch_holdings_for_filing(
     }
 
 
+def _fetch_authoritative_period_holdings(
+    conn: Any,
+    manager_id: int,
+    period_key: Any,
+    filing_id: int,
+    as_of: date | datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Holdings for the period reconciler, merging additions-only 13F-HR/A filings."""
+    amendment_holdings = _fetch_holdings_for_filing(conn, filing_id, as_of)
+    filing_columns = get_table_columns(conn, "filings")
+    filing_type: Any = None
+    if "type" in filing_columns:
+        row = conn.execute(
+            f"SELECT type FROM filings WHERE filing_id = {_placeholder(conn)}",
+            (filing_id,),
+        ).fetchone()
+        if row is not None:
+            filing_type = row[0]
+    if not _is_amendment_filing_type(filing_type):
+        return amendment_holdings
+    original_id = _original_filing_for_period(manager_id, period_key, conn, filing_id, as_of)
+    if original_id is None:
+        return amendment_holdings
+    original_holdings = _fetch_holdings_for_filing(conn, original_id, as_of)
+    if not original_holdings:
+        return amendment_holdings
+    if set(amendment_holdings).intersection(original_holdings):
+        return amendment_holdings
+    merged = dict(original_holdings)
+    merged.update(amendment_holdings)
+    return merged
+
+
 def _fetch_latest_sets(
     manager_id: int, conn: Any, as_of: date | datetime | None = None
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -124,10 +212,15 @@ def _fetch_latest_sets(
         raise SystemExit("Manager not found or has no filings")
     if len(authoritative) < 2:
         raise SystemExit("Need at least two filings to compute a diff")
-    current_filing_id = authoritative[0][1]
-    prior_filing_id = authoritative[1][1]
-    return _fetch_holdings_for_filing(conn, current_filing_id, as_of), _fetch_holdings_for_filing(
-        conn, prior_filing_id, as_of
+    current_period, current_filing_id = authoritative[0]
+    prior_period, prior_filing_id = authoritative[1]
+    return (
+        _fetch_authoritative_period_holdings(
+            conn, manager_id, current_period, current_filing_id, as_of
+        ),
+        _fetch_authoritative_period_holdings(
+            conn, manager_id, prior_period, prior_filing_id, as_of
+        ),
     )
 
 
