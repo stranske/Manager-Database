@@ -8,10 +8,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
+import adapters.edgar as edgar
 import etl.edgar_flow as flow
 from etl import point_in_time
 
@@ -223,9 +225,67 @@ class EmptyFilingAdapter:
         raise AssertionError("parse should not be called for empty filings")
 
 
+class AmendmentAdapter:
+    """Adapter that returns two quarters and an amendment with period_end and form."""
+
+    async def list_new_filings(self, cik, since):
+        return [
+            {
+                "accession": "Q4-2023",
+                "cik": cik,
+                "filed": "2024-02-01",
+                "form": "13F-HR",
+                "period_end": "2023-12-31",
+            },
+            {
+                "accession": "Q1-2024",
+                "cik": cik,
+                "filed": "2024-05-15",
+                "form": "13F-HR",
+                "period_end": "2024-03-31",
+            },
+            {
+                "accession": "Q1-2024-A",
+                "cik": cik,
+                "filed": "2024-05-20",
+                "form": "13F-HR/A",
+                "period_end": "2024-03-31",
+            },
+        ]
+
+    async def download(self, filing):
+        return f"<xml accession='{filing['accession']}'></xml>"
+
+    async def parse(self, raw):
+        accession = raw.split("'")[1]
+        if "Q4-2023" in accession:
+            return [
+                {"nameOfIssuer": "Apple", "cusip": "AAPL", "value": 1000, "sshPrnamt": 100},
+                {"nameOfIssuer": "Microsoft", "cusip": "MSFT", "value": 2000, "sshPrnamt": 200},
+            ]
+        elif "Q1-2024" in accession and "A" not in accession:
+            return [
+                {"nameOfIssuer": "Apple", "cusip": "AAPL", "value": 1100, "sshPrnamt": 110},
+                {"nameOfIssuer": "Microsoft", "cusip": "MSFT", "value": 2200, "sshPrnamt": 220},
+            ]
+        else:  # Amendment
+            return [
+                {"nameOfIssuer": "Apple", "cusip": "AAPL", "value": 1200, "sshPrnamt": 120},
+                {"nameOfIssuer": "Microsoft", "cusip": "MSFT", "value": 2400, "sshPrnamt": 240},
+            ]
+
+
 class MultiRowAdapter:
     async def list_new_filings(self, cik, since):
-        return [{"accession": "1", "cik": cik, "filed": "2024-05-01"}]
+        return [
+            {
+                "accession": "1",
+                "cik": cik,
+                "filed": "2024-05-01",
+                "form": "13F-HR",
+                "period_end": "2024-03-31",
+            }
+        ]
 
     async def download(self, filing):
         return "<xml></xml>"
@@ -255,6 +315,7 @@ class StrictPostgresConnection:
             "filing_id",
             "manager_id",
             "type",
+            "period_end",
             "filed_date",
             "source",
             "raw_key",
@@ -332,6 +393,7 @@ def _setup_relational_schema(db_path: Path, cik: str = "0", manager_id: int = 10
             filing_id INTEGER PRIMARY KEY AUTOINCREMENT,
             manager_id INTEGER NOT NULL,
             type TEXT NOT NULL,
+            period_end TEXT,
             filed_date TEXT,
             source TEXT,
             url TEXT,
@@ -578,6 +640,7 @@ async def test_fetch_and_store_uses_postgres_safe_persistence(monkeypatch):
             321,
             "13F-HR",
             "2024-05-01",
+            "2024-03-31",
             "edgar",
             put_calls[0]["Key"],
             '{"raw_key": "' + put_calls[0]["Key"] + '"}',
@@ -704,6 +767,195 @@ def test_holding_insert_without_recognized_columns_preserves_legacy_rows():
         conn.close()
 
 
+def test_upsert_filing_legacy_preserves_period_on_conflict_with_null(tmp_path):
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        # Insert a filing with a period_end
+        filing_id = flow._upsert_filing_legacy(
+            conn,
+            manager_id=1,
+            filing_type="13F-HR",
+            filed_date="2024-05-15",
+            raw_key="test-key",
+            period_end="2024-03-31",
+        )
+        assert filing_id > 0
+
+        # Replay with NULL period_end - should preserve existing period_end
+        filing_id2 = flow._upsert_filing_legacy(
+            conn,
+            manager_id=1,
+            filing_type="13F-HR",
+            filed_date="2024-05-15",
+            raw_key="test-key",
+            period_end=None,
+        )
+        assert filing_id2 == filing_id
+
+        # Check that period_end is still the original value
+        row = conn.execute("SELECT period_end FROM filings WHERE raw_key = 'test-key'").fetchone()
+        assert row[0] == "2024-03-31"
+    finally:
+        conn.close()
+
+
+def test_upsert_filing_legacy_preserves_period_on_conflict_with_null_postgres(monkeypatch):
+    conn = StrictPostgresConnection()
+    # Add storage_key to columns for this test
+    conn.columns = {k: v.copy() for k, v in conn.columns.items()}
+    conn.columns["filings"].add("storage_key")
+    monkeypatch.setattr(flow, "connect_db", lambda db_path: conn)
+    monkeypatch.setattr(flow, "DB_PATH", "postgres://manager-db")
+
+    # Insert a filing with a period_end
+    filing_id = flow._upsert_filing_legacy(
+        conn,
+        manager_id=321,
+        filing_type="13F-HR",
+        filed_date="2024-05-15",
+        raw_key="test-key",
+        period_end="2024-03-31",
+    )
+    assert filing_id > 0
+
+    # Check that the INSERT SQL includes period_end
+    # Skip the information_schema query and get the actual INSERT
+    insert_sql = next(sql for sql in conn.sql if "INSERT INTO filings" in sql)
+    assert "period_end" in insert_sql
+    assert "COALESCE" in insert_sql or "EXCLUDED.period_end" in insert_sql
+
+    # Count SQL statements before replay
+    sql_before_replay = len(conn.sql)
+
+    # Replay with NULL period_end - should preserve existing period_end
+    filing_id2 = flow._upsert_filing_legacy(
+        conn,
+        manager_id=321,
+        filing_type="13F-HR",
+        filed_date="2024-05-15",
+        raw_key="test-key",
+        period_end=None,
+    )
+    assert filing_id2 > 0
+
+    # Check that the UPDATE SQL from the replay includes COALESCE to preserve existing period_end
+    # Get only statements added by the replay call
+    replay_sql = conn.sql[sql_before_replay:]
+    update_sql_statements = [sql for sql in replay_sql if "DO UPDATE SET" in sql]
+    assert len(update_sql_statements) > 0, "Expected at least one UPDATE statement from replay"
+    update_sql = update_sql_statements[0]
+    assert "COALESCE(EXCLUDED.period_end, filings.period_end)" in update_sql
+
+    # Verify the period parameter in the replay INSERT is None
+    replay_params = conn.params[sql_before_replay:]
+    replay_inserts = [
+        params
+        for sql, params in zip(replay_sql, replay_params, strict=True)
+        if "INSERT INTO filings" in sql
+    ]
+    assert len(replay_inserts) == 1, "Expected exactly one INSERT statement from replay"
+    # params: manager_id, type, filed_date, period_end, source, raw_key, payload, storage_key
+    assert replay_inserts[0][3] is None
+    assert replay_inserts[0][5] == "test-key"
+
+
+def test_upsert_filing_legacy_new_filing_without_period_stores_null(tmp_path):
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        filing_id = flow._upsert_filing_legacy(
+            conn,
+            manager_id=1,
+            filing_type="13F-HR",
+            filed_date="2024-05-15",
+            raw_key="no-period-key",
+            period_end=None,
+        )
+        assert filing_id > 0
+        row = conn.execute(
+            "SELECT period_end, filed_date FROM filings WHERE raw_key = 'no-period-key'"
+        ).fetchone()
+        assert row == (None, "2024-05-15")
+    finally:
+        conn.close()
+
+
+def test_upsert_filing_legacy_new_filing_without_period_stores_null_postgres():
+    conn = StrictPostgresConnection()
+    filing_id = flow._upsert_filing_legacy(
+        conn,
+        manager_id=321,
+        filing_type="13F-HR",
+        filed_date="2024-05-15",
+        raw_key="no-period-key",
+        period_end=None,
+    )
+    assert filing_id > 0
+    inserts = [
+        params
+        for sql, params in zip(conn.sql, conn.params, strict=True)
+        if "INSERT INTO filings" in sql
+    ]
+    assert len(inserts) == 1
+    # params: manager_id, type, filed_date, period_end, source, raw_key, payload
+    assert inserts[0][2] == "2024-05-15"
+    assert inserts[0][3] is None
+    assert inserts[0][5] == "no-period-key"
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_store_then_diff_holdings_with_period_end(tmp_path, monkeypatch):
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path, cik="0", manager_id=1)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", AmendmentAdapter())
+
+    put_calls = []
+    monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: put_calls.append(kwargs))
+    monkeypatch.setattr(flow, "store_document", lambda raw, **kwargs: None)
+
+    async def fake_fire_alerts(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(flow, "fire_alerts_for_event", fake_fire_alerts)
+
+    # Execute the flow
+    await flow.fetch_and_store.fn("0", "2024-01-01")
+
+    # Now try to diff holdings
+    import diff_holdings as dh
+
+    result = dh.diff_holdings(1, str(db_path))
+    # Should have deltas for both AAPL and MSFT
+    assert len(result.deltas) > 0, "Expected deltas to be generated"
+
+    # Check that AAPL changed from 100 to 120 (using amendment, not original Q1 with 110)
+    aapl_deltas = [d for d in result.deltas if d["cusip"] == "AAPL"]
+    assert len(aapl_deltas) > 0, "Expected AAPL delta"
+    aapl_delta = aapl_deltas[0]
+    assert (
+        aapl_delta["shares_prev"] == 100
+    ), f"Expected AAPL shares_prev=100, got {aapl_delta['shares_prev']}"
+    assert (
+        aapl_delta["shares_curr"] == 120
+    ), f"Expected AAPL shares_curr=120, got {aapl_delta['shares_curr']}"
+
+    # Check that MSFT changed from 200 to 240 (using amendment, not original Q1 with 220)
+    msft_deltas = [d for d in result.deltas if d["cusip"] == "MSFT"]
+    assert len(msft_deltas) > 0, "Expected MSFT delta"
+    msft_delta = msft_deltas[0]
+    assert (
+        msft_delta["shares_prev"] == 200
+    ), f"Expected MSFT shares_prev=200, got {msft_delta['shares_prev']}"
+    assert (
+        msft_delta["shares_curr"] == 240
+    ), f"Expected MSFT shares_curr=240, got {msft_delta['shares_curr']}"
+
+
 @pytest.mark.parametrize("returned_row, expected_id", [(None, 0), ((None,), 0), ((42,), 42)])
 def test_postgres_upsert_preserves_storage_key(monkeypatch, returned_row, expected_id):
     conn = Mock()
@@ -714,7 +966,12 @@ def test_postgres_upsert_preserves_storage_key(monkeypatch, returned_row, expect
 
     conn.execute.assert_called_once()
     sql, params = conn.execute.call_args.args
-    assert "parsed_payload, storage_key) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)" in sql
+    # When period_end is not in columns (mocked to only have storage_key), it should not be in SQL
+    assert (
+        "manager_id, type, filed_date, source, raw_key, parsed_payload, storage_key) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)"
+        in sql
+    )
+    assert "period_end = EXCLUDED.period_end" not in sql
     assert "storage_key = EXCLUDED.storage_key" in sql
     assert params == (
         100,
@@ -795,6 +1052,302 @@ def test_reverse_order_original_keeps_amendment_current(monkeypatch, tmp_path):
         ] == [(10, 250)]
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_edgar_list_new_filings_with_amendment_returns_period_and_form(monkeypatch):
+    """Test that list_new_filings returns form and period_end for 13F-HR and 13F-HR/A filings."""
+    payload = {
+        "filings": {
+            "recent": {
+                "form": ["13F-HR", "13F-HR", "13F-HR/A"],
+                "filingDate": ["2024-02-01", "2024-05-15", "2024-05-20"],
+                "accessionNumber": ["0001-01", "0002-02", "0003-03"],
+                "reportDate": ["2023-12-31", "2024-03-31", "2024-03-31"],
+            }
+        }
+    }
+
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, *a, **k):
+            return httpx.Response(200, request=httpx.Request("GET", "x"), json=payload)
+
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
+    filings = await edgar.list_new_filings("1234", "2024-01-01")
+
+    assert len(filings) == 3
+    assert filings[0] == {
+        "accession": "0001-01",
+        "cik": "1234",
+        "filed": "2024-02-01",
+        "form": "13F-HR",
+        "period_end": "2023-12-31",
+    }
+    assert filings[1] == {
+        "accession": "0002-02",
+        "cik": "1234",
+        "filed": "2024-05-15",
+        "form": "13F-HR",
+        "period_end": "2024-03-31",
+    }
+    assert filings[2] == {
+        "accession": "0003-03",
+        "cik": "1234",
+        "filed": "2024-05-20",
+        "form": "13F-HR/A",
+        "period_end": "2024-03-31",
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_store_persists_period_end_and_amendment_type(monkeypatch, tmp_path):
+    """Test that fetch_and_store persists period_end and form (including amendment type) from adapter."""
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", AmendmentAdapter())
+
+    put_calls = []
+    monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: put_calls.append(kwargs))
+    monkeypatch.setattr(flow, "store_document", lambda raw, **kwargs: None)
+
+    async def fake_fire_alerts(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(flow, "fire_alerts_for_event", fake_fire_alerts)
+
+    # Execute the flow
+    await flow.fetch_and_store.fn("0", "2024-01-01")
+
+    # Read back from database
+    conn = sqlite3.connect(db_path)
+    filing_rows = conn.execute(
+        "SELECT type, period_end, filed_date, raw_key FROM filings ORDER BY filed_date"
+    ).fetchall()
+    conn.close()
+
+    # Verify: three source filings with correct types and periods
+    assert len(filing_rows) == 3
+    # Q4-2023 filing
+    assert filing_rows[0] == (
+        "13F-HR",
+        "2023-12-31",
+        "2024-02-01",
+        "raw/edgar/" + put_calls[0]["Key"].split("/")[-1],
+    )
+    # Q1-2024 filing
+    assert filing_rows[1] == (
+        "13F-HR",
+        "2024-03-31",
+        "2024-05-15",
+        "raw/edgar/" + put_calls[1]["Key"].split("/")[-1],
+    )
+    # Q1-2024/A amendment filing
+    assert filing_rows[2] == (
+        "13F-HR/A",
+        "2024-03-31",
+        "2024-05-20",
+        "raw/edgar/" + put_calls[2]["Key"].split("/")[-1],
+    )
+
+    # Verify: two distinct periods (2023-12-31 and 2024-03-31)
+    periods = {row[1] for row in filing_rows}
+    assert periods == {"2023-12-31", "2024-03-31"}
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_store_from_submissions_mock_reads_two_quarters_and_amendment_on_postgres(
+    monkeypatch,
+):
+    """Regression: PostgreSQL path ingestion from mocked submissions response.
+
+    Uses disposable PostgreSQL mock to verify period_end and amendment type
+    are persisted correctly through the PostgreSQL upsert path.
+    """
+    conn = StrictPostgresConnection()
+    # Add storage_key to columns for this test - copy to avoid mutating class attribute
+    conn.columns = {k: v.copy() for k, v in conn.columns.items()}
+    conn.columns["filings"].add("storage_key")
+    monkeypatch.setattr(flow, "connect_db", lambda db_path: conn)
+    monkeypatch.setattr(flow, "DB_PATH", "postgres://manager-db")
+
+    put_calls = []
+    monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: put_calls.append(kwargs))
+    monkeypatch.setattr(flow, "store_document", lambda raw, **kwargs: None)
+
+    async def fake_fire_alerts(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(flow, "fire_alerts_for_event", fake_fire_alerts)
+
+    # Mock the HTTP client for the submissions endpoint and downloads
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, **kwargs):
+            if "submissions/CIK" in str(url):
+                # Return submissions with two quarters and an amendment
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", str(url)),
+                    json={
+                        "filings": {
+                            "recent": {
+                                "form": ["13F-HR", "13F-HR", "13F-HR/A"],
+                                "filingDate": ["2024-02-01", "2024-05-15", "2024-05-20"],
+                                "accessionNumber": ["Q4-2023-acc", "Q1-2024-acc", "Q1-2024-A-acc"],
+                                "reportDate": ["2023-12-31", "2024-03-31", "2024-03-31"],
+                            }
+                        }
+                    },
+                )
+            # For download URLs, return mock XML with holdings
+            if "Archives/edgar" in str(url) or "primary_doc.xml" in str(url):
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", str(url)),
+                    text="<infoTable><nameOfIssuer>Apple</nameOfIssuer><cusip>AAPL</cusip><value>1000</value><shrsOrPrnAmt><sshPrnamt>100</sshPrnamt></shrsOrPrnAmt></infoTable>",
+                )
+            return httpx.Response(
+                200, request=httpx.Request("GET", str(url)), json={"filings": {"recent": {}}}
+            )
+
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
+
+    # Execute the flow
+    await flow.fetch_and_store.fn("0", "2024-01-01")
+
+    # Verify: three filings were inserted with correct types, periods, and storage_key
+    assert len(conn.filings) == 3
+
+    # Check each filing
+    # Q4-2023 filing
+    assert conn.filings[0][:5] == (321, "13F-HR", "2024-02-01", "2023-12-31", "edgar")
+
+    # Q1-2024 filing
+    assert conn.filings[1][:5] == (321, "13F-HR", "2024-05-15", "2024-03-31", "edgar")
+
+    # Q1-2024/A amendment filing
+    assert conn.filings[2][:5] == (321, "13F-HR/A", "2024-05-20", "2024-03-31", "edgar")
+
+    # Verify all have storage_key set
+    for filing in conn.filings:
+        assert len(filing) == 8
+        assert filing[7] == filing[5]  # storage_key equals raw_key
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_store_from_submissions_mock_reads_two_quarters_and_amendment(
+    monkeypatch, tmp_path
+):
+    """Regression: ingestion from mocked submissions response with two quarters and amendment.
+
+    Starts from a mocked submissions JSON response (not AmendmentAdapter), runs
+    fetch_and_store with no pre-seeded filings, and reads back two periods,
+    three source filings, and correct amendment type on SQLite.
+    """
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+
+    # Mock the submissions response
+    submissions_payload = {
+        "filings": {
+            "recent": {
+                "form": ["13F-HR", "13F-HR", "13F-HR/A"],
+                "filingDate": ["2024-02-01", "2024-05-15", "2024-05-20"],
+                "accessionNumber": ["Q4-2023-acc", "Q1-2024-acc", "Q1-2024-A-acc"],
+                "reportDate": ["2023-12-31", "2024-03-31", "2024-03-31"],
+            }
+        }
+    }
+
+    put_calls = []
+    monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: put_calls.append(kwargs))
+    monkeypatch.setattr(flow, "store_document", lambda raw, **kwargs: None)
+
+    async def fake_fire_alerts(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(flow, "fire_alerts_for_event", fake_fire_alerts)
+
+    # Mock the HTTP client for the submissions endpoint and downloads
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, **kwargs):
+            if "submissions/CIK" in str(url):
+                return httpx.Response(
+                    200, request=httpx.Request("GET", str(url)), json=submissions_payload
+                )
+            # For download URLs, return mock XML with holdings
+            if "Archives/edgar" in str(url) or "primary_doc.xml" in str(url):
+                # Return simple XML that the legacy parser can handle
+                return httpx.Response(
+                    200,
+                    request=httpx.Request("GET", str(url)),
+                    text="<infoTable><nameOfIssuer>Apple</nameOfIssuer><cusip>AAPL</cusip><value>1000</value><shrsOrPrnAmt><sshPrnamt>100</sshPrnamt></shrsOrPrnAmt></infoTable>",
+                )
+            # For any other URL (like EFTS), return empty
+            return httpx.Response(
+                200, request=httpx.Request("GET", str(url)), json={"filings": {"recent": {}}}
+            )
+
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
+
+    # Execute the flow
+    await flow.fetch_and_store.fn("0", "2024-01-01")
+
+    # Read back from database
+    conn = sqlite3.connect(db_path)
+    filing_rows = conn.execute(
+        "SELECT type, period_end, filed_date, raw_key FROM filings ORDER BY filed_date"
+    ).fetchall()
+    conn.close()
+
+    # Verify: three source filings with correct types and periods
+    assert len(filing_rows) == 3
+    # Q4-2023 filing
+    assert filing_rows[0] == (
+        "13F-HR",
+        "2023-12-31",
+        "2024-02-01",
+        "raw/edgar/" + put_calls[0]["Key"].split("/")[-1],
+    )
+    # Q1-2024 filing
+    assert filing_rows[1] == (
+        "13F-HR",
+        "2024-03-31",
+        "2024-05-15",
+        "raw/edgar/" + put_calls[1]["Key"].split("/")[-1],
+    )
+    # Q1-2024/A amendment filing
+    assert filing_rows[2] == (
+        "13F-HR/A",
+        "2024-03-31",
+        "2024-05-20",
+        "raw/edgar/" + put_calls[2]["Key"].split("/")[-1],
+    )
+
+    # Verify: two distinct periods (2023-12-31 and 2024-03-31)
+    periods = {row[1] for row in filing_rows}
+    assert periods == {"2023-12-31", "2024-03-31"}
 
 
 def test_edgar_replay_original_amendment_original_keeps_amendment(tmp_path):

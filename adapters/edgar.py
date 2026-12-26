@@ -21,7 +21,7 @@ from .base import tracked_call
 USER_AGENT = os.getenv("EDGAR_UA", "manager-intel/0.1")
 BASE_URL = "https://data.sec.gov"
 EFTS_URL = "https://efts.sec.gov/LATEST/search-index"
-DEFAULT_FORM_TYPES = ["13F-HR"]
+DEFAULT_FORM_TYPES = ["13F-HR", "13F-HR/A"]
 THIRTEEN_F_FORMS = {"13F-HR", "13F-HR/A", "13-F"}
 ACTIVISM_FORMS = {"SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A"}
 logger = logging.getLogger(__name__)
@@ -280,6 +280,9 @@ def _efts_hit_to_filing(hit: dict[str, object], cik: str) -> dict[str, str] | No
         or source.get("url")
         or ""
     ).strip()
+    period = str(
+        source.get("periodOfReport") or source.get("period") or source.get("reportDate") or ""
+    ).strip()
     if not form or not filed:
         return None
     filing: dict[str, str] = {
@@ -288,6 +291,8 @@ def _efts_hit_to_filing(hit: dict[str, object], cik: str) -> dict[str, str] | No
         "filed": filed,
         "form": form,
     }
+    if period:
+        filing["period_end"] = period
     if url:
         filing["url"] = url
     return filing
@@ -361,16 +366,21 @@ async def list_new_filings(
             forms = _json_iterable(recent.get("form"))
             dates = _json_iterable(recent.get("filingDate"))
             accessions = _json_iterable(recent.get("accessionNumber"))
-            for form, filed, accession in zip(forms, dates, accessions, strict=False):
+            periods = _json_iterable(recent.get("reportDate"))
+            for idx, (form, filed, accession) in enumerate(
+                zip(forms, dates, accessions, strict=False)
+            ):
                 normalized = _normalize_form_type(str(form))
                 if normalized in requested_forms and str(filed) > since:
-                    filings.append(
-                        {
-                            "accession": str(accession),
-                            "cik": cik,
-                            "filed": str(filed),
-                        }
-                    )
+                    filing_dict: dict[str, str] = {
+                        "accession": str(accession),
+                        "cik": cik,
+                        "filed": str(filed),
+                        "form": normalized,
+                    }
+                    if idx < len(periods) and periods[idx]:
+                        filing_dict["period_end"] = str(periods[idx])
+                    filings.append(filing_dict)
 
         activism_forms = [form for form in requested_forms if _is_activism_form(form)]
         if activism_forms:

@@ -151,7 +151,12 @@ async def test_fetch_step_with_mocked_http(monkeypatch, tmp_path):
     filings = await edgar.list_new_filings("0000000000", "2024-01-01")
 
     assert filings == [
-        {"accession": "0000000000-24-000001", "cik": "0000000000", "filed": "2024-05-01"}
+        {
+            "accession": "0000000000-24-000001",
+            "cik": "0000000000",
+            "filed": "2024-05-01",
+            "form": "13F-HR",
+        }
     ]
 
 

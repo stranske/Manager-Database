@@ -52,6 +52,7 @@ async def test_list_new_filings_filters_13f(monkeypatch):
                 "form": ["13F-HR", "10-K"],
                 "filingDate": ["2024-02-01", "2024-02-02"],
                 "accessionNumber": ["0001-01", "0002-02"],
+                "reportDate": ["2023-12-31", "2024-03-31"],
             }
         }
     }
@@ -69,7 +70,15 @@ async def test_list_new_filings_filters_13f(monkeypatch):
     monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
     filings = await edgar.list_new_filings("1234", "2024-01-01")
 
-    assert filings == [{"accession": "0001-01", "cik": "1234", "filed": "2024-02-01"}]
+    assert filings == [
+        {
+            "accession": "0001-01",
+            "cik": "1234",
+            "filed": "2024-02-01",
+            "form": "13F-HR",
+            "period_end": "2023-12-31",
+        }
+    ]
 
 
 @pytest.mark.asyncio
