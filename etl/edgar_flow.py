@@ -225,12 +225,7 @@ def _upsert_filing_legacy(
                 update_sets.append(f"{column} = COALESCE(excluded.{column}, {column})")
             else:
                 update_sets.append(f"{column} = excluded.{column}")
-        conflict_action = (
-            "DO UPDATE SET "
-            + ", ".join(update_sets)
-            if update_sets
-            else "DO NOTHING"
-        )
+        conflict_action = "DO UPDATE SET " + ", ".join(update_sets) if update_sets else "DO NOTHING"
         returning = " RETURNING filing_id" if "filing_id" in columns else ""
         row = conn.execute(
             f"INSERT INTO filings({', '.join(insert_columns)}) "
@@ -252,7 +247,11 @@ def _upsert_filing_legacy(
     storage_update = "storage_key = EXCLUDED.storage_key, " if "storage_key" in columns else ""
     period_column = ", period_end" if "period_end" in columns else ""
     period_value = ", %s" if "period_end" in columns else ""
-    period_update = "period_end = COALESCE(EXCLUDED.period_end, filings.period_end), " if "period_end" in columns else ""
+    period_update = (
+        "period_end = COALESCE(EXCLUDED.period_end, filings.period_end), "
+        if "period_end" in columns
+        else ""
+    )
     params: tuple[Any, ...] = (manager_id, filing_type, filed_date, "edgar", raw_key, payload)
     if "period_end" in columns:
         params = (manager_id, filing_type, filed_date, period_end, "edgar", raw_key, payload)
