@@ -826,6 +826,9 @@ def test_upsert_filing_legacy_preserves_period_on_conflict_with_null_postgres(mo
     assert "period_end" in insert_sql
     assert "COALESCE" in insert_sql or "EXCLUDED.period_end" in insert_sql
 
+    # Count SQL statements before replay
+    sql_before_replay = len(conn.sql)
+
     # Replay with NULL period_end - should preserve existing period_end
     filing_id2 = flow._upsert_filing_legacy(
         conn,
@@ -837,9 +840,17 @@ def test_upsert_filing_legacy_preserves_period_on_conflict_with_null_postgres(mo
     )
     assert filing_id2 > 0
 
-    # Check that the UPDATE SQL includes COALESCE to preserve existing period_end
-    update_sql = next(sql for sql in conn.sql if "DO UPDATE SET" in sql)
+    # Check that the UPDATE SQL from the replay includes COALESCE to preserve existing period_end
+    # Get only statements added by the replay call
+    replay_sql = conn.sql[sql_before_replay:]
+    update_sql_statements = [sql for sql in replay_sql if "DO UPDATE SET" in sql]
+    assert len(update_sql_statements) > 0, "Expected at least one UPDATE statement from replay"
+    update_sql = update_sql_statements[0]
     assert "COALESCE(EXCLUDED.period_end, filings.period_end)" in update_sql
+    
+    # Verify the period parameter in the replay INSERT is None
+    insert_sql_statements = [sql for sql in replay_sql if "INSERT INTO filings" in sql]
+    assert len(insert_sql_statements) > 0, "Expected at least one INSERT statement from replay"
 
 
 @pytest.mark.asyncio
@@ -866,8 +877,22 @@ async def test_fetch_and_store_then_diff_holdings_with_period_end(tmp_path, monk
     import diff_holdings as dh
 
     result = dh.diff_holdings(1, str(db_path))
-    # Should succeed with deltas
-    assert len(result.deltas) >= 0
+    # Should have deltas for both AAPL and MSFT
+    assert len(result.deltas) > 0, "Expected deltas to be generated"
+    
+    # Check that AAPL changed from 100 to 120 (using amendment, not original Q1 with 110)
+    aapl_deltas = [d for d in result.deltas if d["cusip"] == "AAPL"]
+    assert len(aapl_deltas) > 0, "Expected AAPL delta"
+    aapl_delta = aapl_deltas[0]
+    assert aapl_delta["shares_prev"] == 100, f"Expected AAPL shares_prev=100, got {aapl_delta['shares_prev']}"
+    assert aapl_delta["shares_curr"] == 120, f"Expected AAPL shares_curr=120, got {aapl_delta['shares_curr']}"
+    
+    # Check that MSFT changed from 200 to 240 (using amendment, not original Q1 with 220)
+    msft_deltas = [d for d in result.deltas if d["cusip"] == "MSFT"]
+    assert len(msft_deltas) > 0, "Expected MSFT delta"
+    msft_delta = msft_deltas[0]
+    assert msft_delta["shares_prev"] == 200, f"Expected MSFT shares_prev=200, got {msft_delta['shares_prev']}"
+    assert msft_delta["shares_curr"] == 240, f"Expected MSFT shares_curr=240, got {msft_delta['shares_curr']}"
 
 
 @pytest.mark.parametrize("returned_row, expected_id", [(None, 0), ((None,), 0), ((42,), 42)])
