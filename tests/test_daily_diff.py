@@ -1762,3 +1762,52 @@ def test_compute_manager_diffs_new_holdings_amendment_keeps_full_q1_snapshot(tmp
     }
     assert delta_types == {"ADD"}
     conn.close()
+
+
+def test_new_holdings_amendment_merges_with_prior_restatement_not_original(tmp_path):
+    """NEW HOLDINGS additions reconcile against the latest earlier 13F-HR/A, not the first original."""
+    from diff_holdings import _fetch_latest_sets
+
+    conn = sqlite3.connect(tmp_path / "restate_then_new.db")
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, "
+        "type TEXT, period_end TEXT, filed_date TEXT, source TEXT, raw_key TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "filing_id INTEGER, cusip TEXT, name_of_issuer TEXT, "
+        "shares INTEGER, value_usd REAL)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'M', '0000000001')")
+    period = "2024-03-31"
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key) "
+        "VALUES (?, 1, ?, ?, ?, 'edgar', '')",
+        [
+            (1, "13F-HR", period, "2024-05-01"),
+            (2, "13F-HR/A", period, "2024-05-05"),
+            (3, "13F-HR/A", period, "2024-05-10"),
+            (4, "13F-HR", "2023-12-31", "2024-02-01"),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) VALUES (?, ?, ?, ?, ?)",
+        [
+            (1, "OLD000001", "Old", 10, 100),
+            (2, "RST000001", "Restated A", 20, 200),
+            (2, "RST000002", "Restated B", 21, 210),
+            (3, "NEW000001", "Added", 30, 300),
+            (4, "PRIOR0001", "Prior", 5, 50),
+        ],
+    )
+    conn.commit()
+
+    latest, _prior = _fetch_latest_sets(1, conn)
+    assert set(latest) == {"RST000001", "RST000002", "NEW000001"}
+    assert "OLD000001" not in latest
+    conn.close()

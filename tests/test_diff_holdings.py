@@ -683,6 +683,12 @@ def test_deliberate_break_julianday_filing_authority_breaks_adjacent_microsecond
         return f"julianday({col}) <= julianday({marker})", marker
 
     monkeypatch.setattr(diff_holdings_module, "_instant_compare_sql", julianday_instant_compare_sql)
+    # Wrong as-of bind order made preceding lookup miss; keep that failure mode for #2042.
+    monkeypatch.setattr(
+        diff_holdings_module,
+        "_preceding_authoritative_filing_for_period",
+        lambda *_args, **_kwargs: None,
+    )
 
     conn = open_adjacent_microsecond_amendment_conn()
     just_before = JUST_BEFORE_AMENDMENT

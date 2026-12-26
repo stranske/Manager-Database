@@ -213,6 +213,11 @@ def test_issue_2042_julianday_regresses_adjacent_microsecond_authority_test(monk
         return f"julianday({col}) <= julianday({marker})", marker
 
     monkeypatch.setattr(diff_holdings_module, "_instant_compare_sql", julianday_instant_compare_sql)
+    monkeypatch.setattr(
+        diff_holdings_module,
+        "_preceding_authoritative_filing_for_period",
+        lambda *_args, **_kwargs: None,
+    )
     with pytest.raises(AssertionError):
         diff_holdings_tests.test_adjacent_microsecond_amendment_authority_governs_at_instant_only()
 

@@ -33,14 +33,29 @@ def _is_amendment_filing_type(filing_type: Any) -> bool:
     return str(filing_type or "").strip().upper().endswith("/A")
 
 
-def _original_filing_for_period(
+def _row_value(row: Any, index: int = 0) -> Any:
+    if hasattr(row, "keys"):
+        keys = list(row.keys())
+        return row[keys[index]] if keys else None
+    return row[index]
+
+
+def _execute_fetchone(conn: Any, sql: str, params: tuple[Any, ...]) -> Any | None:
+    cursor = conn.execute(sql, params)
+    if hasattr(cursor, "fetchone"):
+        return cursor.fetchone()
+    rows = cursor.fetchall()
+    return rows[0] if rows else None
+
+
+def _preceding_authoritative_filing_for_period(
     manager_id: int,
     period_key: Any,
     conn: Any,
     amendment_filing_id: int,
     as_of: date | datetime | None = None,
 ) -> int | None:
-    """Return the authoritative non-amendment filing for the same reporting period."""
+    """Return the highest-authority filing for the period strictly below ``amendment_filing_id``."""
     ph = _placeholder(conn)
     filing_columns = get_table_columns(conn, "filings")
     period_column = "period_end" if "period_end" in filing_columns else "filed_date"
@@ -51,11 +66,23 @@ def _original_filing_for_period(
         visible, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
         visible_params = (_as_of_literal(_normalize_as_of(as_of)),)
     filing_cutoff = f"AND f.filed_date <= {ph}" if as_of is not None else ""
-    type_expr = "f.type" if "type" in filing_columns else "NULL"
+    type_column = "type" if "type" in filing_columns else None
+    type_expr = f"f.{type_column}" if type_column else "NULL"
     params: list[Any] = [manager_id, period_key, amendment_filing_id]
+    params.extend(visible_params)
     if as_of is not None:
         params.append(_normalize_as_of(as_of).date().isoformat())
-    params.extend(visible_params)
+    amend_type_sql = type_column if type_column else "NULL"
+    amend_row = _execute_fetchone(
+        conn,
+        f"SELECT filed_date, {amend_type_sql} FROM filings WHERE filing_id = {ph}",
+        (amendment_filing_id,),
+    )
+    if amend_row is None:
+        return None
+    amendment_rank = period_authority_sort_key(
+        _row_value(amend_row, 0), _row_value(amend_row, 1), int(amendment_filing_id)
+    )
     cursor = conn.execute(
         f"""
         SELECT f.filing_id, f.filed_date, {type_expr}
@@ -75,9 +102,9 @@ def _original_filing_for_period(
     best_id: int | None = None
     best_rank: tuple[str, bool, int] | None = None
     for filing_id, filed_date, filing_type in cursor:
-        if _is_amendment_filing_type(filing_type):
-            continue
         rank = period_authority_sort_key(filed_date, filing_type, int(filing_id))
+        if rank >= amendment_rank:
+            continue
         if best_rank is None or rank > best_rank:
             best_id = int(filing_id)
             best_rank = rank
@@ -174,23 +201,29 @@ def _fetch_authoritative_period_holdings(
     filing_columns = get_table_columns(conn, "filings")
     filing_type: Any = None
     if "type" in filing_columns:
-        row = conn.execute(
+        row = _execute_fetchone(
+            conn,
             f"SELECT type FROM filings WHERE filing_id = {_placeholder(conn)}",
             (filing_id,),
-        ).fetchone()
+        )
         if row is not None:
-            filing_type = row[0]
+            filing_type = _row_value(row, 0)
     if not _is_amendment_filing_type(filing_type):
         return amendment_holdings
-    original_id = _original_filing_for_period(manager_id, period_key, conn, filing_id, as_of)
-    if original_id is None:
+    preceding_id = _preceding_authoritative_filing_for_period(
+        manager_id, period_key, conn, filing_id, as_of
+    )
+    if preceding_id is None:
         return amendment_holdings
-    original_holdings = _fetch_holdings_for_filing(conn, original_id, as_of)
-    if not original_holdings:
+    preceding_holdings = _fetch_holdings_for_filing(conn, preceding_id, as_of)
+    if not preceding_holdings:
         return amendment_holdings
-    if set(amendment_holdings).intersection(original_holdings):
+    if set(amendment_holdings).intersection(preceding_holdings):
         return amendment_holdings
-    merged = dict(original_holdings)
+    # NEW HOLDINGS-style amendments list only additions and are smaller than the prior snapshot.
+    if len(amendment_holdings) >= len(preceding_holdings):
+        return amendment_holdings
+    merged = dict(preceding_holdings)
     merged.update(amendment_holdings)
     return merged
 
