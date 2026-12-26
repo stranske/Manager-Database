@@ -192,7 +192,12 @@ def _ensure_legacy_tables(conn: Any) -> None:
 
 
 def _upsert_filing_legacy(
-    conn: Any, manager_id: int | None, filing_type: str, filed_date: str | None, raw_key: str
+    conn: Any,
+    manager_id: int | None,
+    filing_type: str,
+    filed_date: str | None,
+    raw_key: str,
+    period_end: str | None = None,
 ) -> int:
     if manager_id is None:
         return 0
@@ -203,6 +208,7 @@ def _upsert_filing_legacy(
             "manager_id": manager_id,
             "type": filing_type,
             "filed_date": filed_date,
+            "period_end": period_end,
             "source": "edgar",
             "raw_key": raw_key,
             "storage_key": raw_key,
@@ -236,18 +242,25 @@ def _upsert_filing_legacy(
     columns = get_table_columns(conn, "filings")
     storage_columns = ", storage_key" if "storage_key" in columns else ""
     storage_values = ", %s" if "storage_key" in columns else ""
-    storage_update = ", storage_key = EXCLUDED.storage_key" if "storage_key" in columns else ""
+    storage_update = "storage_key = EXCLUDED.storage_key, " if "storage_key" in columns else ""
+    period_column = ", period_end" if "period_end" in columns else ""
+    period_value = ", %s" if "period_end" in columns else ""
+    period_update = "period_end = EXCLUDED.period_end, " if "period_end" in columns else ""
     params: tuple[Any, ...] = (manager_id, filing_type, filed_date, "edgar", raw_key, payload)
-    if "storage_key" in columns:
+    if "period_end" in columns:
+        params = (manager_id, filing_type, filed_date, period_end, "edgar", raw_key, payload)
+        if "storage_key" in columns:
+            params = (*params, raw_key)
+    elif "storage_key" in columns:
         params = (*params, raw_key)
     row = conn.execute(
-        "INSERT INTO filings(manager_id, type, filed_date, source, raw_key, parsed_payload"
-        f"{storage_columns}) VALUES (%s, %s, %s, %s, %s, %s::jsonb{storage_values}) "
+        f"INSERT INTO filings(manager_id, type, filed_date{period_column}, source, raw_key, parsed_payload{storage_columns}) VALUES (%s, %s, %s{period_value}, %s, %s, %s::jsonb{storage_values}) "
         "ON CONFLICT (raw_key) WHERE raw_key IS NOT NULL DO UPDATE SET "
         "manager_id = EXCLUDED.manager_id, "
         "type = EXCLUDED.type, "
         "filed_date = EXCLUDED.filed_date, "
-        f"parsed_payload = EXCLUDED.parsed_payload{storage_update} "
+        f"{period_update}{storage_update} "
+        "parsed_payload = EXCLUDED.parsed_payload, "
         "RETURNING filing_id",
         params,
     ).fetchone()
@@ -536,12 +549,14 @@ async def fetch_and_store(cik: str, since: str):
                 is not None
             )
             filing_type = str(filing.get("form") or "13F-HR")
+            period_end = filing.get("period_end")
             filing_id = _upsert_filing_legacy(
                 conn,
                 manager_id=manager_id,
                 filing_type=filing_type,
                 filed_date=filing.get("filed"),
                 raw_key=raw_key,
+                period_end=period_end,
             )
             _replace_holdings_for_filing(
                 conn,

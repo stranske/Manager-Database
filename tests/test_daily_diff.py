@@ -1500,3 +1500,6 @@ def test_inventory_accepts_discoverable_test_class_evidence():
     )
     source += "\nclass TestDeliveryEvidence:\n    async def test_emit_news_spike_alerts_groups_items_by_manager(self):\n        pass\n"
     assert _dispatch_inventory_errors(overrides={path: source}) == []
+
+
+# TODO: Add test for amendment handling in daily diff (issue #2056)

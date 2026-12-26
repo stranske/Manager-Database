@@ -8,10 +8,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
+import adapters.edgar as edgar
 import etl.edgar_flow as flow
 from etl import point_in_time
 
@@ -223,9 +225,67 @@ class EmptyFilingAdapter:
         raise AssertionError("parse should not be called for empty filings")
 
 
+class AmendmentAdapter:
+    """Adapter that returns two quarters and an amendment with period_end and form."""
+
+    async def list_new_filings(self, cik, since):
+        return [
+            {
+                "accession": "Q4-2023",
+                "cik": cik,
+                "filed": "2024-02-01",
+                "form": "13F-HR",
+                "period_end": "2023-12-31",
+            },
+            {
+                "accession": "Q1-2024",
+                "cik": cik,
+                "filed": "2024-05-15",
+                "form": "13F-HR",
+                "period_end": "2024-03-31",
+            },
+            {
+                "accession": "Q1-2024-A",
+                "cik": cik,
+                "filed": "2024-05-20",
+                "form": "13F-HR/A",
+                "period_end": "2024-03-31",
+            },
+        ]
+
+    async def download(self, filing):
+        return f"<xml accession='{filing['accession']}'></xml>"
+
+    async def parse(self, raw):
+        accession = raw.split("'")[1]
+        if "Q4-2023" in accession:
+            return [
+                {"nameOfIssuer": "Apple", "cusip": "AAPL", "value": 1000, "sshPrnamt": 100},
+                {"nameOfIssuer": "Microsoft", "cusip": "MSFT", "value": 2000, "sshPrnamt": 200},
+            ]
+        elif "Q1-2024" in accession and "A" not in accession:
+            return [
+                {"nameOfIssuer": "Apple", "cusip": "AAPL", "value": 1100, "sshPrnamt": 110},
+                {"nameOfIssuer": "Microsoft", "cusip": "MSFT", "value": 2200, "sshPrnamt": 220},
+            ]
+        else:  # Amendment
+            return [
+                {"nameOfIssuer": "Apple", "cusip": "AAPL", "value": 1200, "sshPrnamt": 120},
+                {"nameOfIssuer": "Microsoft", "cusip": "MSFT", "value": 2400, "sshPrnamt": 240},
+            ]
+
+
 class MultiRowAdapter:
     async def list_new_filings(self, cik, since):
-        return [{"accession": "1", "cik": cik, "filed": "2024-05-01"}]
+        return [
+            {
+                "accession": "1",
+                "cik": cik,
+                "filed": "2024-05-01",
+                "form": "13F-HR",
+                "period_end": "2024-03-31",
+            }
+        ]
 
     async def download(self, filing):
         return "<xml></xml>"
@@ -255,6 +315,7 @@ class StrictPostgresConnection:
             "filing_id",
             "manager_id",
             "type",
+            "period_end",
             "filed_date",
             "source",
             "raw_key",
@@ -332,6 +393,7 @@ def _setup_relational_schema(db_path: Path, cik: str = "0", manager_id: int = 10
             filing_id INTEGER PRIMARY KEY AUTOINCREMENT,
             manager_id INTEGER NOT NULL,
             type TEXT NOT NULL,
+            period_end TEXT,
             filed_date TEXT,
             source TEXT,
             url TEXT,
@@ -578,6 +640,7 @@ async def test_fetch_and_store_uses_postgres_safe_persistence(monkeypatch):
             321,
             "13F-HR",
             "2024-05-01",
+            "2024-03-31",
             "edgar",
             put_calls[0]["Key"],
             '{"raw_key": "' + put_calls[0]["Key"] + '"}',
@@ -714,7 +777,12 @@ def test_postgres_upsert_preserves_storage_key(monkeypatch, returned_row, expect
 
     conn.execute.assert_called_once()
     sql, params = conn.execute.call_args.args
-    assert "parsed_payload, storage_key) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)" in sql
+    # When period_end is not in columns (mocked to only have storage_key), it should not be in SQL
+    assert (
+        "manager_id, type, filed_date, source, raw_key, parsed_payload, storage_key) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)"
+        in sql
+    )
+    assert "period_end = EXCLUDED.period_end" not in sql
     assert "storage_key = EXCLUDED.storage_key" in sql
     assert params == (
         100,
@@ -795,6 +863,114 @@ def test_reverse_order_original_keeps_amendment_current(monkeypatch, tmp_path):
         ] == [(10, 250)]
     finally:
         conn.close()
+
+
+@pytest.mark.asyncio
+async def test_edgar_list_new_filings_with_amendment_returns_period_and_form(monkeypatch):
+    """Test that list_new_filings returns form and period_end for 13F-HR and 13F-HR/A filings."""
+    payload = {
+        "filings": {
+            "recent": {
+                "form": ["13F-HR", "13F-HR", "13F-HR/A"],
+                "filingDate": ["2024-02-01", "2024-05-15", "2024-05-20"],
+                "accessionNumber": ["0001-01", "0002-02", "0003-03"],
+                "periodOfReport": ["2023-12-31", "2024-03-31", "2024-03-31"],
+            }
+        }
+    }
+
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, *a, **k):
+            return httpx.Response(200, request=httpx.Request("GET", "x"), json=payload)
+
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
+    filings = await edgar.list_new_filings("1234", "2024-01-01")
+
+    assert len(filings) == 3
+    assert filings[0] == {
+        "accession": "0001-01",
+        "cik": "1234",
+        "filed": "2024-02-01",
+        "form": "13F-HR",
+        "period_end": "2023-12-31",
+    }
+    assert filings[1] == {
+        "accession": "0002-02",
+        "cik": "1234",
+        "filed": "2024-05-15",
+        "form": "13F-HR",
+        "period_end": "2024-03-31",
+    }
+    assert filings[2] == {
+        "accession": "0003-03",
+        "cik": "1234",
+        "filed": "2024-05-20",
+        "form": "13F-HR/A",
+        "period_end": "2024-03-31",
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_store_persists_period_end_and_amendment_type(monkeypatch, tmp_path):
+    """Test that fetch_and_store persists period_end and form (including amendment type) from adapter."""
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", AmendmentAdapter())
+
+    put_calls = []
+    monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: put_calls.append(kwargs))
+    monkeypatch.setattr(flow, "store_document", lambda raw, **kwargs: None)
+
+    async def fake_fire_alerts(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(flow, "fire_alerts_for_event", fake_fire_alerts)
+
+    # Execute the flow
+    await flow.fetch_and_store.fn("0", "2024-01-01")
+
+    # Read back from database
+    conn = sqlite3.connect(db_path)
+    filing_rows = conn.execute(
+        "SELECT type, period_end, filed_date, raw_key FROM filings ORDER BY filed_date"
+    ).fetchall()
+    conn.close()
+
+    # Verify: three source filings with correct types and periods
+    assert len(filing_rows) == 3
+    # Q4-2023 filing
+    assert filing_rows[0] == (
+        "13F-HR",
+        "2023-12-31",
+        "2024-02-01",
+        "raw/edgar/" + put_calls[0]["Key"].split("/")[-1],
+    )
+    # Q1-2024 filing
+    assert filing_rows[1] == (
+        "13F-HR",
+        "2024-03-31",
+        "2024-05-15",
+        "raw/edgar/" + put_calls[1]["Key"].split("/")[-1],
+    )
+    # Q1-2024/A amendment filing
+    assert filing_rows[2] == (
+        "13F-HR/A",
+        "2024-03-31",
+        "2024-05-20",
+        "raw/edgar/" + put_calls[2]["Key"].split("/")[-1],
+    )
+
+    # Verify: two distinct periods (2023-12-31 and 2024-03-31)
+    periods = {row[1] for row in filing_rows}
+    assert periods == {"2023-12-31", "2024-03-31"}
 
 
 def test_edgar_replay_original_amendment_original_keeps_amendment(tmp_path):
