@@ -10,6 +10,7 @@ import pytest
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 from alerts.db import ensure_alert_tables
+from diff_holdings import diff_holdings
 from etl.daily_diff_flow import compute_manager_diffs, daily_diff_flow
 from tools.run_contract import RunResult
 
@@ -1622,6 +1623,12 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
     monkeypatch.setattr(flow_module, "connect_db", connect)
     monkeypatch.setattr(integration, "build_configured_channels", lambda: channels)
 
+    with sqlite3.connect(db_path) as conn:
+        before_amendment = diff_holdings(1, conn, as_of=date(2024, 5, 16))
+        aapl_before = [d for d in before_amendment.deltas if d["cusip"] == "AAPL"]
+        assert len(aapl_before) == 1, f"Expected one AAPL delta, got {aapl_before}"
+        assert aapl_before[0]["shares_curr"] == 110
+
     # Run daily diff after amendment is filed (2024-05-20)
     # The amendment should be used as the authoritative filing for Q1-2024
     daily_diff_flow.fn(date="2024-05-21")
@@ -1661,6 +1668,3 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
         assert (
             alert_count_after == 1
         ), f"Expected 1 alert history entry after replay, got {alert_count_after}"
-
-
-# TODO: Add test for mixed legacy/null-period case in daily diff (issue #2056)

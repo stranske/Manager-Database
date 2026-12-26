@@ -259,16 +259,15 @@ def _upsert_filing_legacy(
             params = (*params, raw_key)
     elif "storage_key" in columns:
         params = (*params, raw_key)
-    where_clause = "WHERE raw_key IS NOT NULL" if "raw_key" in columns else ""
+    conflict_predicate = " WHERE raw_key IS NOT NULL" if "raw_key" in columns else ""
     row = conn.execute(
         f"INSERT INTO filings(manager_id, type, filed_date{period_column}, source, raw_key, parsed_payload{storage_columns}) VALUES (%s, %s, %s{period_value}, %s, %s, %s::jsonb{storage_values}) "
-        "ON CONFLICT (raw_key) DO UPDATE SET "
+        f"ON CONFLICT (raw_key){conflict_predicate} DO UPDATE SET "
         "manager_id = EXCLUDED.manager_id, "
         "type = EXCLUDED.type, "
         "filed_date = EXCLUDED.filed_date, "
         f"{period_update}{storage_update} "
         "parsed_payload = EXCLUDED.parsed_payload "
-        f"{where_clause} "
         "RETURNING filing_id",
         params,
     ).fetchone()
