@@ -2102,6 +2102,191 @@ async def test_fetch_and_store_new_holdings_amendment_bitemporal_then_compute_ma
 
 
 @pytest.mark.asyncio
+async def test_fetch_and_store_new_holdings_amendment_from_separate_sec_documents(
+    monkeypatch, tmp_path
+):
+    """Real SEC 13F filings split the cover page and the holdings into separate documents.
+
+    ``primary_doc.xml`` carries ``<amendmentType>`` and no ``<infoTable>`` rows; the
+    namespaced ``<informationTable>`` carries holdings and no ``<amendmentType>``. A Q1
+    NEW HOLDINGS amendment must add its 3 rows to the 200 original Q1 positions (#2073).
+    """
+    from diff_holdings import _fetch_latest_sets
+    from etl.daily_diff_flow import compute_manager_diffs
+
+    db_path = tmp_path / "edgar_nh_split_documents.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE);
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY,
+            manager_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            period_end TEXT,
+            filed_date TEXT,
+            source TEXT NOT NULL,
+            url TEXT,
+            raw_key TEXT UNIQUE,
+            storage_key TEXT,
+            parsed_payload TEXT,
+            schema_version INTEGER,
+            amendment_type TEXT
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filing_id INTEGER NOT NULL,
+            cusip TEXT,
+            name_of_issuer TEXT,
+            shares INTEGER,
+            value_usd REAL,
+            content_hash TEXT,
+            knowledge_time TEXT NOT NULL,
+            superseded_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE daily_diffs (
+            diff_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            manager_id INTEGER NOT NULL,
+            report_date TEXT NOT NULL,
+            cusip TEXT NOT NULL,
+            name_of_issuer TEXT,
+            delta_type TEXT NOT NULL,
+            shares_prev INTEGER,
+            shares_curr INTEGER,
+            value_prev REAL,
+            value_curr REAL
+        );
+        INSERT INTO managers(manager_id, name, cik) VALUES (1, 'TestFund', '0000000001');
+    """)
+    conn.commit()
+    conn.close()
+
+    def _cover_page(form: str, period: str, amendment_type: str | None = None) -> str:
+        amendment = (
+            "<isAmendment>true</isAmendment><amendmentNo>1</amendmentNo>"
+            f"<amendmentInfo><amendmentType>{amendment_type}</amendmentType></amendmentInfo>"
+            if amendment_type
+            else "<isAmendment>false</isAmendment>"
+        )
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<edgarSubmission xmlns="http://www.sec.gov/edgar/thirteenffiler" '
+            'xmlns:com="http://www.sec.gov/edgar/common">'
+            f"<headerData><submissionType>{form}</submissionType></headerData>"
+            f"<formData><coverPage><reportCalendarOrQuarter>{period}</reportCalendarOrQuarter>"
+            f"{amendment}</coverPage></formData></edgarSubmission>"
+        )
+
+    def _information_table(items: list[tuple[str, str, int, int]]) -> str:
+        rows_xml = "".join(
+            f"<infoTable><nameOfIssuer>{name}</nameOfIssuer><titleOfClass>COM</titleOfClass>"
+            f"<cusip>{cusip}</cusip><value>{val}</value><shrsOrPrnAmt><sshPrnamt>{sh}"
+            "</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt>"
+            "<investmentDiscretion>SOLE</investmentDiscretion></infoTable>"
+            for cusip, name, sh, val in items
+        )
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?><informationTable '
+            'xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable">'
+            f"{rows_xml}</informationTable>"
+        )
+
+    orig_items = [(f"C{i:07d}", f"Issuer {i}", 100, 1000) for i in range(200)]
+    new_items = [(f"NEW00000{i}", f"New {i}", 50, 500) for i in range(1, 4)]
+    folder = "https://www.sec.gov/Archives/edgar/data/1"
+    # Filers name the Information Table freely, so the flow must discover it per filing.
+    documents = {
+        f"{folder}/000000000124000001/primary_doc.xml": _cover_page("13F-HR", "12-31-2023"),
+        f"{folder}/000000000124000001/infotable.xml": _information_table(orig_items),
+        f"{folder}/000000000124000002/primary_doc.xml": _cover_page("13F-HR", "03-31-2024"),
+        f"{folder}/000000000124000002/form13fInfoTable.xml": _information_table(orig_items),
+        f"{folder}/000000000124000003/primary_doc.xml": _cover_page(
+            "13F-HR/A", "03-31-2024", amendment_type="NEW HOLDINGS"
+        ),
+        f"{folder}/000000000124000003/46994.xml": _information_table(new_items),
+    }
+
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, **kwargs):
+            url = str(url)
+            request = httpx.Request("GET", url)
+            if "submissions/CIK" in url:
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        "filings": {
+                            "recent": {
+                                "form": ["13F-HR", "13F-HR", "13F-HR/A"],
+                                "filingDate": ["2024-02-01", "2024-05-01", "2024-05-10"],
+                                "accessionNumber": [
+                                    "0000000001-24-000001",
+                                    "0000000001-24-000002",
+                                    "0000000001-24-000003",
+                                ],
+                                "reportDate": ["2023-12-31", "2024-03-31", "2024-03-31"],
+                            }
+                        }
+                    },
+                )
+            if url.endswith("/index.json"):
+                prefix = url.removesuffix("index.json")
+                names = [key.removeprefix(prefix) for key in documents if key.startswith(prefix)]
+                items = [{"name": name, "type": "text/xml"} for name in names]
+                items.append({"name": f"{prefix.rsplit('/', 2)[-2]}-index.htm", "type": "text"})
+                return httpx.Response(200, request=request, json={"directory": {"item": items}})
+            if url in documents:
+                return httpx.Response(200, request=request, text=documents[url])
+            raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(edgar, "EDGAR_MIN_REQUEST_INTERVAL", 0)
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", edgar)
+    monkeypatch.setattr(flow, "resolve_holding_identifiers", Mock())
+    put_object = Mock()
+    monkeypatch.setattr(flow.S3, "put_object", put_object)
+    monkeypatch.setattr(flow, "store_document", Mock())
+    monkeypatch.setattr(flow, "fire_alerts_for_event", AsyncMock(return_value=[]))
+
+    await flow.fetch_and_store.fn("0000000001", "2024-01-01")
+
+    with sqlite3.connect(db_path) as conn:
+        filings = conn.execute(
+            "SELECT type, period_end, amendment_type, "
+            "(SELECT COUNT(*) FROM holdings h WHERE h.filing_id = f.filing_id) "
+            "FROM filings f ORDER BY filed_date"
+        ).fetchall()
+        assert filings == [
+            ("13F-HR", "2023-12-31", None, 200),
+            ("13F-HR", "2024-03-31", None, 200),
+            ("13F-HR/A", "2024-03-31", "NEW HOLDINGS", 3),
+        ]
+        latest, prior = _fetch_latest_sets(1, conn)
+        assert len(prior) == 200
+        assert len(latest) == 203
+        assert compute_manager_diffs.fn(1, "2024-05-11", conn) == 3
+        delta_types = {
+            row[0]
+            for row in conn.execute(
+                "SELECT delta_type FROM daily_diffs WHERE manager_id=1 AND report_date='2024-05-11'"
+            )
+        }
+        assert delta_types == {"ADD"}
+    # The cover page and the Information Table are both retained as raw evidence.
+    stored_keys = [call.kwargs["Key"] for call in put_object.call_args_list]
+    assert sum(key.endswith("_infotable.xml") for key in stored_keys) == 3
+    assert len(stored_keys) == 6
+
+
+@pytest.mark.asyncio
 async def test_reingest_repairs_previously_superseded_new_holdings_baseline(monkeypatch, tmp_path):
     """Re-ingesting a stored NEW HOLDINGS amendment repairs its superseded baseline despite matching content_hash."""
     import hashlib

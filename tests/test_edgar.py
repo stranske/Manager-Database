@@ -165,3 +165,27 @@ async def test_request_with_retry_recovers_from_request_error(monkeypatch):
 )
 def test_parse_13f_amendment_type(raw_xml, expected):
     assert edgar.parse_13f_amendment_type(raw_xml) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("form", "primary_document"),
+    [
+        ("SC 13D", None),
+        (
+            "13F-HR",
+            "<edgarSubmission><informationTable><infoTable><cusip>123456789</cusip>"
+            "</infoTable></informationTable></edgarSubmission>",
+        ),
+    ],
+)
+async def test_download_information_table_skips_without_separate_holdings(
+    monkeypatch, form, primary_document
+):
+    class FailingClient:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("no SEC request expected")
+
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", FailingClient)
+    filing = {"accession": "0000000001-24-000001", "cik": "1", "form": form}
+    assert await edgar.download_information_table(filing, primary_document) is None

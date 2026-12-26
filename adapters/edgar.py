@@ -452,6 +452,71 @@ async def download(filing: dict[str, str]) -> str:
         return response.text
 
 
+def _is_information_table_xml(raw: str) -> bool:
+    try:
+        root = ET.fromstring(raw.strip())
+    except ET.ParseError:
+        return False
+    return _xml_local_name(str(root.tag)) == "informationtable"
+
+
+def _is_13f_cover_page_only(raw: str) -> bool:
+    try:
+        root = ET.fromstring(raw.strip())
+    except ET.ParseError:
+        return False
+    if _xml_local_name(str(root.tag)) != "edgarsubmission":
+        return False
+    return not any(_xml_local_name(str(elem.tag)) == "infotable" for elem in root.iter())
+
+
+def _information_table_candidates(index_payload: Any) -> list[str]:
+    directory = _json_mapping(_json_mapping(index_payload).get("directory"))
+    names = [
+        str(_json_mapping(item).get("name") or "") for item in _json_iterable(directory.get("item"))
+    ]
+    xml_names = [
+        name for name in names if name.lower().endswith(".xml") and name != "primary_doc.xml"
+    ]
+    # SEC lets filers name the Information Table freely; try the conventional names first.
+    preferred = [name for name in xml_names if "info" in name.lower()]
+    return preferred + [name for name in xml_names if name not in preferred]
+
+
+async def download_information_table(
+    filing: dict[str, str], primary_document: str | None = None
+) -> str | None:
+    """Download a 13F filing's Information Table XML, the document that carries holdings.
+
+    SEC serves the 13F cover page (``primary_doc.xml``, which carries ``amendmentType``)
+    and the ``<informationTable>`` holdings as separate documents in the accession folder.
+    When ``primary_document`` is given, only a cover page without holdings triggers a fetch.
+    """
+    if not _is_13f_form(str(filing.get("form") or "13F-HR")):
+        return None
+    if primary_document is not None and not _is_13f_cover_page_only(primary_document):
+        return None
+    accession = str(filing.get("accession") or "").replace("-", "")
+    cik = str(filing.get("cik") or "")
+    if not accession.isdigit() or not cik.isdigit():
+        return None
+    folder = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accession}"
+    headers = {"User-Agent": USER_AGENT}
+    async with httpx.AsyncClient() as client:
+        index = await _request_with_retry(client, f"{folder}/index.json", headers, source="edgar")
+        for name in _information_table_candidates(index.json()):
+            response = await _request_with_retry(
+                client, f"{folder}/{name}", headers, source="edgar"
+            )
+            if _is_information_table_xml(response.text):
+                return response.text
+    logger.warning(
+        "13F Information Table not found in accession folder",
+        extra={"cik": cik, "accession": filing.get("accession")},
+    )
+    return None
+
+
 def _extract_label_value(raw_text: str, label: str) -> str | None:
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     normalized_label = re.sub(r"[^a-z0-9]+", "", label.lower())
