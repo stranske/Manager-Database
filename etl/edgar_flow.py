@@ -492,6 +492,14 @@ async def _dispatch_edgar_alert(
     conn.commit()
 
 
+async def _download_information_table(filing: dict[str, Any], raw: Any) -> str | None:
+    # Adapters that serve combined documents need not implement this hook.
+    download = getattr(ADAPTER, "download_information_table", None)
+    if download is None or not isinstance(raw, str):
+        return None
+    return cast(str | None, await download(filing, primary_document=raw))
+
+
 @task
 async def fetch_and_store(cik: str, since: str):
     conn = connect_db(DB_PATH)
@@ -535,6 +543,8 @@ async def fetch_and_store(cik: str, since: str):
         all_rows: list[dict[str, Any]] = []
         for filing in filings:
             raw = await ADAPTER.download(filing)
+            # SEC serves the 13F cover page (amendmentType) and holdings separately.
+            info_table = await _download_information_table(filing, raw)
             if manager_id is not None:
                 if not acquire_manager_ingestion_lock(conn, manager_id):
                     logger.warning(
@@ -549,6 +559,13 @@ async def fetch_and_store(cik: str, since: str):
             raw_key = f"raw/edgar/{raw_hash}_{accession}.xml"
 
             S3.put_object(Bucket=BUCKET, Key=raw_key, Body=raw, ServerSideEncryption="AES256")
+            if info_table is not None:
+                S3.put_object(
+                    Bucket=BUCKET,
+                    Key=f"raw/edgar/{raw_hash}_{accession}_infotable.xml",
+                    Body=info_table,
+                    ServerSideEncryption="AES256",
+                )
             if isinstance(raw, str):
                 store_document(
                     raw,
@@ -559,7 +576,7 @@ async def fetch_and_store(cik: str, since: str):
                     connection=conn,
                 )
 
-            parsed_rows = await ADAPTER.parse(raw)
+            parsed_rows = await ADAPTER.parse(info_table if info_table is not None else raw)
             ph = get_placeholder(conn)
             already_stored = (
                 manager_id is not None
