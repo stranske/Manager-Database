@@ -849,8 +849,61 @@ def test_upsert_filing_legacy_preserves_period_on_conflict_with_null_postgres(mo
     assert "COALESCE(EXCLUDED.period_end, filings.period_end)" in update_sql
 
     # Verify the period parameter in the replay INSERT is None
-    insert_sql_statements = [sql for sql in replay_sql if "INSERT INTO filings" in sql]
-    assert len(insert_sql_statements) > 0, "Expected at least one INSERT statement from replay"
+    replay_params = conn.params[sql_before_replay:]
+    replay_inserts = [
+        params
+        for sql, params in zip(replay_sql, replay_params, strict=True)
+        if "INSERT INTO filings" in sql
+    ]
+    assert len(replay_inserts) == 1, "Expected exactly one INSERT statement from replay"
+    # params: manager_id, type, filed_date, period_end, source, raw_key, payload, storage_key
+    assert replay_inserts[0][3] is None
+    assert replay_inserts[0][5] == "test-key"
+
+
+def test_upsert_filing_legacy_new_filing_without_period_stores_null(tmp_path):
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        filing_id = flow._upsert_filing_legacy(
+            conn,
+            manager_id=1,
+            filing_type="13F-HR",
+            filed_date="2024-05-15",
+            raw_key="no-period-key",
+            period_end=None,
+        )
+        assert filing_id > 0
+        row = conn.execute(
+            "SELECT period_end, filed_date FROM filings WHERE raw_key = 'no-period-key'"
+        ).fetchone()
+        assert row == (None, "2024-05-15")
+    finally:
+        conn.close()
+
+
+def test_upsert_filing_legacy_new_filing_without_period_stores_null_postgres():
+    conn = StrictPostgresConnection()
+    filing_id = flow._upsert_filing_legacy(
+        conn,
+        manager_id=321,
+        filing_type="13F-HR",
+        filed_date="2024-05-15",
+        raw_key="no-period-key",
+        period_end=None,
+    )
+    assert filing_id > 0
+    inserts = [
+        params
+        for sql, params in zip(conn.sql, conn.params, strict=True)
+        if "INSERT INTO filings" in sql
+    ]
+    assert len(inserts) == 1
+    # params: manager_id, type, filed_date, period_end, source, raw_key, payload
+    assert inserts[0][2] == "2024-05-15"
+    assert inserts[0][3] is None
+    assert inserts[0][5] == "no-period-key"
 
 
 @pytest.mark.asyncio
