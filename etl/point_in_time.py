@@ -6,11 +6,14 @@ Implements Manager-Database #1463 / design #1400.
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from typing import Any
 
 from adapters.base import get_placeholder, get_table_columns, is_sqlite
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_as_of(as_of: date | datetime) -> datetime:
@@ -79,6 +82,10 @@ def _extract_payload_amendment_type(parsed_payload: Any) -> str | None:
         try:
             payload = payload.decode("utf-8")
         except UnicodeDecodeError:
+            logger.warning(
+                "Malformed non-UTF-8 parsed_payload while checking amendment_type; "
+                "defaulting to replacement semantics"
+            )
             return None
     if isinstance(payload, str):
         text = payload.strip()
@@ -87,6 +94,10 @@ def _extract_payload_amendment_type(parsed_payload: Any) -> str | None:
         try:
             payload = json.loads(text)
         except (ValueError, TypeError):
+            logger.warning(
+                "Malformed JSON parsed_payload while checking amendment_type; "
+                "defaulting to replacement semantics"
+            )
             return None
     if not isinstance(payload, Mapping):
         return None

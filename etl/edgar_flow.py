@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sqlite3
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ from adapters.base import (
     get_adapter,
     get_placeholder,
     get_table_columns,
+    is_sqlite,
 )
 from adapters.edgar import parse_13f_amendment_type
 from adapters.openfigi import resolve_holding_identifiers
@@ -371,6 +373,12 @@ def _replace_holdings_for_filing(
         if bitemporal:
             existing = ingest_module._current_content_hash(conn, filing_id=filing_id)
             if existing is not None and existing == digest:
+                if manager_id is not None:
+                    ingest_module._restore_new_holdings_baseline_holdings(
+                        conn,
+                        manager_id=manager_id,
+                        filing_id=filing_id,
+                    )
                 return
             stamp = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             version = ingest_module._next_holdings_version(conn, filing_id=filing_id)
@@ -620,6 +628,223 @@ async def fetch_and_store(cik: str, since: str):
         conn.close()
 
 
+def _merge_amendment_type_payload(
+    existing_payload: Any,
+    amendment_type: str,
+    raw_key: str | None,
+) -> str:
+    payload: dict[str, Any] = {}
+    parsed = existing_payload
+    if isinstance(parsed, (bytes, bytearray)):
+        try:
+            parsed = parsed.decode("utf-8")
+        except UnicodeDecodeError:
+            logger.warning(
+                "Malformed non-UTF-8 parsed_payload during amendment backfill; rebuilding JSON object"
+            )
+            parsed = None
+    if isinstance(parsed, str):
+        text = parsed.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                logger.warning(
+                    "Malformed JSON parsed_payload during amendment backfill; rebuilding JSON object"
+                )
+                parsed = None
+        else:
+            parsed = None
+    if isinstance(parsed, Mapping):
+        payload = dict(parsed)
+    if raw_key and "raw_key" not in payload:
+        payload["raw_key"] = raw_key
+    payload["amendment_type"] = amendment_type
+    return json.dumps(payload)
+
+
+def _update_filing_amendment_type(
+    conn: Any,
+    *,
+    filing_id: int,
+    amendment_type: str,
+    existing_payload: Any,
+    raw_key: str | None,
+) -> bool:
+    columns = get_table_columns(conn, "filings")
+    marker = get_placeholder(conn)
+    set_clauses: list[str] = []
+    params: list[Any] = []
+    if "amendment_type" in columns:
+        set_clauses.append(f"amendment_type = {marker}")
+        params.append(amendment_type)
+    if "parsed_payload" in columns:
+        merged = _merge_amendment_type_payload(existing_payload, amendment_type, raw_key)
+        if is_sqlite(conn):
+            set_clauses.append("parsed_payload = ?")
+        else:
+            set_clauses.append("parsed_payload = %s::jsonb")
+        params.append(merged)
+    if not set_clauses:
+        return False
+    params.append(filing_id)
+    conn.execute(
+        f"UPDATE filings SET {', '.join(set_clauses)} WHERE filing_id = {marker}",
+        tuple(params),
+    )
+    return True
+
+
+def _load_raw_xml_from_s3(key: str) -> str | None:
+    try:
+        obj = S3.get_object(Bucket=BUCKET, Key=key)
+    except Exception:
+        logger.warning(
+            "Failed to load raw filing from object storage for amendment repair",
+            extra={"raw_key": key},
+        )
+        return None
+    body = obj.get("Body") if isinstance(obj, Mapping) else getattr(obj, "Body", None)
+    if body is None:
+        return None
+    raw = body.read() if hasattr(body, "read") else body
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            logger.warning(
+                "Raw filing from object storage is not valid UTF-8",
+                extra={"raw_key": key},
+            )
+            return None
+    return raw if isinstance(raw, str) else None
+
+
+def repair_stored_new_holdings_amendments(
+    conn: Any,
+    *,
+    raw_loader: Callable[[str], str | bytes | None] | None = None,
+) -> dict[str, int]:
+    """Backfill amendment_type metadata and restore superseded baselines for stored NEW HOLDINGS filings.
+
+    Repairs existing ``13F-HR/A`` filings ingested before declared ``NEW HOLDINGS``
+    semantics without relying on content-hash re-ingest early returns. Safe to run
+    repeatedly (idempotent).
+    """
+    from etl.point_in_time import (
+        _extract_payload_amendment_type,
+        _normalize_amendment_type,
+        is_new_holdings_amendment,
+    )
+
+    filing_columns = get_table_columns(conn, "filings")
+    if not {"filing_id", "manager_id", "type"}.issubset(filing_columns):
+        return {
+            "checked": 0,
+            "metadata_updated": 0,
+            "baselines_restored": 0,
+            "rows_restored": 0,
+        }
+
+    loader = raw_loader or _load_raw_xml_from_s3
+    amend_col_expr = "amendment_type" if "amendment_type" in filing_columns else "NULL"
+    payload_col_expr = "parsed_payload" if "parsed_payload" in filing_columns else "NULL"
+    raw_key_expr = "raw_key" if "raw_key" in filing_columns else "NULL"
+    storage_key_expr = "storage_key" if "storage_key" in filing_columns else "NULL"
+    rows = conn.execute(
+        f"SELECT filing_id, manager_id, type, {amend_col_expr} AS amendment_type, "
+        f"{payload_col_expr} AS parsed_payload, {raw_key_expr} AS raw_key, "
+        f"{storage_key_expr} AS storage_key "
+        "FROM filings "
+        "WHERE manager_id IS NOT NULL AND UPPER(type) LIKE '%/A%' "
+        "ORDER BY filing_id"
+    ).fetchall()
+
+    summary = {
+        "checked": 0,
+        "metadata_updated": 0,
+        "baselines_restored": 0,
+        "rows_restored": 0,
+    }
+
+    def _work() -> None:
+        new_holdings_targets: list[tuple[int, int]] = []
+        # Pass 1: backfill declared amendment_type on all stored amendments first so
+        # multi-amendment periods evaluate complete metadata regardless of filing_id order.
+        for row in rows:
+            if hasattr(row, "keys"):
+                filing_id = int(row["filing_id"])
+                manager_id = int(row["manager_id"])
+                filing_type = row["type"]
+                amendment_type = row["amendment_type"]
+                parsed_payload = row["parsed_payload"]
+                raw_key = row["raw_key"]
+                storage_key = row["storage_key"]
+            else:
+                (
+                    filing_id,
+                    manager_id,
+                    filing_type,
+                    amendment_type,
+                    parsed_payload,
+                    raw_key,
+                    storage_key,
+                ) = (
+                    int(row[0]),
+                    int(row[1]),
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                    row[6],
+                )
+            summary["checked"] += 1
+            declared = _normalize_amendment_type(amendment_type) or _extract_payload_amendment_type(
+                parsed_payload
+            )
+            if declared is None:
+                key = storage_key or raw_key
+                if isinstance(key, str) and key.strip():
+                    raw = loader(key)
+                    if isinstance(raw, (bytes, bytearray)):
+                        try:
+                            raw = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            logger.warning(
+                                "Malformed non-UTF-8 raw filing while repairing amendment",
+                                extra={"filing_id": filing_id},
+                            )
+                            raw = None
+                    if isinstance(raw, str):
+                        detected = parse_13f_amendment_type(raw)
+                        if detected is not None:
+                            if _update_filing_amendment_type(
+                                conn,
+                                filing_id=filing_id,
+                                amendment_type=detected,
+                                existing_payload=parsed_payload,
+                                raw_key=key,
+                            ):
+                                summary["metadata_updated"] += 1
+                            declared = detected
+            if is_new_holdings_amendment(filing_type, declared, parsed_payload):
+                new_holdings_targets.append((manager_id, filing_id))
+
+        # Pass 2: restore superseded baseline holdings for each active NEW HOLDINGS chain.
+        for manager_id, filing_id in new_holdings_targets:
+            restored = ingest_module._restore_new_holdings_baseline_holdings(
+                conn,
+                manager_id=manager_id,
+                filing_id=filing_id,
+            )
+            if restored > 0:
+                summary["baselines_restored"] += 1
+                summary["rows_restored"] += restored
+
+    _run_in_transaction(conn, _work)
+    return summary
+
+
 @flow
 async def edgar_flow(cik_list: list[str] | None = None, since: str | None = None):
     ingest_module.RAW_DIR = RAW_DIR
@@ -656,6 +881,23 @@ edgar_deployment = edgar_flow.to_deployment(
 
 
 if __name__ == "__main__":
+    import argparse
     import asyncio
 
-    asyncio.run(edgar_flow())
+    parser = argparse.ArgumentParser(description="Run EDGAR ingestion or amendment repair.")
+    parser.add_argument(
+        "--repair-new-holdings",
+        action="store_true",
+        help="Backfill stored 13F-HR/A amendment_type metadata and restore superseded NEW HOLDINGS baselines.",
+    )
+    cli_args = parser.parse_args()
+    if cli_args.repair_new_holdings:
+        repair_conn = connect_db(DB_PATH)
+        try:
+            repair_summary = repair_stored_new_holdings_amendments(repair_conn)
+            repair_conn.commit()
+            logger.info("Repaired stored NEW HOLDINGS amendments", extra=repair_summary)
+        finally:
+            repair_conn.close()
+    else:
+        asyncio.run(edgar_flow())

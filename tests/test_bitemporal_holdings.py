@@ -913,3 +913,30 @@ def test_subsecond_microsecond_boundary_knowledge_inclusion_exclusion(tmp_path, 
             conn, manager_id=1, filing_id=70, cutoff=cutoff
         )
         assert ids == expected
+
+
+def test_is_new_holdings_amendment_logs_malformed_payloads_quiet_on_absent(caplog):
+    """Malformed UTF-8/JSON parsed_payload logs a warning without leaking payload text; absent metadata is quiet."""
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="etl.point_in_time"):
+        assert point_in_time.is_new_holdings_amendment("13F-HR/A", None, None) is False
+        assert point_in_time.is_new_holdings_amendment("13F-HR/A", None, "") is False
+        assert point_in_time.is_new_holdings_amendment("13F-HR/A", None, "[]") is False
+        assert (
+            point_in_time.is_new_holdings_amendment("13F-HR/A", None, '{"raw_key": "k"}') is False
+        )
+        assert caplog.records == []
+
+        bad_utf8 = b"\xff\xfeSECRET_UTF8_TOKEN"
+        assert point_in_time.is_new_holdings_amendment("13F-HR/A", None, bad_utf8) is False
+        assert len(caplog.records) == 1
+        assert "non-UTF-8" in caplog.records[0].message
+        assert "SECRET_UTF8_TOKEN" not in caplog.records[0].message
+
+        caplog.clear()
+        bad_json = '{"amendment_type": "NEW HOLDINGS", "leak": "SECRET_JSON_TOKEN"'
+        assert point_in_time.is_new_holdings_amendment("13F-HR/A", None, bad_json) is False
+        assert len(caplog.records) == 1
+        assert "JSON" in caplog.records[0].message
+        assert "SECRET_JSON_TOKEN" not in caplog.records[0].message
