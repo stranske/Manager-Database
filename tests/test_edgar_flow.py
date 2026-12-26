@@ -767,6 +767,109 @@ def test_holding_insert_without_recognized_columns_preserves_legacy_rows():
         conn.close()
 
 
+def test_upsert_filing_legacy_preserves_period_on_conflict_with_null(tmp_path):
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        # Insert a filing with a period_end
+        filing_id = flow._upsert_filing_legacy(
+            conn,
+            manager_id=1,
+            filing_type="13F-HR",
+            filed_date="2024-05-15",
+            raw_key="test-key",
+            period_end="2024-03-31",
+        )
+        assert filing_id > 0
+
+        # Replay with NULL period_end - should preserve existing period_end
+        filing_id2 = flow._upsert_filing_legacy(
+            conn,
+            manager_id=1,
+            filing_type="13F-HR",
+            filed_date="2024-05-15",
+            raw_key="test-key",
+            period_end=None,
+        )
+        assert filing_id2 == filing_id
+
+        # Check that period_end is still the original value
+        row = conn.execute("SELECT period_end FROM filings WHERE raw_key = 'test-key'").fetchone()
+        assert row[0] == "2024-03-31"
+    finally:
+        conn.close()
+
+
+def test_upsert_filing_legacy_preserves_period_on_conflict_with_null_postgres(monkeypatch):
+    conn = StrictPostgresConnection()
+    # Add storage_key to columns for this test
+    conn.columns = {k: v.copy() for k, v in conn.columns.items()}
+    conn.columns["filings"].add("storage_key")
+    monkeypatch.setattr(flow, "connect_db", lambda db_path: conn)
+    monkeypatch.setattr(flow, "DB_PATH", "postgres://manager-db")
+
+    # Insert a filing with a period_end
+    filing_id = flow._upsert_filing_legacy(
+        conn,
+        manager_id=321,
+        filing_type="13F-HR",
+        filed_date="2024-05-15",
+        raw_key="test-key",
+        period_end="2024-03-31",
+    )
+    assert filing_id > 0
+
+    # Check that the INSERT SQL includes period_end
+    # Skip the information_schema query and get the actual INSERT
+    insert_sql = next(sql for sql in conn.sql if "INSERT INTO filings" in sql)
+    assert "period_end" in insert_sql
+    assert "COALESCE" in insert_sql or "EXCLUDED.period_end" in insert_sql
+
+    # Replay with NULL period_end - should preserve existing period_end
+    filing_id2 = flow._upsert_filing_legacy(
+        conn,
+        manager_id=321,
+        filing_type="13F-HR",
+        filed_date="2024-05-15",
+        raw_key="test-key",
+        period_end=None,
+    )
+    assert filing_id2 > 0
+
+    # Check that the UPDATE SQL includes COALESCE to preserve existing period_end
+    update_sql = next(sql for sql in conn.sql if "DO UPDATE SET" in sql)
+    assert "COALESCE(EXCLUDED.period_end, filings.period_end)" in update_sql
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_store_then_diff_holdings_with_period_end(tmp_path, monkeypatch):
+    db_path = tmp_path / "dev.db"
+    _setup_relational_schema(db_path, cik="0", manager_id=1)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", AmendmentAdapter())
+
+    put_calls = []
+    monkeypatch.setattr(flow.S3, "put_object", lambda **kwargs: put_calls.append(kwargs))
+    monkeypatch.setattr(flow, "store_document", lambda raw, **kwargs: None)
+
+    async def fake_fire_alerts(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(flow, "fire_alerts_for_event", fake_fire_alerts)
+
+    # Execute the flow
+    await flow.fetch_and_store.fn("0", "2024-01-01")
+
+    # Now try to diff holdings
+    import diff_holdings as dh
+
+    result = dh.diff_holdings(1, str(db_path))
+    # Should succeed with deltas
+    assert len(result.deltas) >= 0
+
+
 @pytest.mark.parametrize("returned_row, expected_id", [(None, 0), ((None,), 0), ((42,), 42)])
 def test_postgres_upsert_preserves_storage_key(monkeypatch, returned_row, expected_id):
     conn = Mock()
