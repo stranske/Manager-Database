@@ -5,10 +5,15 @@ Implements Manager-Database #1463 / design #1400.
 
 from __future__ import annotations
 
+import json
+import logging
+from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from typing import Any
 
 from adapters.base import get_placeholder, get_table_columns, is_sqlite
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_as_of(as_of: date | datetime) -> datetime:
@@ -62,6 +67,70 @@ def period_authority_sort_key(
     filed_key = "" if filed_date is None else str(filed_date)
     amendment = str(filing_type or "").strip().upper().endswith("/A")
     return (filed_key, amendment, int(filing_id))
+
+
+def _normalize_amendment_type(value: Any) -> str | None:
+    if value is None:
+        return None
+    normalized = " ".join(str(value).replace("_", " ").replace("-", " ").strip().upper().split())
+    return normalized or None
+
+
+def _extract_payload_amendment_type(parsed_payload: Any) -> str | None:
+    payload = parsed_payload
+    if isinstance(payload, (bytes, bytearray)):
+        try:
+            payload = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            logger.warning(
+                "Malformed non-UTF-8 parsed_payload while checking amendment_type; "
+                "defaulting to replacement semantics"
+            )
+            return None
+    if isinstance(payload, str):
+        text = payload.strip()
+        if not text or not text.startswith("{"):
+            return None
+        try:
+            payload = json.loads(text)
+        except (ValueError, TypeError):
+            logger.warning(
+                "Malformed JSON parsed_payload while checking amendment_type; "
+                "defaulting to replacement semantics"
+            )
+            return None
+    if not isinstance(payload, Mapping):
+        return None
+    for key in ("amendment_type", "amendmentType"):
+        if key in payload:
+            normalized = _normalize_amendment_type(payload.get(key))
+            if normalized is not None:
+                return normalized
+    return None
+
+
+def is_new_holdings_amendment(
+    filing_type: Any,
+    amendment_type: Any = None,
+    parsed_payload: Any = None,
+) -> bool:
+    """Return True only when an amendment explicitly declares ``NEW HOLDINGS`` semantics.
+
+    Undeclared ``13F-HR/A`` filings default to full-restatement replacement so
+    disjoint restatements never suppress ``EXIT`` deltas.
+    """
+    type_upper = str(filing_type or "").strip().upper()
+    is_amendment = type_upper.endswith("/A") or "/A" in type_upper
+    if not is_amendment:
+        return False
+    explicit = _normalize_amendment_type(amendment_type)
+    if explicit is not None:
+        return explicit == "NEW HOLDINGS"
+    from_payload = _extract_payload_amendment_type(parsed_payload)
+    if from_payload is not None:
+        return from_payload == "NEW HOLDINGS"
+    normalized_type = _normalize_amendment_type(filing_type) or ""
+    return "NEW HOLDINGS" in normalized_type
 
 
 def holdings_visibility_sql(

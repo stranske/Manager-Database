@@ -170,6 +170,40 @@ def _normalize_13f_rows_from_table(table: Any) -> list[dict[str, int | str]]:
     return rows
 
 
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].strip().lower()
+
+
+def _normalize_13f_amendment_type(raw_value: str | None) -> str | None:
+    if not raw_value:
+        return None
+    normalized = " ".join(raw_value.replace("_", " ").replace("-", " ").strip().upper().split())
+    if normalized in {"NEW HOLDINGS", "RESTATEMENT"}:
+        return normalized
+    return None
+
+
+def parse_13f_amendment_type(raw: str) -> str | None:
+    """Extract normalized 13F ``<amendmentType>`` (``NEW HOLDINGS`` or ``RESTATEMENT``)."""
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        root = ET.fromstring(raw.strip())
+    except ET.ParseError:
+        match = re.search(
+            r"<(?:[A-Za-z0-9_.-]+:)?amendmentType\b[^>]*>\s*([^<]+?)\s*</(?:[A-Za-z0-9_.-]+:)?amendmentType>",
+            raw,
+            flags=re.IGNORECASE,
+        )
+        return _normalize_13f_amendment_type(match.group(1)) if match else None
+    for elem in root.iter():
+        if _xml_local_name(str(elem.tag)) == "amendmenttype" and elem.text:
+            normalized = _normalize_13f_amendment_type(elem.text)
+            if normalized is not None:
+                return normalized
+    return None
+
+
 def _legacy_parse_13f(raw: str) -> list[dict[str, int | str]]:
     root = ET.fromstring(raw)
     rows: list[dict[str, int | str]] = []

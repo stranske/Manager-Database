@@ -14,6 +14,7 @@ from etl.point_in_time import (
     _instant_compare_sql,
     _normalize_as_of,
     current_holdings_for_filing,
+    is_new_holdings_amendment,
     period_authority_sort_key,
 )
 from tools.registry import run_contract_fields
@@ -27,6 +28,108 @@ def _placeholder(conn: Any) -> str:
 
 def _sort_key(value: Any) -> str:
     return "" if value is None else str(value)
+
+
+def _row_value(row: Any, index: int = 0, key: str | None = None) -> Any:
+    if hasattr(row, "keys"):
+        keys = list(row.keys())
+        if key is not None and key in keys:
+            return row[key]
+        return row[keys[index]] if keys else None
+    return row[index]
+
+
+def _execute_fetchone(conn: Any, sql: str, params: tuple[Any, ...]) -> Any | None:
+    cursor = conn.execute(sql, params)
+    if hasattr(cursor, "fetchone"):
+        return cursor.fetchone()
+    rows = cursor.fetchall()
+    return rows[0] if rows else None
+
+
+def _filing_amendment_metadata(conn: Any, filing_id: int) -> dict[str, Any] | None:
+    """Fetch filed_date and declared amendment metadata for ``filing_id``."""
+    ph = _placeholder(conn)
+    filing_columns = get_table_columns(conn, "filings")
+    type_expr = "type" if "type" in filing_columns else "NULL"
+    amend_type_expr = "amendment_type" if "amendment_type" in filing_columns else "NULL"
+    payload_expr = "parsed_payload" if "parsed_payload" in filing_columns else "NULL"
+    row = _execute_fetchone(
+        conn,
+        f"SELECT filed_date AS filed_date, {type_expr} AS filing_type, "
+        f"{amend_type_expr} AS amendment_type, {payload_expr} AS parsed_payload "
+        f"FROM filings WHERE filing_id = {ph}",
+        (filing_id,),
+    )
+    if row is None:
+        return None
+    return {
+        "filed_date": _row_value(row, 0, "filed_date"),
+        "filing_type": _row_value(row, 1, "filing_type"),
+        "amendment_type": _row_value(row, 2, "amendment_type"),
+        "parsed_payload": _row_value(row, 3, "parsed_payload"),
+    }
+
+
+def _preceding_period_filings_desc(
+    manager_id: int,
+    period_key: Any,
+    conn: Any,
+    amendment_filing_id: int,
+    amendment_rank: tuple[str, bool, int],
+    as_of: date | datetime | None = None,
+) -> list[tuple[int, Any, Any, Any]]:
+    """Return same-period visible filings strictly below ``amendment_rank``, highest first."""
+    ph = _placeholder(conn)
+    filing_columns = get_table_columns(conn, "filings")
+    period_column = "period_end" if "period_end" in filing_columns else "filed_date"
+    holdings_columns = get_table_columns(conn, "holdings")
+    visible = "1=1"
+    visible_params: tuple[Any, ...] = ()
+    if as_of is not None and "knowledge_time" in holdings_columns:
+        visible, _ = _instant_compare_sql(conn, "knowledge_time", "<=", table_alias="h")
+        visible_params = (_as_of_literal(_normalize_as_of(as_of)),)
+    filing_cutoff = f"AND f.filed_date <= {ph}" if as_of is not None else ""
+    type_expr = "f.type" if "type" in filing_columns else "NULL"
+    amend_type_expr = "f.amendment_type" if "amendment_type" in filing_columns else "NULL"
+    payload_expr = "f.parsed_payload" if "parsed_payload" in filing_columns else "NULL"
+    params: list[Any] = [manager_id, period_key, amendment_filing_id]
+    params.extend(visible_params)
+    if as_of is not None:
+        params.append(_normalize_as_of(as_of).date().isoformat())
+    cursor = conn.execute(
+        f"""
+        SELECT f.filing_id AS filing_id,
+               f.filed_date AS filed_date,
+               {type_expr} AS filing_type,
+               {amend_type_expr} AS amendment_type,
+               {payload_expr} AS parsed_payload
+        FROM filings f
+        WHERE f.manager_id = {ph}
+          AND f.{period_column} = {ph}
+          AND f.filing_id <> {ph}
+          AND EXISTS (
+            SELECT 1
+            FROM holdings h
+            WHERE h.filing_id = f.filing_id AND {visible}
+          )
+          {filing_cutoff}
+        """,
+        tuple(params),
+    )
+    ranked: list[tuple[tuple[str, bool, int], int, Any, Any, Any]] = []
+    for row in cursor:
+        fid = int(_row_value(row, 0, "filing_id"))
+        filed_date = _row_value(row, 1, "filed_date")
+        filing_type = _row_value(row, 2, "filing_type")
+        amendment_type = _row_value(row, 3, "amendment_type")
+        parsed_payload = _row_value(row, 4, "parsed_payload")
+        rank = period_authority_sort_key(filed_date, filing_type, fid)
+        if rank >= amendment_rank:
+            continue
+        ranked.append((rank, fid, filing_type, amendment_type, parsed_payload))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [(fid, ftype, atype, payload) for _, fid, ftype, atype, payload in ranked]
 
 
 def _select_authoritative_filings(
@@ -107,6 +210,38 @@ def _fetch_holdings_for_filing(
     }
 
 
+def _fetch_authoritative_period_holdings(
+    conn: Any,
+    manager_id: int,
+    period_key: Any,
+    filing_id: int,
+    as_of: date | datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Holdings for the period reconciler, merging declared NEW HOLDINGS 13F-HR/A filings."""
+    meta = _filing_amendment_metadata(conn, filing_id)
+    if meta is None or not is_new_holdings_amendment(
+        meta["filing_type"], meta["amendment_type"], meta["parsed_payload"]
+    ):
+        return _fetch_holdings_for_filing(conn, filing_id, as_of)
+
+    amendment_rank = period_authority_sort_key(
+        meta["filed_date"], meta["filing_type"], int(filing_id)
+    )
+    preceding = _preceding_period_filings_desc(
+        manager_id, period_key, conn, int(filing_id), amendment_rank, as_of
+    )
+    chain: list[int] = [int(filing_id)]
+    for prev_id, prev_type, prev_amend_type, prev_payload in preceding:
+        chain.append(prev_id)
+        if not is_new_holdings_amendment(prev_type, prev_amend_type, prev_payload):
+            break
+
+    merged: dict[str, dict[str, Any]] = {}
+    for cid in reversed(chain):
+        merged.update(_fetch_holdings_for_filing(conn, cid, as_of))
+    return merged
+
+
 def _fetch_latest_sets(
     manager_id: int, conn: Any, as_of: date | datetime | None = None
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -124,10 +259,15 @@ def _fetch_latest_sets(
         raise SystemExit("Manager not found or has no filings")
     if len(authoritative) < 2:
         raise SystemExit("Need at least two filings to compute a diff")
-    current_filing_id = authoritative[0][1]
-    prior_filing_id = authoritative[1][1]
-    return _fetch_holdings_for_filing(conn, current_filing_id, as_of), _fetch_holdings_for_filing(
-        conn, prior_filing_id, as_of
+    current_period, current_filing_id = authoritative[0]
+    prior_period, prior_filing_id = authoritative[1]
+    return (
+        _fetch_authoritative_period_holdings(
+            conn, manager_id, current_period, current_filing_id, as_of
+        ),
+        _fetch_authoritative_period_holdings(
+            conn, manager_id, prior_period, prior_filing_id, as_of
+        ),
     )
 
 

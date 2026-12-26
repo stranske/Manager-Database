@@ -1668,3 +1668,361 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
         assert (
             alert_count_after == 1
         ), f"Expected 1 alert history entry after replay, got {alert_count_after}"
+
+
+def test_compute_manager_diffs_new_holdings_amendment_keeps_full_q1_snapshot(tmp_path):
+    """Declared NEW HOLDINGS 13F-HR/A lists only additions; Q1 snapshot keeps all 200+3 rows."""
+    from diff_holdings import _fetch_latest_sets
+
+    db_path = tmp_path / "new_holdings_amend.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, "
+        "type TEXT, period_end TEXT, filed_date TEXT, source TEXT, raw_key TEXT, "
+        "parsed_payload TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "filing_id INTEGER, cusip TEXT, name_of_issuer TEXT, "
+        "shares INTEGER, value_usd REAL)"
+    )
+    conn.execute("""CREATE TABLE daily_diffs (
+            diff_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            manager_id INTEGER NOT NULL,
+            report_date TEXT NOT NULL,
+            cusip TEXT NOT NULL,
+            name_of_issuer TEXT,
+            delta_type TEXT NOT NULL,
+            shares_prev INTEGER,
+            shares_curr INTEGER,
+            value_prev REAL,
+            value_curr REAL
+        )""")
+    conn.execute(
+        "INSERT INTO managers(manager_id, name, cik) VALUES (1, 'Test Manager', '0000000001')"
+    )
+    q1_period = "2024-03-31"
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (101, 1, '13F-HR', '2023-12-31', '2024-02-01', 'edgar', 'q4-key', NULL)"
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (?, 1, '13F-HR', ?, '2024-05-01', 'edgar', 'q1-key', NULL)",
+        (102, q1_period),
+    )
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (?, 1, '13F-HR/A', ?, '2024-05-10', 'edgar', 'q1-a-key', ?)",
+        (103, q1_period, '{"raw_key": "q1-a-key", "amendment_type": "NEW HOLDINGS"}'),
+    )
+    original_cusips = [f"C{i:07d}" for i in range(200)]
+    for i, cusip in enumerate(original_cusips):
+        name = f"Issuer {i}"
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (?, ?, ?, 100, 1000)",
+            (101, cusip, name),
+        )
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (?, ?, ?, 100, 1000)",
+            (102, cusip, name),
+        )
+    added_cusips = [
+        ("NEW000001", "New One"),
+        ("NEW000002", "New Two"),
+        ("NEW000003", "New Three"),
+    ]
+    for cusip, name in added_cusips:
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (103, ?, ?, 50, 500)",
+            (cusip, name),
+        )
+    conn.commit()
+
+    latest, prior = _fetch_latest_sets(1, conn)
+    assert len(prior) == 200
+    assert len(latest) == 203
+    assert set(original_cusips).issubset(latest)
+    assert {"NEW000001", "NEW000002", "NEW000003"}.issubset(latest)
+
+    count = compute_manager_diffs.fn(1, "2024-05-11", conn)
+    assert count == 3
+    delta_types = {
+        row[0]
+        for row in conn.execute(
+            "SELECT delta_type FROM daily_diffs WHERE manager_id=1 AND report_date='2024-05-11'"
+        )
+    }
+    assert delta_types == {"ADD"}
+
+    # Comparing Q2 (all 203 positions) against Q1 must also emit 0 spurious deltas.
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (104, 1, '13F-HR', '2024-06-30', '2024-08-14', 'edgar', 'q2-key', NULL)"
+    )
+    for i, cusip in enumerate(original_cusips):
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (104, ?, ?, 100, 1000)",
+            (cusip, f"Issuer {i}"),
+        )
+    for cusip, name in added_cusips:
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (104, ?, ?, 50, 500)",
+            (cusip, name),
+        )
+    conn.commit()
+    assert compute_manager_diffs.fn(1, "2024-08-15", conn) == 0
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    "amendment_payload",
+    [
+        '{"raw_key": "q1-a-key", "amendment_type": "RESTATEMENT"}',
+        None,
+    ],
+)
+def test_disjoint_restatement_amendment_emits_exits_and_adds(tmp_path, amendment_payload):
+    """A full RESTATEMENT (or undeclared 13F-HR/A) with disjoint CUSIPs replaces the snapshot."""
+    from diff_holdings import _fetch_latest_sets
+
+    conn = sqlite3.connect(tmp_path / "disjoint_restatement.db")
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, "
+        "type TEXT, period_end TEXT, filed_date TEXT, source TEXT, raw_key TEXT, "
+        "parsed_payload TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "filing_id INTEGER, cusip TEXT, name_of_issuer TEXT, "
+        "shares INTEGER, value_usd REAL)"
+    )
+    conn.execute("""CREATE TABLE daily_diffs (
+            diff_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            manager_id INTEGER NOT NULL,
+            report_date TEXT NOT NULL,
+            cusip TEXT NOT NULL,
+            name_of_issuer TEXT,
+            delta_type TEXT NOT NULL,
+            shares_prev INTEGER,
+            shares_curr INTEGER,
+            value_prev REAL,
+            value_curr REAL
+        )""")
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'M', '0000000001')")
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (?, 1, ?, ?, ?, 'edgar', ?, ?)",
+        [
+            (101, "13F-HR", "2023-12-31", "2024-02-01", "q4-key", None),
+            (102, "13F-HR", "2024-03-31", "2024-05-01", "q1-key", None),
+            (103, "13F-HR/A", "2024-03-31", "2024-05-10", "q1-a-key", amendment_payload),
+        ],
+    )
+    for i in range(200):
+        cusip = f"C{i:07d}"
+        name = f"Issuer {i}"
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (101, ?, ?, 100, 1000)",
+            (cusip, name),
+        )
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (102, ?, ?, 100, 1000)",
+            (cusip, name),
+        )
+    for cusip, name in [("REP000001", "Rep 1"), ("REP000002", "Rep 2"), ("REP000003", "Rep 3")]:
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (103, ?, ?, 50, 500)",
+            (cusip, name),
+        )
+    conn.commit()
+
+    latest, prior = _fetch_latest_sets(1, conn)
+    assert len(prior) == 200
+    assert set(latest) == {"REP000001", "REP000002", "REP000003"}
+
+    count = compute_manager_diffs.fn(1, "2024-05-11", conn)
+    assert count == 203
+    rows = conn.execute(
+        "SELECT delta_type, COUNT(*) FROM daily_diffs "
+        "WHERE manager_id=1 AND report_date='2024-05-11' GROUP BY delta_type"
+    ).fetchall()
+    assert dict(rows) == {"EXIT": 200, "ADD": 3}
+    conn.close()
+
+
+def test_new_holdings_amendment_merges_with_prior_restatement_not_original(tmp_path):
+    """NEW HOLDINGS additions reconcile against the latest earlier restatement, not the original."""
+    from diff_holdings import _fetch_latest_sets
+
+    conn = sqlite3.connect(tmp_path / "restate_then_new.db")
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, "
+        "type TEXT, period_end TEXT, filed_date TEXT, source TEXT, raw_key TEXT, "
+        "parsed_payload TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "filing_id INTEGER, cusip TEXT, name_of_issuer TEXT, "
+        "shares INTEGER, value_usd REAL)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'M', '0000000001')")
+    period = "2024-03-31"
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (?, 1, ?, ?, ?, 'edgar', '', ?)",
+        [
+            (1, "13F-HR", period, "2024-05-01", None),
+            (2, "13F-HR/A", period, "2024-05-05", '{"amendment_type": "RESTATEMENT"}'),
+            (3, "13F-HR/A", period, "2024-05-10", '{"amendment_type": "NEW HOLDINGS"}'),
+            (4, "13F-HR", "2023-12-31", "2024-02-01", None),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) VALUES (?, ?, ?, ?, ?)",
+        [
+            (1, "OLD000001", "Old", 10, 100),
+            (2, "RST000001", "Restated A", 20, 200),
+            (2, "RST000002", "Restated B", 21, 210),
+            (3, "NEW000001", "Added", 30, 300),
+            (4, "PRIOR0001", "Prior", 5, 50),
+        ],
+    )
+    conn.commit()
+
+    latest, _prior = _fetch_latest_sets(1, conn)
+    assert set(latest) == {"RST000001", "RST000002", "NEW000001"}
+    assert "OLD000001" not in latest
+    conn.close()
+
+
+def test_chained_new_holdings_amendments_preserve_original_snapshot(tmp_path):
+    """Two successive NEW HOLDINGS amendments retain the original 200 positions plus all additions."""
+    from diff_holdings import _fetch_latest_sets
+
+    conn = sqlite3.connect(tmp_path / "chained_new_holdings.db")
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, "
+        "type TEXT, period_end TEXT, filed_date TEXT, source TEXT, raw_key TEXT, "
+        "parsed_payload TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "filing_id INTEGER, cusip TEXT, name_of_issuer TEXT, "
+        "shares INTEGER, value_usd REAL)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'M', '0000000001')")
+    period = "2024-03-31"
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (?, 1, ?, ?, ?, 'edgar', '', ?)",
+        [
+            (10, "13F-HR", "2023-12-31", "2024-02-01", None),
+            (11, "13F-HR", period, "2024-05-01", None),
+            (12, "13F-HR/A", period, "2024-05-10", '{"amendment_type": "NEW HOLDINGS"}'),
+            (13, "13F-HR/A", period, "2024-05-15", '{"amendment_type": "NEW HOLDINGS"}'),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+        "VALUES (10, 'PRIOR0001', 'Prior', 10, 100)"
+    )
+    for i in range(200):
+        conn.execute(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) "
+            "VALUES (11, ?, ?, 100, 1000)",
+            (f"C{i:07d}", f"Issuer {i}"),
+        )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd) VALUES (?, ?, ?, ?, ?)",
+        [
+            (12, "NEW000001", "New 1", 50, 500),
+            (12, "NEW000002", "New 2", 50, 500),
+            (12, "NEW000003", "New 3", 50, 500),
+            (13, "NEW000004", "New 4", 60, 600),
+        ],
+    )
+    conn.commit()
+
+    latest, _prior = _fetch_latest_sets(1, conn)
+    assert len(latest) == 204
+    assert "C0000000" in latest and "C0000199" in latest
+    assert {"NEW000001", "NEW000002", "NEW000003", "NEW000004"}.issubset(latest)
+    conn.close()
+
+
+def test_new_holdings_amendment_intraday_as_of_includes_same_day_original_holding(tmp_path):
+    """Intraday as_of selects an original holding learned earlier that day alongside NEW HOLDINGS."""
+    from datetime import UTC, datetime
+
+    from diff_holdings import _fetch_latest_sets
+
+    conn = sqlite3.connect(tmp_path / "intraday_new_holdings.db")
+    conn.execute(
+        "CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE)"
+    )
+    conn.execute(
+        "CREATE TABLE filings ("
+        "filing_id INTEGER PRIMARY KEY, manager_id INTEGER, "
+        "type TEXT, period_end TEXT, filed_date TEXT, source TEXT, raw_key TEXT, "
+        "parsed_payload TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE holdings ("
+        "holding_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "filing_id INTEGER, cusip TEXT, name_of_issuer TEXT, "
+        "shares INTEGER, value_usd REAL, knowledge_time TEXT, superseded_at TEXT)"
+    )
+    conn.execute("INSERT INTO managers(manager_id, name, cik) VALUES (1, 'M', '0000000001')")
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (?, 1, ?, ?, ?, 'edgar', '', ?)",
+        [
+            (1, "13F-HR", "2023-12-31", "2024-02-01", None),
+            (2, "13F-HR", "2024-03-31", "2024-05-11", None),
+            (3, "13F-HR/A", "2024-03-31", "2024-05-11", '{"amendment_type": "NEW HOLDINGS"}'),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "knowledge_time, superseded_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        [
+            (1, "PRIOR0001", "Prior", 10, 100, "2024-02-01T12:00:00Z"),
+            (2, "ORIG00001", "Orig Same Day", 100, 1000, "2024-05-11T08:00:00Z"),
+            (3, "NEW000001", "New Same Day", 50, 500, "2024-05-11T10:00:00Z"),
+        ],
+    )
+    conn.commit()
+
+    as_of = datetime(2024, 5, 11, 12, 0, 0, tzinfo=UTC)
+    latest, _prior = _fetch_latest_sets(1, conn, as_of=as_of)
+    assert set(latest) == {"ORIG00001", "NEW000001"}
+    conn.close()

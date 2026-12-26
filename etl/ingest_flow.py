@@ -503,11 +503,15 @@ def _supersede_prior_period_holdings(
 ) -> bool:
     """Mark prior filings' current holdings superseded for the same event period.
 
-    Returns True when ``filing_id`` is the period authority (priors superseded).
-    Returns False when a more authoritative filing already covers the period so
+    Returns True when ``filing_id`` remains current (superseding prior filings
+    for non-``NEW HOLDINGS`` filings, or leaving prior filings intact when
+    ``filing_id`` is a declared ``NEW HOLDINGS`` amendment). Returns False when
+    a higher-authority non-``NEW HOLDINGS`` filing already covers the period so
     callers can mark the newly written rows superseded instead of leaving them
     current.
     """
+    from etl.point_in_time import is_new_holdings_amendment, period_authority_sort_key
+
     holdings_columns = _table_columns(conn, "holdings")
     filing_columns = _table_columns(conn, "filings")
     if not _bitemporal_enabled(holdings_columns):
@@ -526,31 +530,163 @@ def _supersede_prior_period_holdings(
         return True
     event_time = period_row[0]
     owner_id = int(period_row[1]) if period_row[1] is not None else manager_id
-    authority_id = _authority_filing_id_for_period(
-        conn,
-        manager_id=owner_id,
-        event_time=event_time,
-        period_expr=period_expr,
-        filing_columns=filing_columns,
-        incoming_filing_id=filing_id,
-    )
-    if authority_id is None or authority_id != filing_id:
-        return False
-    prior_ids = conn.execute(
-        f"SELECT filing_id FROM filings "
-        f"WHERE manager_id = {marker} "
-        f"AND filing_id <> {marker} "
-        f"AND {period_expr} = {marker}",
-        (owner_id, filing_id, event_time),
+    type_expr = "type" if "type" in filing_columns else "NULL"
+    amend_type_expr = "amendment_type" if "amendment_type" in filing_columns else "NULL"
+    payload_expr = "parsed_payload" if "parsed_payload" in filing_columns else "NULL"
+    rows = conn.execute(
+        f"SELECT filing_id, filed_date, {type_expr} AS filing_type, "
+        f"{amend_type_expr} AS amendment_type, {payload_expr} AS parsed_payload "
+        f"FROM filings "
+        f"WHERE manager_id = {marker} AND {period_expr} = {marker} "
+        f"AND (filing_id = {marker} OR EXISTS ("
+        f"SELECT 1 FROM holdings h_authority "
+        f"WHERE h_authority.filing_id = filings.filing_id))",
+        (owner_id, event_time, filing_id),
     ).fetchall()
-    for prior in prior_ids:
-        prior_id = int(prior[0])
+    period_entries: list[tuple[int, tuple[str, bool, int], bool]] = []
+    incoming_entry: tuple[int, tuple[str, bool, int], bool] | None = None
+    for row in rows:
+        if hasattr(row, "keys"):
+            fid = int(row["filing_id"])
+            filed_date = row["filed_date"]
+            filing_type = row["filing_type"]
+            amendment_type = row["amendment_type"]
+            parsed_payload = row["parsed_payload"]
+        else:
+            fid, filed_date, filing_type, amendment_type, parsed_payload = (
+                int(row[0]),
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+            )
+        rank = period_authority_sort_key(filed_date, filing_type, fid)
+        is_nh = is_new_holdings_amendment(filing_type, amendment_type, parsed_payload)
+        entry = (fid, rank, is_nh)
+        period_entries.append(entry)
+        if fid == filing_id:
+            incoming_entry = entry
+    if incoming_entry is None:
+        return False
+    _, incoming_rank, incoming_is_nh = incoming_entry
+    # Any higher-authority full filing/restatement supersedes this filing.
+    if any(rank > incoming_rank and not is_nh for _, rank, is_nh in period_entries):
+        return False
+    if incoming_is_nh:
+        # Declared NEW HOLDINGS amendments add positions without superseding the baseline.
+        return True
+    for prior_id, rank, _ in period_entries:
+        if prior_id == filing_id or rank >= incoming_rank:
+            continue
         conn.execute(
             f"UPDATE holdings SET superseded_at = {marker} "
             f"WHERE filing_id = {marker} AND superseded_at IS NULL",
             (knowledge_time, prior_id),
         )
     return True
+
+
+def _restore_new_holdings_baseline_holdings(
+    conn: Any,
+    *,
+    manager_id: int,
+    filing_id: int,
+) -> int:
+    """Restore latest-version baseline holdings superseded before NEW HOLDINGS semantics.
+
+    Only acts when the period's highest-authority filing is a declared
+    ``NEW HOLDINGS`` amendment and ``filing_id`` belongs to its active chain
+    (down to and including the first non-``NEW HOLDINGS`` baseline filing).
+    Returns the number of holdings rows restored to current (``superseded_at IS NULL``).
+    """
+    from etl.point_in_time import is_new_holdings_amendment, period_authority_sort_key
+
+    holdings_columns = _table_columns(conn, "holdings")
+    filing_columns = _table_columns(conn, "filings")
+    if not _bitemporal_enabled(holdings_columns) or "filing_id" not in filing_columns:
+        return 0
+    if "period_end" not in filing_columns and "filed_date" not in filing_columns:
+        return 0
+    marker = get_placeholder(conn)
+    period_expr = (
+        "COALESCE(period_end, filed_date)" if "period_end" in filing_columns else "filed_date"
+    )
+    period_row = conn.execute(
+        f"SELECT {period_expr}, manager_id FROM filings WHERE filing_id = {marker}",
+        (filing_id,),
+    ).fetchone()
+    if not period_row or period_row[0] is None:
+        return 0
+    event_time = period_row[0]
+    owner_id = int(period_row[1]) if period_row[1] is not None else manager_id
+    type_expr = "type" if "type" in filing_columns else "NULL"
+    amend_type_expr = "amendment_type" if "amendment_type" in filing_columns else "NULL"
+    payload_expr = "parsed_payload" if "parsed_payload" in filing_columns else "NULL"
+    rows = conn.execute(
+        f"SELECT filing_id, filed_date, {type_expr} AS filing_type, "
+        f"{amend_type_expr} AS amendment_type, {payload_expr} AS parsed_payload "
+        f"FROM filings "
+        f"WHERE manager_id = {marker} AND {period_expr} = {marker} "
+        f"AND EXISTS ("
+        f"SELECT 1 FROM holdings h_authority "
+        f"WHERE h_authority.filing_id = filings.filing_id)",
+        (owner_id, event_time),
+    ).fetchall()
+    period_entries: list[tuple[int, tuple[str, bool, int], bool]] = []
+    for row in rows:
+        if hasattr(row, "keys"):
+            fid = int(row["filing_id"])
+            filed_date = row["filed_date"]
+            filing_type = row["filing_type"]
+            amendment_type = row["amendment_type"]
+            parsed_payload = row["parsed_payload"]
+        else:
+            fid, filed_date, filing_type, amendment_type, parsed_payload = (
+                int(row[0]),
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+            )
+        rank = period_authority_sort_key(filed_date, filing_type, fid)
+        is_nh = is_new_holdings_amendment(filing_type, amendment_type, parsed_payload)
+        period_entries.append((fid, rank, is_nh))
+    if not period_entries:
+        return 0
+    period_entries.sort(key=lambda item: item[1], reverse=True)
+    if not period_entries[0][2]:
+        return 0
+    active_chain: list[int] = []
+    for fid, _, is_nh in period_entries:
+        active_chain.append(fid)
+        if not is_nh:
+            break
+    if filing_id not in active_chain:
+        return 0
+    restored_rows = 0
+    for chain_fid in active_chain:
+        has_current = conn.execute(
+            f"SELECT 1 FROM holdings WHERE filing_id = {marker} AND superseded_at IS NULL LIMIT 1",
+            (chain_fid,),
+        ).fetchone()
+        if has_current is not None:
+            continue
+        max_ver_row = conn.execute(
+            f"SELECT MAX(version) FROM holdings WHERE filing_id = {marker}",
+            (chain_fid,),
+        ).fetchone()
+        if not max_ver_row or max_ver_row[0] is None:
+            continue
+        max_version = int(max_ver_row[0])
+        cursor = conn.execute(
+            f"UPDATE holdings SET superseded_at = NULL "
+            f"WHERE filing_id = {marker} AND version = {marker} AND superseded_at IS NOT NULL",
+            (chain_fid, max_version),
+        )
+        rowcount = getattr(cursor, "rowcount", 0)
+        if isinstance(rowcount, int) and rowcount > 0:
+            restored_rows += rowcount
+    return restored_rows
 
 
 def _insert_holdings_rows(
@@ -716,7 +852,13 @@ def _replace_holdings_rows(
         if _bitemporal_enabled(holdings_columns):
             existing = _current_content_hash(conn, filing_id=filing_id)
             if existing is not None and existing == digest:
-                # Identical re-ingest: no version churn.
+                # Identical re-ingest: avoid version churn, while repairing
+                # baselines wrongly superseded before NEW HOLDINGS semantics.
+                _restore_new_holdings_baseline_holdings(
+                    conn,
+                    manager_id=manager_id,
+                    filing_id=filing_id,
+                )
                 return 0
             stamp = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             version = _next_holdings_version(conn, filing_id=filing_id)
