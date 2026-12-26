@@ -689,9 +689,7 @@ def test_large_delta_dispatch_commits_before_send_and_suppresses_replay(
         expected = (
             ["email", "slack"]
             if failure == "none"
-            else ["email"]
-            if failure == "unconfigured"
-            else ["slack"]
+            else ["email"] if failure == "unconfigured" else ["slack"]
         )
         assert delivered == expected
         assert observer.execute("SELECT COUNT(*) FROM daily_diffs").fetchone()[0] > 0
@@ -1638,9 +1636,9 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
         # The delta should be based on Q4 (101) to Q1 amendment (103)
         # Tuple structure: (diff_id, manager_id, report_date, cusip, name_of_issuer, delta_type, shares_prev, shares_curr, value_prev, value_curr)
         aapl_diff = [d for d in diffs if d[3] == "AAPL"]
-        assert len(aapl_diff) == 1, (
-            f"Expected one AAPL diff, got {len(aapl_diff)}. All diffs: {diffs}"
-        )
+        assert (
+            len(aapl_diff) == 1
+        ), f"Expected one AAPL diff, got {len(aapl_diff)}. All diffs: {diffs}"
         assert aapl_diff[0][6] == 100, f"Expected shares_prev=100, got {aapl_diff[0][6]}"
         assert aapl_diff[0][7] == 120, f"Expected shares_curr=120, got {aapl_diff[0][7]}"
 
@@ -1660,9 +1658,9 @@ def test_amendment_handling_in_daily_diff_with_period_end(tmp_path, monkeypatch)
         alert_count_after = conn.execute(
             "SELECT COUNT(*) FROM alert_history WHERE event_type='large_delta'"
         ).fetchone()[0]
-        assert alert_count_after == 1, (
-            f"Expected 1 alert history entry after replay, got {alert_count_after}"
-        )
+        assert (
+            alert_count_after == 1
+        ), f"Expected 1 alert history entry after replay, got {alert_count_after}"
 
 
 # TODO: Add test for mixed legacy/null-period case in daily diff (issue #2056)

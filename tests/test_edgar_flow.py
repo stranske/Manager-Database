@@ -983,7 +983,8 @@ async def test_fetch_and_store_from_submissions_mock_reads_two_quarters_and_amen
     are persisted correctly through the PostgreSQL upsert path.
     """
     conn = StrictPostgresConnection()
-    # Add storage_key to columns for this test
+    # Add storage_key to columns for this test - copy to avoid mutating class attribute
+    conn.columns = {k: v.copy() for k, v in conn.columns.items()}
     conn.columns["filings"].add("storage_key")
     monkeypatch.setattr(flow, "connect_db", lambda db_path: conn)
     monkeypatch.setattr(flow, "DB_PATH", "postgres://manager-db")
@@ -1053,8 +1054,8 @@ async def test_fetch_and_store_from_submissions_mock_reads_two_quarters_and_amen
 
     # Verify all have storage_key set
     for filing in conn.filings:
-        assert len(filing) >= 7  # Includes storage_key
-        assert filing[6] is not None  # storage_key is set
+        assert len(filing) == 8
+        assert filing[7] == filing[5]  # storage_key equals raw_key
 
 
 @pytest.mark.asyncio
