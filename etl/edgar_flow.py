@@ -21,6 +21,7 @@ from adapters.base import (
     get_placeholder,
     get_table_columns,
 )
+from adapters.edgar import parse_13f_amendment_type
 from adapters.openfigi import resolve_holding_identifiers
 from alerts.db import deserialize_json_object, serialize_json
 from alerts.engine import AlertEngine
@@ -198,10 +199,14 @@ def _upsert_filing_legacy(
     filed_date: str | None,
     raw_key: str,
     period_end: str | None = None,
+    amendment_type: str | None = None,
 ) -> int:
     if manager_id is None:
         return 0
-    payload = json.dumps({"raw_key": raw_key})
+    payload_obj: dict[str, Any] = {"raw_key": raw_key}
+    if amendment_type:
+        payload_obj["amendment_type"] = amendment_type
+    payload = json.dumps(payload_obj)
     if isinstance(conn, sqlite3.Connection):
         columns = get_table_columns(conn, "filings")
         values: dict[str, Any] = {
@@ -209,6 +214,7 @@ def _upsert_filing_legacy(
             "type": filing_type,
             "filed_date": filed_date,
             "period_end": period_end,
+            "amendment_type": amendment_type,
             "source": "edgar",
             "raw_key": raw_key,
             "storage_key": raw_key,
@@ -218,10 +224,10 @@ def _upsert_filing_legacy(
         if not insert_columns or "raw_key" not in insert_columns:
             return 0
         update_columns = [column for column in insert_columns if column != "raw_key"]
-        # For period_end, use COALESCE to preserve existing value if incoming is NULL
+        # For period_end/amendment_type, use COALESCE to preserve existing value if incoming is NULL
         update_sets = []
         for column in update_columns:
-            if column == "period_end":
+            if column in {"period_end", "amendment_type"}:
                 update_sets.append(f"{column} = COALESCE(excluded.{column}, {column})")
             else:
                 update_sets.append(f"{column} = excluded.{column}")
@@ -557,6 +563,9 @@ async def fetch_and_store(cik: str, since: str):
             )
             filing_type = str(filing.get("form") or "13F-HR")
             period_end = filing.get("period_end")
+            amendment_type = filing.get("amendment_type") or (
+                parse_13f_amendment_type(raw) if isinstance(raw, str) else None
+            )
             filing_id = _upsert_filing_legacy(
                 conn,
                 manager_id=manager_id,
@@ -564,6 +573,7 @@ async def fetch_and_store(cik: str, since: str):
                 filed_date=filing.get("filed"),
                 raw_key=raw_key,
                 period_end=period_end,
+                amendment_type=amendment_type,
             )
             _replace_holdings_for_filing(
                 conn,

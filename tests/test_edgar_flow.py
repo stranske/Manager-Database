@@ -1901,3 +1901,175 @@ async def test_default_restart_recovers_only_recent_eligible_edgar_alerts(
             assert conn.execute(
                 "SELECT filing_id, observed_at, finished FROM edgar_filing_alert_intents"
             ).fetchone() == (1, event.occurred_at.isoformat(), 1)
+
+
+@pytest.mark.asyncio
+async def test_fetch_and_store_new_holdings_amendment_bitemporal_then_compute_manager_diffs(
+    monkeypatch, tmp_path
+):
+    """End-to-end bitemporal EDGAR ingest preserves 200 original rows on NEW HOLDINGS and supersedes on RESTATEMENT."""
+    from diff_holdings import _fetch_latest_sets
+    from etl.daily_diff_flow import compute_manager_diffs
+
+    db_path = tmp_path / "edgar_nh_bitemporal.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE);
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY,
+            manager_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            period_end TEXT,
+            filed_date TEXT,
+            source TEXT NOT NULL,
+            url TEXT,
+            raw_key TEXT UNIQUE,
+            storage_key TEXT,
+            parsed_payload TEXT,
+            schema_version INTEGER
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filing_id INTEGER NOT NULL,
+            cusip TEXT,
+            name_of_issuer TEXT,
+            shares INTEGER,
+            value_usd REAL,
+            content_hash TEXT,
+            knowledge_time TEXT NOT NULL,
+            superseded_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE daily_diffs (
+            diff_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            manager_id INTEGER NOT NULL,
+            report_date TEXT NOT NULL,
+            cusip TEXT NOT NULL,
+            name_of_issuer TEXT,
+            delta_type TEXT NOT NULL,
+            shares_prev INTEGER,
+            shares_curr INTEGER,
+            value_prev REAL,
+            value_curr REAL
+        );
+        INSERT INTO managers(manager_id, name, cik) VALUES (1, 'TestFund', '0000000001');
+    """)
+    conn.commit()
+    conn.close()
+
+    def _build_xml(
+        items: list[tuple[str, str, int, int]], amendment_type: str | None = None
+    ) -> str:
+        cover = (
+            f"<coverPage><amendmentInfo><amendmentType>{amendment_type}</amendmentType>"
+            "</amendmentInfo></coverPage>"
+            if amendment_type
+            else ""
+        )
+        rows_xml = "".join(
+            f"<infoTable><nameOfIssuer>{name}</nameOfIssuer><cusip>{cusip}</cusip>"
+            f"<value>{val}</value><shrsOrPrnAmt><sshPrnamt>{sh}</sshPrnamt></shrsOrPrnAmt>"
+            "</infoTable>"
+            for cusip, name, sh, val in items
+        )
+        return f"<edgarSubmission>{cover}<informationTable>{rows_xml}</informationTable></edgarSubmission>"
+
+    orig_items = [(f"C{i:07d}", f"Issuer {i}", 100, 1000) for i in range(200)]
+    new_items = [
+        ("NEW000001", "New 1", 50, 500),
+        ("NEW000002", "New 2", 50, 500),
+        ("NEW000003", "New 3", 50, 500),
+    ]
+    restate_items = [
+        ("REP000001", "Rep 1", 75, 750),
+        ("REP000002", "Rep 2", 75, 750),
+        ("REP000003", "Rep 3", 75, 750),
+    ]
+
+    xml_by_acc = {
+        "0001-q4": _build_xml(orig_items),
+        "0002-q1": _build_xml(orig_items),
+        "0003-q1-nh": _build_xml(new_items, amendment_type="NEW HOLDINGS"),
+        "0004-q1-rs": _build_xml(restate_items, amendment_type="RESTATEMENT"),
+    }
+
+    batch = [
+        {
+            "accession": "0001-q4",
+            "cik": "0000000001",
+            "filed": "2024-02-01",
+            "form": "13F-HR",
+            "period_end": "2023-12-31",
+        },
+        {
+            "accession": "0002-q1",
+            "cik": "0000000001",
+            "filed": "2024-05-01",
+            "form": "13F-HR",
+            "period_end": "2024-03-31",
+        },
+        {
+            "accession": "0003-q1-nh",
+            "cik": "0000000001",
+            "filed": "2024-05-10",
+            "form": "13F-HR/A",
+            "period_end": "2024-03-31",
+        },
+    ]
+
+    class _Adapter:
+        async def list_new_filings(self, cik: str, since: str):
+            return list(batch)
+
+        async def download(self, filing: dict[str, str]) -> str:
+            return xml_by_acc[filing["accession"]]
+
+        async def parse(self, raw: str):
+            return edgar._legacy_parse_13f(raw)
+
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", _Adapter())
+    monkeypatch.setattr(flow, "resolve_holding_identifiers", Mock())
+    monkeypatch.setattr(flow.S3, "put_object", Mock())
+    monkeypatch.setattr(flow, "store_document", Mock())
+    monkeypatch.setattr(flow, "fire_alerts_for_event", AsyncMock(return_value=[]))
+
+    await flow.fetch_and_store.fn("0000000001", "2024-01-01")
+
+    with sqlite3.connect(db_path) as conn:
+        latest, prior = _fetch_latest_sets(1, conn)
+        assert len(prior) == 200
+        assert len(latest) == 203
+        assert compute_manager_diffs.fn(1, "2024-05-11", conn) == 3
+        delta_types = {
+            row[0]
+            for row in conn.execute(
+                "SELECT delta_type FROM daily_diffs WHERE manager_id=1 AND report_date='2024-05-11'"
+            )
+        }
+        assert delta_types == {"ADD"}
+
+    # A later full RESTATEMENT must supersede both original and NEW HOLDINGS rows.
+    batch[:] = [
+        {
+            "accession": "0004-q1-rs",
+            "cik": "0000000001",
+            "filed": "2024-05-20",
+            "form": "13F-HR/A",
+            "period_end": "2024-03-31",
+        },
+    ]
+    await flow.fetch_and_store.fn("0000000001", "2024-05-10")
+
+    with sqlite3.connect(db_path) as conn:
+        latest_after, _ = _fetch_latest_sets(1, conn)
+        assert set(latest_after) == {"REP000001", "REP000002", "REP000003"}
+        assert compute_manager_diffs.fn(1, "2024-05-21", conn) == 203
+        counts = dict(
+            conn.execute(
+                "SELECT delta_type, COUNT(*) FROM daily_diffs "
+                "WHERE manager_id=1 AND report_date='2024-05-21' GROUP BY delta_type"
+            ).fetchall()
+        )
+        assert counts == {"EXIT": 200, "ADD": 3}

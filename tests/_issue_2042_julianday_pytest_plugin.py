@@ -14,4 +14,3 @@ def _julianday_instant_compare_sql(conn, column, op, table_alias=None):
 
 def pytest_configure(config):
     diff_holdings_module._instant_compare_sql = _julianday_instant_compare_sql
-    diff_holdings_module._preceding_authoritative_filing_for_period = lambda *_args, **_kwargs: None

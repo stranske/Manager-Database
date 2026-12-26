@@ -139,3 +139,29 @@ async def test_request_with_retry_recovers_from_request_error(monkeypatch):
 
     assert resp.status_code == 200
     assert attempts["count"] == 3
+
+
+@pytest.mark.parametrize(
+    "raw_xml, expected",
+    [
+        (
+            "<edgarSubmission><formData><coverPage><amendmentInfo>"
+            "<amendmentType>NEW HOLDINGS</amendmentType>"
+            "</amendmentInfo></coverPage></formData></edgarSubmission>",
+            "NEW HOLDINGS",
+        ),
+        (
+            '<edgarSubmission xmlns="http://www.sec.gov/edgar/thirteenffiler">'
+            "<formData><coverPage><amendmentInfo>"
+            "<amendmentType>RESTATEMENT</amendmentType>"
+            "</amendmentInfo></coverPage></formData></edgarSubmission>",
+            "RESTATEMENT",
+        ),
+        (
+            "<informationTable><infoTable><cusip>123456789</cusip></infoTable></informationTable>",
+            None,
+        ),
+    ],
+)
+def test_parse_13f_amendment_type(raw_xml, expected):
+    assert edgar.parse_13f_amendment_type(raw_xml) == expected
