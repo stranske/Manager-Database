@@ -2641,6 +2641,249 @@ async def test_reingest_repairs_previously_superseded_new_holdings_baseline(monk
         assert counts == {"ADD": 3}
 
 
+@pytest.mark.asyncio
+async def test_reingest_with_changed_rows_repairs_superseded_new_holdings_baseline(
+    monkeypatch, tmp_path
+):
+    """Re-ingesting a NEW HOLDINGS amendment with changed rows repairs a superseded baseline."""
+    import hashlib
+    import json
+
+    from diff_holdings import _fetch_latest_sets
+    from etl import ingest_flow as ingest_module
+
+    db_path = tmp_path / "edgar_nh_reingest_changed.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, cik TEXT UNIQUE);
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY,
+            manager_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            period_end TEXT,
+            filed_date TEXT,
+            source TEXT NOT NULL,
+            url TEXT,
+            raw_key TEXT UNIQUE,
+            storage_key TEXT,
+            parsed_payload TEXT,
+            schema_version INTEGER
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filing_id INTEGER NOT NULL,
+            cusip TEXT,
+            name_of_issuer TEXT,
+            shares INTEGER,
+            value_usd REAL,
+            content_hash TEXT,
+            knowledge_time TEXT NOT NULL,
+            superseded_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO managers(manager_id, name, cik) VALUES (1, 'TestFund', '0000000001');
+    """)
+
+    def _build_xml(
+        items: list[tuple[str, str, int, int]], amendment_type: str | None = None
+    ) -> str:
+        cover = (
+            f"<coverPage><amendmentInfo><amendmentType>{amendment_type}</amendmentType>"
+            "</amendmentInfo></coverPage>"
+            if amendment_type
+            else ""
+        )
+        rows_xml = "".join(
+            f"<infoTable><nameOfIssuer>{name}</nameOfIssuer><cusip>{cusip}</cusip>"
+            f"<value>{val}</value><shrsOrPrnAmt><sshPrnamt>{sh}</sshPrnamt></shrsOrPrnAmt>"
+            "</infoTable>"
+            for cusip, name, sh, val in items
+        )
+        return f"<edgarSubmission>{cover}<informationTable>{rows_xml}</informationTable></edgarSubmission>"
+
+    orig_items = [(f"C{i:07d}", f"Issuer {i}", 100, 1000) for i in range(200)]
+    new_items = [
+        ("NEW000001", "New 1", 50, 500),
+        ("NEW000002", "New 2", 50, 500),
+        ("NEW000003", "New 3", 50, 500),
+    ]
+    nh_xml = _build_xml(new_items, amendment_type="NEW HOLDINGS")
+    nh_raw_hash = hashlib.sha256(nh_xml.encode("utf-8")).hexdigest()[:16]
+    nh_raw_key = f"raw/edgar/{nh_raw_hash}_0003-q1-nh.xml"
+    orig_parsed = [
+        {"cusip": c, "nameOfIssuer": n, "sshPrnamt": s, "value": v} for c, n, s, v in orig_items
+    ]
+    nh_parsed = [
+        {"cusip": c, "nameOfIssuer": n, "sshPrnamt": s, "value": v} for c, n, s, v in new_items
+    ]
+    orig_digest = ingest_module._holdings_content_hash(orig_parsed)
+    nh_digest = ingest_module._holdings_content_hash(nh_parsed)
+
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, storage_key, parsed_payload) "
+        "VALUES (?, 1, ?, ?, ?, 'edgar', ?, ?, ?)",
+        [
+            (1, "13F-HR", "2023-12-31", "2024-02-01", "raw/edgar/q4.xml", "raw/edgar/q4.xml", "{}"),
+            (2, "13F-HR", "2024-03-31", "2024-05-01", "raw/edgar/q1.xml", "raw/edgar/q1.xml", "{}"),
+            (
+                3,
+                "13F-HR/A",
+                "2024-03-31",
+                "2024-05-10",
+                nh_raw_key,
+                nh_raw_key,
+                json.dumps({"raw_key": nh_raw_key}),
+            ),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, content_hash, knowledge_time, superseded_at, version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        [(1, c, n, s, v, orig_digest, "2024-02-01T12:00:00Z", None) for c, n, s, v in orig_items]
+        + [
+            (2, c, n, s, v, orig_digest, "2024-05-01T12:00:00Z", "2024-05-10T12:00:00Z")
+            for c, n, s, v in orig_items
+        ]
+        + [(3, c, n, s, v, nh_digest, "2024-05-10T12:00:00Z", None) for c, n, s, v in new_items],
+    )
+    conn.commit()
+    conn.close()
+
+    changed_nh_parsed = [dict(row) for row in nh_parsed]
+    changed_nh_parsed[0]["sshPrnamt"] = 51
+
+    class _Adapter:
+        async def list_new_filings(self, cik: str, since: str):
+            return [
+                {
+                    "accession": "0003-q1-nh",
+                    "cik": "0000000001",
+                    "filed": "2024-05-10",
+                    "form": "13F-HR/A",
+                    "period_end": "2024-03-31",
+                }
+            ]
+
+        async def download(self, filing: dict[str, str]) -> str:
+            return nh_xml
+
+        async def parse(self, raw: str):
+            return changed_nh_parsed
+
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", _Adapter())
+    monkeypatch.setattr(flow, "resolve_holding_identifiers", Mock())
+    monkeypatch.setattr(flow.S3, "put_object", Mock())
+    monkeypatch.setattr(flow, "store_document", Mock())
+    monkeypatch.setattr(flow, "fire_alerts_for_event", AsyncMock(return_value=[]))
+
+    await flow.fetch_and_store.fn("0000000001", "2024-05-01")
+
+    with sqlite3.connect(db_path) as conn:
+        payload = json.loads(
+            conn.execute("SELECT parsed_payload FROM filings WHERE filing_id = 3").fetchone()[0]
+        )
+        assert payload["amendment_type"] == "NEW HOLDINGS"
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM holdings WHERE filing_id = 2 AND superseded_at IS NULL"
+            ).fetchone()[0]
+            == 200
+        )
+        assert (
+            conn.execute(
+                "SELECT MAX(version) FROM holdings WHERE filing_id = 3 AND superseded_at IS NULL"
+            ).fetchone()[0]
+            == 2
+        )
+        assert (
+            conn.execute(
+                "SELECT shares FROM holdings WHERE filing_id = 3 AND cusip = 'NEW000001' "
+                "AND superseded_at IS NULL"
+            ).fetchone()[0]
+            == 51
+        )
+        latest_after, prior_after = _fetch_latest_sets(1, conn)
+        assert len(prior_after) == 200
+        assert len(latest_after) == 203
+
+    # Later RESTATEMENT for the same period: baseline must stay superseded.
+    rs_items = [(f"R{i:07d}", f"Restated {i}", 10, 100) for i in range(5)]
+    rs_xml = _build_xml(rs_items, amendment_type="RESTATEMENT")
+    rs_raw_hash = hashlib.sha256(rs_xml.encode("utf-8")).hexdigest()[:16]
+    rs_raw_key = f"raw/edgar/{rs_raw_hash}_0004-q1-rs.xml"
+    rs_parsed = [
+        {"cusip": c, "nameOfIssuer": n, "sshPrnamt": s, "value": v} for c, n, s, v in rs_items
+    ]
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, storage_key, parsed_payload) "
+            "VALUES (4, 1, '13F-HR/A', '2024-03-31', '2024-05-20', 'edgar', ?, ?, ?)",
+            (
+                rs_raw_key,
+                rs_raw_key,
+                json.dumps({"raw_key": rs_raw_key, "amendment_type": "RESTATEMENT"}),
+            ),
+        )
+        rs_digest = ingest_module._holdings_content_hash(rs_parsed)
+        conn.executemany(
+            "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, content_hash, knowledge_time, superseded_at, version) "
+            "VALUES (4, ?, ?, ?, ?, ?, '2024-05-20T12:00:00Z', NULL, 1)",
+            [(c, n, s, v, rs_digest) for c, n, s, v in rs_items],
+        )
+        conn.execute(
+            "UPDATE holdings SET superseded_at = '2024-05-20T12:00:00Z' "
+            "WHERE filing_id IN (2, 3) AND superseded_at IS NULL"
+        )
+        conn.commit()
+
+    changed_nh_parsed_2 = [dict(row) for row in nh_parsed]
+    changed_nh_parsed_2[1]["sshPrnamt"] = 52
+
+    class _AdapterWithRestatement:
+        async def list_new_filings(self, cik: str, since: str):
+            return [
+                {
+                    "accession": "0003-q1-nh",
+                    "cik": "0000000001",
+                    "filed": "2024-05-10",
+                    "form": "13F-HR/A",
+                    "period_end": "2024-03-31",
+                }
+            ]
+
+        async def download(self, filing: dict[str, str]) -> str:
+            return nh_xml
+
+        async def parse(self, raw: str):
+            return changed_nh_parsed_2
+
+    monkeypatch.setattr(flow, "ADAPTER", _AdapterWithRestatement())
+    await flow.fetch_and_store.fn("0000000001", "2024-05-01")
+
+    with sqlite3.connect(db_path) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM holdings WHERE filing_id = 2 AND superseded_at IS NULL"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM holdings WHERE filing_id = 3 AND superseded_at IS NULL"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM holdings WHERE filing_id = 4 AND superseded_at IS NULL"
+            ).fetchone()[0]
+            == 5
+        )
+
+
 def test_repair_stored_new_holdings_amendments_backfills_and_is_idempotent(tmp_path):
     """Rollout repair backfills amendment_type, restores latest-version baselines, and respects restatements."""
     import json

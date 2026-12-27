@@ -882,6 +882,12 @@ def _replace_holdings_rows(
                 version=version,
                 content_hash=digest,
             )
+            if is_authority:
+                _restore_new_holdings_baseline_holdings(
+                    conn,
+                    manager_id=manager_id,
+                    filing_id=filing_id,
+                )
             if not is_authority:
                 # Lower-authority reverse-order ingest: keep history, not current.
                 _supersede_current_holdings(conn, filing_id=filing_id, knowledge_time=stamp)

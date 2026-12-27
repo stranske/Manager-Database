@@ -418,6 +418,12 @@ def _replace_holdings_for_filing(
                 version=version if bitemporal else 1,
                 content_hash=digest if bitemporal else None,
             )
+        if bitemporal and manager_id is not None and is_authority:
+            ingest_module._restore_new_holdings_baseline_holdings(
+                conn,
+                manager_id=manager_id,
+                filing_id=filing_id,
+            )
         if bitemporal and not is_authority:
             # Lower-authority reverse-order ingest: keep history, not current.
             assert stamp is not None
