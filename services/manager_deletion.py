@@ -10,6 +10,7 @@ from typing import Any
 from uuid import uuid4
 
 from adapters.base import get_placeholder, get_table_columns, is_sqlite, table_exists
+from alerts.db import deserialize_json_object
 
 
 class AmbiguousManagerObjectsError(RuntimeError):
@@ -149,6 +150,14 @@ def _rows(conn: Any, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]
     return list(conn.execute(sql, params).fetchall())
 
 
+def _information_table_key(payload: Any) -> str:
+    try:
+        key = deserialize_json_object(payload).get("info_table_key")
+    except ValueError:
+        return ""
+    return key.strip() if isinstance(key, str) else ""
+
+
 def _target_storage_references(conn: Any, manager_id: int) -> tuple[set[str], set[str]]:
     """Return exact physical keys and ambiguous legacy identifiers."""
     marker = get_placeholder(conn)
@@ -158,7 +167,9 @@ def _target_storage_references(conn: Any, manager_id: int) -> tuple[set[str], se
     if table_exists(conn, "filings"):
         columns = get_table_columns(conn, "filings")
         selected = [
-            column for column in ("storage_key", "raw_key", "external_id") if column in columns
+            column
+            for column in ("storage_key", "raw_key", "external_id", "parsed_payload")
+            if column in columns
         ]
         if "manager_id" in columns and selected:
             for row in _rows(
@@ -176,6 +187,11 @@ def _target_storage_references(conn: Any, manager_id: int) -> tuple[set[str], se
                     exact.add(raw_key)
                 elif raw_key or external_id:
                     ambiguous.add(raw_key or external_id)
+                info_table_key = _information_table_key(values.get("parsed_payload"))
+                if info_table_key.startswith("raw/"):
+                    exact.add(info_table_key)
+                elif info_table_key:
+                    ambiguous.add(info_table_key)
 
     if table_exists(conn, "activism_filings"):
         columns = get_table_columns(conn, "activism_filings")
@@ -245,6 +261,15 @@ def _shared_exact_keys(conn: Any, manager_id: int, keys: Iterable[str]) -> set[s
                     (*batch, manager_id),
                 )
                 shared.update(str(row[0]) for row in rows if row[0] is not None)
+        if table == "filings" and "parsed_payload" in columns:
+            for (payload,) in conn.execute(
+                "SELECT parsed_payload FROM filings WHERE parsed_payload IS NOT NULL "
+                f"AND manager_id IS NOT NULL AND manager_id != {marker}",
+                (manager_id,),
+            ):
+                key = _information_table_key(payload)
+                if key in key_set:
+                    shared.add(key)
     if table_exists(conn, "activism_documents") and table_exists(conn, "activism_campaigns"):
         document_columns = get_table_columns(conn, "activism_documents")
         campaign_columns = get_table_columns(conn, "activism_campaigns")

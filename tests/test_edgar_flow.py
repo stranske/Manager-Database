@@ -2287,6 +2287,54 @@ async def test_fetch_and_store_new_holdings_amendment_from_separate_sec_document
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("shared", "retry"), [(False, False), (True, False), (False, True)])
+async def test_split_document_manager_deletion(monkeypatch, tmp_path, shared, retry):
+    from services.manager_deletion import delete_manager_data
+
+    db_path = tmp_path / "edgar_deletion.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, cik TEXT UNIQUE);
+            INSERT INTO managers VALUES (1, '0000000001'), (2, '0000000002');
+        """)
+    filing = {"accession": "0000000001-24-000001", "form": "13F-HR", "filed": "2024-02-01"}
+    cover = "<edgarSubmission />"
+    info_table = Path("tests/data/sample_13f.xml").read_text()
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", edgar)
+    monkeypatch.setattr(edgar, "list_new_filings", AsyncMock(return_value=[filing]))
+    monkeypatch.setattr(edgar, "download", AsyncMock(return_value=cover))
+    monkeypatch.setattr(edgar, "download_information_table", AsyncMock(return_value=info_table))
+    monkeypatch.setattr(flow, "resolve_holding_identifiers", Mock())
+    monkeypatch.setattr(flow, "store_document", Mock())
+    monkeypatch.setattr(flow, "fire_alerts_for_event", AsyncMock(return_value=[]))
+    put_object = Mock()
+    monkeypatch.setattr(flow.S3, "put_object", put_object)
+    s3 = Mock()
+    s3.delete_objects.return_value = {}
+    monkeypatch.setattr("boto3.client", Mock(return_value=s3))
+
+    await flow.fetch_and_store.fn("0000000001", "2024-01-01")
+
+    cover_key, info_key = [call.kwargs["Key"] for call in put_object.call_args_list]
+    assert info_key == cover_key.removesuffix(".xml") + "_infotable.xml"
+    if retry:
+        monkeypatch.setattr(edgar, "download_information_table", AsyncMock(return_value=None))
+        await flow.fetch_and_store.fn("0000000001", "2024-01-01")
+    with sqlite3.connect(db_path) as conn:
+        if shared:
+            conn.execute(
+                "INSERT INTO filings(manager_id, type, source, parsed_payload) VALUES (?, ?, ?, ?)",
+                (2, "13F-HR", "edgar", json.dumps({"info_table_key": info_key})),
+            )
+        assert delete_manager_data(conn, 1).deleted
+    s3.delete_objects.assert_called_once()
+    deleted_keys = {obj["Key"] for obj in s3.delete_objects.call_args.kwargs["Delete"]["Objects"]}
+    assert deleted_keys == ({cover_key} if shared else {cover_key, info_key})
+
+
+@pytest.mark.asyncio
 async def test_reingest_repairs_previously_superseded_new_holdings_baseline(monkeypatch, tmp_path):
     """Re-ingesting a stored NEW HOLDINGS amendment repairs its superseded baseline despite matching content_hash."""
     import hashlib

@@ -202,12 +202,15 @@ def _upsert_filing_legacy(
     raw_key: str,
     period_end: str | None = None,
     amendment_type: str | None = None,
+    info_table_key: str | None = None,
 ) -> int:
     if manager_id is None:
         return 0
     payload_obj: dict[str, Any] = {"raw_key": raw_key}
     if amendment_type:
         payload_obj["amendment_type"] = amendment_type
+    if info_table_key:
+        payload_obj["info_table_key"] = info_table_key
     payload = json.dumps(payload_obj)
     if isinstance(conn, sqlite3.Connection):
         columns = get_table_columns(conn, "filings")
@@ -559,10 +562,12 @@ async def fetch_and_store(cik: str, since: str):
             raw_key = f"raw/edgar/{raw_hash}_{accession}.xml"
 
             S3.put_object(Bucket=BUCKET, Key=raw_key, Body=raw, ServerSideEncryption="AES256")
+            info_table_key = None
             if info_table is not None:
+                info_table_key = f"raw/edgar/{raw_hash}_{accession}_infotable.xml"
                 S3.put_object(
                     Bucket=BUCKET,
-                    Key=f"raw/edgar/{raw_hash}_{accession}_infotable.xml",
+                    Key=info_table_key,
                     Body=info_table,
                     ServerSideEncryption="AES256",
                 )
@@ -578,14 +583,20 @@ async def fetch_and_store(cik: str, since: str):
 
             parsed_rows = await ADAPTER.parse(info_table if info_table is not None else raw)
             ph = get_placeholder(conn)
-            already_stored = (
-                manager_id is not None
-                and "raw_key" in filing_columns
-                and conn.execute(
-                    f"SELECT 1 FROM filings WHERE raw_key = {ph}", (raw_key,)
+            existing_filing = None
+            if manager_id is not None and "raw_key" in filing_columns:
+                payload_column = "parsed_payload" if "parsed_payload" in filing_columns else "NULL"
+                existing_filing = conn.execute(
+                    f"SELECT {payload_column} FROM filings WHERE raw_key = {ph}", (raw_key,)
                 ).fetchone()
-                is not None
-            )
+            if info_table_key is None and existing_filing is not None:
+                # Keep the stored object's reference if discovery finds nothing on a retry.
+                try:
+                    stored_key = deserialize_json_object(existing_filing[0]).get("info_table_key")
+                except ValueError:
+                    stored_key = None
+                if isinstance(stored_key, str):
+                    info_table_key = stored_key
             filing_type = str(filing.get("form") or "13F-HR")
             period_end = filing.get("period_end")
             amendment_type = filing.get("amendment_type") or (
@@ -599,6 +610,7 @@ async def fetch_and_store(cik: str, since: str):
                 raw_key=raw_key,
                 period_end=period_end,
                 amendment_type=amendment_type,
+                info_table_key=info_table_key,
             )
             _replace_holdings_for_filing(
                 conn,
@@ -618,7 +630,7 @@ async def fetch_and_store(cik: str, since: str):
                 occurred_at=datetime.now(UTC),
             )
             observed_channels = None
-            if filing_id > 0 and not already_stored:
+            if filing_id > 0 and existing_filing is None:
                 observed_channels = _stage_edgar_alert(conn, engine, filing_id, event)
             # Domain writes and alert intent become durable together, before delivery.
             conn.commit()

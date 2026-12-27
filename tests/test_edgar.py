@@ -189,3 +189,36 @@ async def test_download_information_table_skips_without_separate_holdings(
     monkeypatch.setattr(edgar.httpx, "AsyncClient", FailingClient)
     filing = {"accession": "0000000001-24-000001", "cik": "1", "form": form}
     assert await edgar.download_information_table(filing, primary_document) is None
+
+
+@pytest.mark.asyncio
+async def test_download_information_table_skips_invalid_candidates(monkeypatch):
+    documents = {
+        "broken.xml": "<informationTable>",
+        "other.xml": "<document><informationTable /></document>",
+        "holdings.xml": '<informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable" />',
+    }
+    requests = []
+
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, **kwargs):
+            name = str(url).rsplit("/", 1)[-1]
+            requests.append(name)
+            request = httpx.Request("GET", url)
+            if name == "index.json":
+                index = {"directory": {"item": [{"name": name} for name in documents]}}
+                return httpx.Response(200, request=request, json=index)
+            return httpx.Response(200, request=request, text=documents[name])
+
+    monkeypatch.setattr(edgar, "EDGAR_MIN_REQUEST_INTERVAL", 0)
+    monkeypatch.setattr(edgar.httpx, "AsyncClient", DummyClient)
+    filing = {"accession": "0000000001-24-000001", "cik": "1", "form": "13F-HR"}
+    result = await edgar.download_information_table(filing, "<edgarSubmission />")
+    assert result == documents["holdings.xml"]
+    assert requests == ["index.json", *documents]
