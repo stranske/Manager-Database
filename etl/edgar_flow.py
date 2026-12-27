@@ -594,6 +594,11 @@ async def fetch_and_store(cik: str, since: str):
                 try:
                     stored_key = deserialize_json_object(existing_filing[0]).get("info_table_key")
                 except ValueError:
+                    logger.warning(
+                        "Malformed parsed_payload while recovering stored info_table_key; "
+                        "continuing without companion key",
+                        extra={"raw_key": raw_key, "manager_id": manager_id},
+                    )
                     stored_key = None
                 if isinstance(stored_key, str):
                     info_table_key = stored_key

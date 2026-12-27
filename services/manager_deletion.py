@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -11,6 +12,8 @@ from uuid import uuid4
 
 from adapters.base import get_placeholder, get_table_columns, is_sqlite, table_exists
 from alerts.db import deserialize_json_object
+
+logger = logging.getLogger(__name__)
 
 
 class AmbiguousManagerObjectsError(RuntimeError):
@@ -150,10 +153,14 @@ def _rows(conn: Any, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]
     return list(conn.execute(sql, params).fetchall())
 
 
-def _information_table_key(payload: Any) -> str:
+def _information_table_key(payload: Any, *, manager_id: int | None = None) -> str:
     try:
         key = deserialize_json_object(payload).get("info_table_key")
     except ValueError:
+        logger.warning(
+            "Malformed parsed_payload while reading info_table_key; ignoring companion reference",
+            extra={"manager_id": manager_id},
+        )
         return ""
     return key.strip() if isinstance(key, str) else ""
 
@@ -187,7 +194,9 @@ def _target_storage_references(conn: Any, manager_id: int) -> tuple[set[str], se
                     exact.add(raw_key)
                 elif raw_key or external_id:
                     ambiguous.add(raw_key or external_id)
-                info_table_key = _information_table_key(values.get("parsed_payload"))
+                info_table_key = _information_table_key(
+                    values.get("parsed_payload"), manager_id=manager_id
+                )
                 if info_table_key.startswith("raw/"):
                     exact.add(info_table_key)
                 elif info_table_key:
@@ -262,14 +271,25 @@ def _shared_exact_keys(conn: Any, manager_id: int, keys: Iterable[str]) -> set[s
                 )
                 shared.update(str(row[0]) for row in rows if row[0] is not None)
         if table == "filings" and "parsed_payload" in columns:
-            for (payload,) in conn.execute(
-                "SELECT parsed_payload FROM filings WHERE parsed_payload IS NOT NULL "
-                f"AND manager_id IS NOT NULL AND manager_id != {marker}",
-                (manager_id,),
-            ):
-                key = _information_table_key(payload)
-                if key in key_set:
-                    shared.add(key)
+            for batch in batches():
+                key_markers = ", ".join(marker for _ in batch)
+                if is_sqlite(conn):
+                    sql = (
+                        "SELECT DISTINCT json_extract(parsed_payload, '$.info_table_key') "
+                        "FROM filings WHERE parsed_payload IS NOT NULL "
+                        "AND json_valid(parsed_payload) = 1 "
+                        f"AND json_extract(parsed_payload, '$.info_table_key') IN ({key_markers}) "
+                        f"AND manager_id IS NOT NULL AND manager_id != {marker}"
+                    )
+                else:
+                    sql = (
+                        "SELECT DISTINCT parsed_payload::jsonb->>'info_table_key' "
+                        "FROM filings WHERE parsed_payload IS NOT NULL "
+                        f"AND parsed_payload::jsonb->>'info_table_key' IN ({key_markers}) "
+                        f"AND manager_id IS NOT NULL AND manager_id != {marker}"
+                    )
+                rows = _rows(conn, sql, (*batch, manager_id))
+                shared.update(str(row[0]) for row in rows if row[0] is not None)
     if table_exists(conn, "activism_documents") and table_exists(conn, "activism_campaigns"):
         document_columns = get_table_columns(conn, "activism_documents")
         campaign_columns = get_table_columns(conn, "activism_campaigns")

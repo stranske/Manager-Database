@@ -2335,6 +2335,136 @@ async def test_split_document_manager_deletion(monkeypatch, tmp_path, shared, re
 
 
 @pytest.mark.asyncio
+async def test_fetch_and_store_retry_malformed_parsed_payload_logs_warning(
+    monkeypatch, tmp_path, caplog
+):
+    db_path = tmp_path / "malformed_retry.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, cik TEXT UNIQUE);
+            INSERT INTO managers VALUES (1, '0000000001');
+        """)
+    filing = {"accession": "0000000001-24-000001", "form": "13F-HR", "filed": "2024-02-01"}
+    cover = "<edgarSubmission />"
+    info_table = Path("tests/data/sample_13f.xml").read_text()
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "DB_PATH", str(db_path))
+    monkeypatch.setattr(flow, "ADAPTER", edgar)
+    monkeypatch.setattr(edgar, "list_new_filings", AsyncMock(return_value=[filing]))
+    monkeypatch.setattr(edgar, "download", AsyncMock(return_value=cover))
+    monkeypatch.setattr(edgar, "download_information_table", AsyncMock(return_value=info_table))
+    monkeypatch.setattr(flow, "resolve_holding_identifiers", Mock())
+    monkeypatch.setattr(flow, "store_document", Mock())
+    monkeypatch.setattr(flow, "fire_alerts_for_event", AsyncMock(return_value=[]))
+    monkeypatch.setattr(flow.S3, "put_object", Mock())
+
+    await flow.fetch_and_store.fn("0000000001", "2024-01-01")
+
+    with sqlite3.connect(db_path) as conn:
+        raw_key = conn.execute("SELECT raw_key FROM filings WHERE manager_id = 1").fetchone()[0]
+        conn.execute(
+            "UPDATE filings SET parsed_payload = ? WHERE manager_id = 1",
+            ('{"info_table_key":',),
+        )
+        conn.commit()
+
+    monkeypatch.setattr(edgar, "download_information_table", AsyncMock(return_value=None))
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=flow.__name__):
+        await flow.fetch_and_store.fn("0000000001", "2024-01-01")
+
+    assert any(
+        "Malformed parsed_payload while recovering stored info_table_key" in message
+        for message in caplog.messages
+    )
+    with sqlite3.connect(db_path) as conn:
+        payload = conn.execute(
+            "SELECT parsed_payload FROM filings WHERE raw_key = ?", (raw_key,)
+        ).fetchone()[0]
+        assert "info_table_key" not in (payload or "")
+
+
+def test_delete_manager_malformed_parsed_payload_logs_warning(monkeypatch, tmp_path, caplog):
+    from services.manager_deletion import delete_manager_data
+
+    db_path = tmp_path / "malformed_delete.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript("""
+            CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, cik TEXT UNIQUE);
+            CREATE TABLE manager_deletion_operations (
+                operation_id TEXT PRIMARY KEY,
+                manager_id INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                ambiguous_keys TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                completed_at TEXT,
+                error TEXT
+            );
+            CREATE TABLE manager_deletion_objects (
+                operation_id TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                object_key TEXT NOT NULL,
+                state TEXT,
+                error TEXT
+            );
+            CREATE TABLE filings (
+                filing_id INTEGER PRIMARY KEY,
+                manager_id INTEGER NOT NULL,
+                type TEXT NOT NULL,
+                source TEXT NOT NULL,
+                raw_key TEXT,
+                parsed_payload TEXT
+            );
+            INSERT INTO managers VALUES (1, '0000000001');
+            INSERT INTO filings(manager_id, type, source, raw_key, parsed_payload)
+            VALUES (1, '13F-HR', 'edgar', 'raw/edgar/cover.xml', '{"info_table_key":');
+        """)
+        conn.commit()
+        s3 = Mock()
+        s3.delete_objects.return_value = {}
+        monkeypatch.setattr("boto3.client", Mock(return_value=s3))
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="services.manager_deletion"):
+            assert delete_manager_data(conn, 1).deleted
+        assert any(
+            "Malformed parsed_payload while reading info_table_key" in message
+            for message in caplog.messages
+        )
+        s3.delete_objects.assert_called_once()
+    finally:
+        conn.close()
+
+
+def test_shared_exact_keys_batches_info_table_key_from_parsed_payload(tmp_path):
+    from services.manager_deletion import _shared_exact_keys
+
+    db_path = tmp_path / "shared_payload.db"
+    shared_key = "raw/edgar/abc_infotable.xml"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE filings (
+                filing_id INTEGER PRIMARY KEY,
+                manager_id INTEGER NOT NULL,
+                parsed_payload TEXT
+            );
+        """)
+        for index in range(30):
+            conn.execute(
+                "INSERT INTO filings(manager_id, parsed_payload) VALUES (?, ?)",
+                (
+                    2,
+                    json.dumps({"info_table_key": f"raw/edgar/unrelated_{index}.xml"}),
+                ),
+            )
+        conn.execute(
+            "INSERT INTO filings(manager_id, parsed_payload) VALUES (?, ?)",
+            (2, json.dumps({"info_table_key": shared_key})),
+        )
+        assert _shared_exact_keys(conn, 1, {shared_key}) == {shared_key}
+
+
+@pytest.mark.asyncio
 async def test_reingest_repairs_previously_superseded_new_holdings_baseline(monkeypatch, tmp_path):
     """Re-ingesting a stored NEW HOLDINGS amendment repairs its superseded baseline despite matching content_hash."""
     import hashlib
