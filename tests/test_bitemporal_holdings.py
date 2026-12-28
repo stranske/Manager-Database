@@ -416,6 +416,190 @@ def test_identical_reingest_is_noop(tmp_path):
     assert int(versions[1]) == 1
 
 
+def test_identical_reingest_restores_new_holdings_baseline(tmp_path):
+    """Identical _replace_holdings_rows re-ingest repairs a superseded NEW HOLDINGS baseline."""
+    import json
+
+    conn = sqlite3.connect(tmp_path / "nh_identical.db")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY,
+            manager_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            period_end TEXT,
+            filed_date TEXT,
+            source TEXT NOT NULL,
+            raw_key TEXT,
+            amendment_type TEXT,
+            parsed_payload TEXT
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filing_id INTEGER NOT NULL,
+            cusip TEXT,
+            name_of_issuer TEXT,
+            shares INTEGER,
+            value_usd REAL,
+            content_hash TEXT,
+            knowledge_time TEXT NOT NULL,
+            superseded_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO managers(manager_id, name) VALUES (1, 'Test Manager');
+    """)
+    baseline_rows = [
+        {"cusip": "111111111", "nameOfIssuer": "Base", "sshPrnamt": 100, "value": 1000},
+    ]
+    nh_rows = [
+        {"cusip": "222222222", "nameOfIssuer": "New", "sshPrnamt": 50, "value": 500},
+    ]
+    baseline_digest = ingest_flow._holdings_content_hash(baseline_rows)
+    nh_digest = ingest_flow._holdings_content_hash(nh_rows)
+    nh_payload = json.dumps({"amendment_type": "NEW HOLDINGS"})
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, "
+        "amendment_type, parsed_payload) VALUES (?, 1, ?, '2024-03-31', ?, 'us', ?, ?, ?)",
+        [
+            (2, "13F-HR", "2024-05-01", "acc-q1", None, "{}"),
+            (3, "13F-HR/A", "2024-05-10", "acc-nh", "NEW HOLDINGS", nh_payload),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, content_hash, "
+        "knowledge_time, superseded_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        [
+            (
+                2,
+                "111111111",
+                "Base",
+                100,
+                1000.0,
+                baseline_digest,
+                "2024-05-01T12:00:00Z",
+                "2024-05-10T12:00:00Z",
+            ),
+            (3, "222222222", "New", 50, 500.0, nh_digest, "2024-05-10T12:00:00Z", None),
+        ],
+    )
+    conn.commit()
+
+    replayed = ingest_flow._replace_holdings_rows(
+        conn,
+        filing_id=3,
+        manager_id=1,
+        identifier="0000789019",
+        external_id="acc-nh",
+        filed_date="2024-05-10",
+        parsed_rows=nh_rows,
+        jurisdiction="us",
+    )
+    assert replayed == 0
+    restored = conn.execute(
+        "SELECT COUNT(*) FROM holdings WHERE filing_id = 2 AND superseded_at IS NULL"
+    ).fetchone()[0]
+    assert int(restored) == 1
+    conn.close()
+
+
+def test_changed_reingest_restores_new_holdings_baseline(tmp_path):
+    """Changed _replace_holdings_rows re-ingest repairs a superseded NEW HOLDINGS baseline."""
+    import json
+
+    conn = sqlite3.connect(tmp_path / "nh_changed.db")
+    conn.row_factory = sqlite3.Row
+    conn.executescript("""
+        CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY,
+            manager_id INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            period_end TEXT,
+            filed_date TEXT,
+            source TEXT NOT NULL,
+            raw_key TEXT,
+            amendment_type TEXT,
+            parsed_payload TEXT
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filing_id INTEGER NOT NULL,
+            cusip TEXT,
+            name_of_issuer TEXT,
+            shares INTEGER,
+            value_usd REAL,
+            content_hash TEXT,
+            knowledge_time TEXT NOT NULL,
+            superseded_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO managers(manager_id, name) VALUES (1, 'Test Manager');
+    """)
+    baseline_rows = [
+        {"cusip": "111111111", "nameOfIssuer": "Base", "sshPrnamt": 100, "value": 1000},
+    ]
+    nh_rows = [
+        {"cusip": "222222222", "nameOfIssuer": "New", "sshPrnamt": 50, "value": 500},
+    ]
+    changed_nh_rows = [dict(nh_rows[0])]
+    changed_nh_rows[0]["sshPrnamt"] = 51
+    baseline_digest = ingest_flow._holdings_content_hash(baseline_rows)
+    nh_digest = ingest_flow._holdings_content_hash(nh_rows)
+    nh_payload = json.dumps({"amendment_type": "NEW HOLDINGS"})
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, "
+        "amendment_type, parsed_payload) VALUES (?, 1, ?, '2024-03-31', ?, 'us', ?, ?, ?)",
+        [
+            (2, "13F-HR", "2024-05-01", "acc-q1", None, "{}"),
+            (3, "13F-HR/A", "2024-05-10", "acc-nh", "NEW HOLDINGS", nh_payload),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, content_hash, "
+        "knowledge_time, superseded_at, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        [
+            (
+                2,
+                "111111111",
+                "Base",
+                100,
+                1000.0,
+                baseline_digest,
+                "2024-05-01T12:00:00Z",
+                "2024-05-10T12:00:00Z",
+            ),
+            (3, "222222222", "New", 50, 500.0, nh_digest, "2024-05-10T12:00:00Z", None),
+        ],
+    )
+    conn.commit()
+
+    inserted = ingest_flow._replace_holdings_rows(
+        conn,
+        filing_id=3,
+        manager_id=1,
+        identifier="0000789019",
+        external_id="acc-nh",
+        filed_date="2024-05-10",
+        parsed_rows=changed_nh_rows,
+        jurisdiction="us",
+    )
+    assert inserted == 1
+    restored = conn.execute(
+        "SELECT COUNT(*) FROM holdings WHERE filing_id = 2 AND superseded_at IS NULL"
+    ).fetchone()[0]
+    assert int(restored) == 1
+    shares = conn.execute(
+        "SELECT shares FROM holdings WHERE filing_id = 3 AND superseded_at IS NULL"
+    ).fetchone()[0]
+    assert int(shares) == 51
+    version = conn.execute(
+        "SELECT MAX(version) FROM holdings WHERE filing_id = 3 AND superseded_at IS NULL"
+    ).fetchone()[0]
+    assert int(version) == 2
+    conn.close()
+
+
 def test_current_holdings_helper_hides_superseded(tmp_path):
     conn = _connect(tmp_path)
     conn.execute(
