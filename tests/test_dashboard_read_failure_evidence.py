@@ -1,7 +1,10 @@
 """Check dashboard acceptance claims against immutable raw experiment receipts."""
 
 import ast
+import copy
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import re
 import subprocess
@@ -539,6 +542,25 @@ def without_uv_age_limit(project):
     return project
 
 
+def _dashboard_project_with_numpy_exempt():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    uv = project.setdefault("tool", {}).setdefault("uv", {})
+    uv["exclude-newer"] = "3 days"
+    exempt = dict(uv.get("exclude-newer-package", {}))
+    exempt["numpy"] = False
+    uv["exclude-newer-package"] = exempt
+    return project
+
+
+def _load_archived_validator_module():
+    path = ROOT / "docs/evidence/issue-2088/previous-validator.py.txt"
+    loader = importlib.machinery.SourceFileLoader("dashboard_validator_pre_2088", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
 def validate_review_recovery_current_inputs(root, manifest):
     successor = ROOT / "docs/evidence/issue-1773-dev-tool-archive-bindings"
     binding = json.loads((successor / "current-bindings.json").read_text())
@@ -837,6 +859,42 @@ def test_sync_uv_age_limit_detects_unmanaged_numpy_exemption(tmp_path):
     project.write_text(
         raw.replace('"hypothesis" = false }', '"hypothesis" = false, "numpy" = false }')
     )
+    changes, errors = sync_uv_age_limit(project, apply=False)
+    assert not errors
+    assert changes
+    assert any("numpy" in change for change in changes)
+
+
+def test_issue_2088_on_main_archive_validator_did_not_reject_numpy_false():
+    """On origin/main, without_uv_age_limit only checked exemption values, not package names."""
+    archived = _load_archived_validator_module()
+    project = copy.deepcopy(_dashboard_project_with_numpy_exempt())
+    archived.without_uv_age_limit(project)
+
+
+def test_issue_2088_archive_validator_rejects_unmanaged_numpy_false():
+    project = copy.deepcopy(_dashboard_project_with_numpy_exempt())
+    with pytest.raises(AssertionError):
+        without_uv_age_limit(project)
+
+
+def test_issue_2088_on_main_sync_left_numpy_exemption_undetected(tmp_path):
+    """On origin/main, sync_uv_age_limit no-oped when only unmanaged numpy=false was extra."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from sync_dev_dependencies import UV_EXCLUDE_NEWER, UV_EXCLUDE_NEWER_EXEMPT, sync_uv_age_limit
+
+    project = tmp_path / "pyproject.toml"
+    project.write_text((ROOT / "pyproject.toml").read_text())
+    raw = project.read_text()
+    project.write_text(
+        raw.replace('"hypothesis" = false }', '"hypothesis" = false, "numpy" = false }')
+    )
+    uv = tomllib.loads(project.read_text())["tool"]["uv"]
+    current_exempt = uv["exclude-newer-package"]
+    missing = [name for name in UV_EXCLUDE_NEWER_EXEMPT if current_exempt.get(name) is not False]
+    assert uv["exclude-newer"] == UV_EXCLUDE_NEWER
+    assert not missing
+    assert "numpy" in current_exempt
     changes, errors = sync_uv_age_limit(project, apply=False)
     assert not errors
     assert changes
