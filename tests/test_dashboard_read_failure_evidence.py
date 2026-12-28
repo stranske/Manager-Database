@@ -67,8 +67,8 @@ def validate_dashboard_source_binding(root, expected, *, binding=None):
     assert tool_successor["schema"] == "dashboard-tool-pin-successor/v1"
     assert tool_successor["previous_validator_sha256"] == binding["current_validator_sha256"]
     pin_successor = synced_tool_pin_successor(python_floor_successor(tool_successor))
-    runtime_successor = streamlit_168_runtime_successor(
-        renovate_runtime_pin_successor(pin_successor)
+    runtime_successor = uv_age_limit_successor(
+        streamlit_168_runtime_successor(renovate_runtime_pin_successor(pin_successor))
     )
     assert (
         digest((root / "tests/test_dashboard_read_failure_evidence.py").read_bytes())
@@ -133,6 +133,20 @@ def streamlit_168_runtime_successor(runtime_successor):
         digest((folder / "previous-validator.py.txt").read_bytes())
         == successor["previous_validator_sha256"]
     )
+    return successor
+
+
+def uv_age_limit_successor(streamlit_successor):
+    """Admit only the [tool.uv] release-age limit that the Workflows dev-tool sync writes."""
+    folder = ROOT / "docs/evidence/uv-age-limit-20261228"
+    successor = json.loads((folder / "uv-age-limit-successor.json").read_text())
+    assert successor["schema"] == "dashboard-uv-age-limit-successor/v1"
+    assert successor["previous_validator_sha256"] == streamlit_successor["current_validator_sha256"]
+    assert (
+        digest((folder / "previous-validator.py.txt").read_bytes())
+        == successor["previous_validator_sha256"]
+    )
+    assert successor["admitted_uv_keys"] == ["exclude-newer", "exclude-newer-package"]
     return successor
 
 
@@ -478,6 +492,17 @@ def normalized_dashboard_project(raw):
             normalized.append(value)
     assert seen == set(SYNCED_DEV_TOOLS)
     project["project"]["optional-dependencies"]["dev"] = normalized
+    return without_uv_age_limit(project)
+
+
+def without_uv_age_limit(project):
+    """Drop the managed release-age limit. It only decides which releases a lock refresh may take."""
+    uv = project.get("tool", {}).get("uv", {})
+    if "exclude-newer" in uv or "exclude-newer-package" in uv:
+        limit = uv.pop("exclude-newer", None)
+        exempt = uv.pop("exclude-newer-package", {})
+        assert isinstance(limit, str) and re.fullmatch(r"[1-9][0-9]* days", limit), limit
+        assert all(value is False for value in exempt.values()), exempt
     return project
 
 
@@ -519,8 +544,8 @@ def validate_review_recovery_current_inputs(root, manifest):
         tool_successor["previous_validator_sha256"] == source_successor["current_validator_sha256"]
     )
     pin_successor = synced_tool_pin_successor(python_floor_successor(tool_successor))
-    runtime_successor = streamlit_168_runtime_successor(
-        renovate_runtime_pin_successor(pin_successor)
+    runtime_successor = uv_age_limit_successor(
+        streamlit_168_runtime_successor(renovate_runtime_pin_successor(pin_successor))
     )
     assert (
         digest((root / "tests/test_dashboard_read_failure_evidence.py").read_bytes())
@@ -642,6 +667,37 @@ def test_review_recovery_accepts_synced_dev_tool_pin_bumps(tmp_path, pytest_cov_
         raw = raw.replace(json.dumps(pin), json.dumps(new_pin))
     project.write_text(raw)
     validate_review_recovery_current_inputs(tmp_path, manifest)
+
+
+UV_AGE_LIMIT = 'exclude-newer = "3 days"\nexclude-newer-package = { "ruff" = false }\n'
+
+
+@pytest.mark.parametrize(
+    "settings,accepted",
+    [
+        (UV_AGE_LIMIT, True),
+        (UV_AGE_LIMIT.replace("3 days", "2026-01-01"), False),
+        (UV_AGE_LIMIT.replace("false", '"2020-01-01"'), False),
+        ('exclude-newer-package = { "ruff" = false }\n', False),
+        (UV_AGE_LIMIT + 'index-strategy = "unsafe-best-match"\n', False),
+    ],
+)
+def test_review_recovery_admits_only_the_uv_age_limit(settings, accepted):
+    raw = (ROOT / "pyproject.toml").read_bytes()
+    expected = normalized_dashboard_project(raw)
+    uv = tomllib.loads(raw.decode())["tool"]["uv"]
+    text = raw.decode()
+    if "exclude-newer" in uv:
+        lines = text.splitlines(keepends=True)
+        text = "".join(line for line in lines if not line.startswith("exclude-newer"))
+        text = text.replace("[tool.uv]\n", "[tool.uv]\n" + settings)
+    else:
+        text += "\n[tool.uv]\n" + settings
+    if accepted:
+        assert normalized_dashboard_project(text.encode()) == expected
+        return
+    with pytest.raises(AssertionError):
+        assert normalized_dashboard_project(text.encode()) == expected
 
 
 @pytest.mark.parametrize("changed", [SOURCE, "tests/test_dashboard_read_failure_evidence.py"])
