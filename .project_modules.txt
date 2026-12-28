@@ -14,3 +14,6 @@ baseline_kit
 # tests/baseline/conftest.py is imported relatively ("from .conftest import ...");
 # the import scanner sees a bare `conftest` top-level name.
 conftest
+
+# tests/test_dashboard_read_failure_evidence.py adds scripts/ to sys.path and imports this module.
+sync_dev_dependencies
