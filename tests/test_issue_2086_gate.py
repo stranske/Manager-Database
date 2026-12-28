@@ -2,7 +2,7 @@
 
 Acceptance:
 
-- ``python -m pytest -q tests/ -m "not slow"`` (repository default)
+- ``python -m pytest -q tests/ -m "not nightly"`` (matches ``pr-00-gate.yml``)
 - Named gate: ``tests/test_dashboard_read_failure_evidence.py::test_review_recovery_admits_only_the_uv_age_limit``
 - Deliberate break: ``test_deliberate_break_omitting_uv_age_limit_strip_breaks_review_recovery``
 """
@@ -58,7 +58,7 @@ def test_issue_2086_named_uv_age_limit_gate_exits_zero():
             "-q",
             f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2086_NAMED_UV_AGE_LIMIT_TEST}",
             "-m",
-            "not slow",
+            "not nightly",
         ]
     )
 
@@ -70,7 +70,7 @@ def test_issue_2086_review_recovery_archive_bindings_exits_zero():
             "-q",
             ISSUE_2086_REVIEW_RECOVERY_TARGET,
             "-m",
-            "not slow",
+            "not nightly",
         ]
     )
 
@@ -83,7 +83,7 @@ def test_issue_2086_deliberate_break_uv_strip_gate_exits_zero():
             "-q",
             f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2086_DELIBERATE_BREAK_UV_STRIP_TEST}",
             "-m",
-            "not slow",
+            "not nightly",
         ]
     )
 
@@ -110,14 +110,67 @@ def test_issue_2086_subprocess_restored_strip_passes_review_recovery_archive():
             "-q",
             ISSUE_2086_REVIEW_RECOVERY_TARGET,
             "-m",
-            "not slow",
+            "not nightly",
         ]
     )
 
 
 def test_issue_2086_acceptance_issue_suite_command_exits_zero():
-    """Mirror acceptance: ``python -m pytest -q tests/`` with the repository's ``not slow`` marker."""
-    _run_issue_2086_acceptance_pytest(["-q", "tests/", "-m", "not slow"])
+    """Mirror acceptance: ``python3 -m pytest -q tests/`` under the Gate ``not nightly`` selector."""
+    _run_issue_2086_acceptance_pytest(["-q", "tests/", "-m", "not nightly"])
+
+
+def test_issue_2086_acceptance_named_gate_criterion_exits_zero():
+    """Acceptance: named uv gate and review-recovery archive pass with sync PR #2084 settings."""
+    _run_issue_2086_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2086_NAMED_UV_AGE_LIMIT_TEST}",
+            f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2086_DELIBERATE_BREAK_UV_STRIP_TEST}",
+            ISSUE_2086_REVIEW_RECOVERY_TARGET,
+            "-m",
+            "not nightly",
+        ]
+    )
+
+
+def test_issue_2086_acceptance_deliberate_break_revert_criterion_exits_zero():
+    """Acceptance: deliberate-break subprocess fails review recovery; restored strip passes named gate."""
+    _run_issue_2086_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2086_DELIBERATE_BREAK_UV_STRIP_TEST}",
+            "-m",
+            "not nightly",
+        ]
+    )
+    target = (
+        "tests/test_dashboard_read_failure_evidence.py::" f"{ISSUE_2086_NAMED_UV_AGE_LIMIT_TEST}"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            ISSUE_2086_REVIEW_RECOVERY_TARGET,
+            "-p",
+            "tests._issue_2086_uv_strip_pytest_plugin",
+            "-m",
+            "not nightly",
+            "--tb",
+            "line",
+        ],
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    combined = result.stdout + result.stderr
+    assert (
+        result.returncode != 0
+    ), f"expected failure without uv age-limit strip:\n{combined[-4000:]}"
+    _run_issue_2086_acceptance_pytest(["-q", target, "-m", "not nightly"])
 
 
 def test_issue_2086_additional_pr_tasks_checklist_gate_bundle_exits_zero():
@@ -137,9 +190,11 @@ def test_issue_2086_additional_pr_tasks_checklist_gate_bundle_exits_zero():
             "subprocess_deliberate_break_fails_review_recovery_archive or "
             "subprocess_restored_strip_passes_named_uv_age_limit or "
             "additional_pr_task_fix_uv_age_limit or "
-            "additional_pr_task_gate_test_reproduces",
+            "additional_pr_task_gate_test_reproduces or "
+            "acceptance_named_gate_criterion or "
+            "acceptance_deliberate_break_revert_criterion",
             "-m",
-            "not slow",
+            "not nightly",
         ]
     )
 
@@ -156,7 +211,7 @@ def test_issue_2086_subprocess_deliberate_break_fails_review_recovery_archive():
             "-p",
             "tests._issue_2086_uv_strip_pytest_plugin",
             "-m",
-            "not slow",
+            "not nightly",
             "--tb",
             "line",
         ],
@@ -185,7 +240,7 @@ def test_issue_2086_subprocess_restored_strip_passes_named_uv_age_limit_test():
             "-q",
             target,
             "-m",
-            "not slow",
+            "not nightly",
         ],
         cwd=REPO_ROOT,
         env=os.environ.copy(),
