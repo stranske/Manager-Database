@@ -1,0 +1,19 @@
+{
+  "schema": "dashboard-uv-exempt-package-successor/v1",
+  "source_issue": 2088,
+  "previous_validator_sha256": "cf1bc182b25b7e3c92d40dba98fb152e366e7b027565d76bb7c5c00dbd7d7630",
+  "current_validator_sha256": "59f1e802d77e79c33d8ba7827d82925d96d6744c34e7a7b473cf234dc068e95f",
+  "managed_exempt_packages": [
+    "black",
+    "coverage",
+    "docformatter",
+    "hypothesis",
+    "isort",
+    "mypy",
+    "pytest",
+    "pytest-cov",
+    "pytest-xdist",
+    "ruff"
+  ],
+  "note": "Reject unmanaged exclude-newer-package entries (for example numpy=false) so lock refresh cannot bypass the release-age window."
+}

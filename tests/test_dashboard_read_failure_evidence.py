@@ -67,8 +67,10 @@ def validate_dashboard_source_binding(root, expected, *, binding=None):
     assert tool_successor["schema"] == "dashboard-tool-pin-successor/v1"
     assert tool_successor["previous_validator_sha256"] == binding["current_validator_sha256"]
     pin_successor = synced_tool_pin_successor(python_floor_successor(tool_successor))
-    runtime_successor = uv_age_limit_successor(
-        streamlit_168_runtime_successor(renovate_runtime_pin_successor(pin_successor))
+    runtime_successor = uv_exempt_package_successor(
+        uv_age_limit_successor(
+            streamlit_168_runtime_successor(renovate_runtime_pin_successor(pin_successor))
+        )
     )
     assert (
         digest((root / "tests/test_dashboard_read_failure_evidence.py").read_bytes())
@@ -147,6 +149,20 @@ def uv_age_limit_successor(streamlit_successor):
         == successor["previous_validator_sha256"]
     )
     assert successor["admitted_uv_keys"] == ["exclude-newer", "exclude-newer-package"]
+    return successor
+
+
+def uv_exempt_package_successor(age_limit_successor):
+    """Issue 2088: only Workflows-pinned dev tools may appear in exclude-newer-package."""
+    folder = ROOT / "docs/evidence/issue-2088"
+    successor = json.loads((folder / "uv-exempt-package-successor.json").read_text())
+    assert successor["schema"] == "dashboard-uv-exempt-package-successor/v1"
+    assert successor["previous_validator_sha256"] == age_limit_successor["current_validator_sha256"]
+    assert (
+        digest((folder / "previous-validator.py.txt").read_bytes())
+        == successor["previous_validator_sha256"]
+    )
+    assert successor["managed_exempt_packages"] == sorted(UV_MANAGED_EXEMPT_PACKAGES)
     return successor
 
 
@@ -467,6 +483,21 @@ def test_dashboard_archived_reuse_refusal_and_black_receipt(archive):
 # version-only tool input. Longer names first so "pytest-cov" is not read as "pytest".
 SYNCED_DEV_TOOLS = ("black", "ruff", "coverage", "mypy", "pytest-cov", "pytest")
 SYNCED_DEV_TOOL_PATTERN = "(" + "|".join(re.escape(name) for name in SYNCED_DEV_TOOLS) + ")"
+# Must match scripts/sync_dev_dependencies.py UV_EXCLUDE_NEWER_EXEMPT package names.
+UV_MANAGED_EXEMPT_PACKAGES = frozenset(
+    {
+        "black",
+        "coverage",
+        "docformatter",
+        "hypothesis",
+        "isort",
+        "mypy",
+        "pytest",
+        "pytest-cov",
+        "pytest-xdist",
+        "ruff",
+    }
+)
 
 
 def normalized_dashboard_project(raw):
@@ -502,6 +533,8 @@ def without_uv_age_limit(project):
         limit = uv.pop("exclude-newer", None)
         exempt = uv.pop("exclude-newer-package", {})
         assert isinstance(limit, str) and re.fullmatch(r"[1-9][0-9]* days", limit), limit
+        unknown = set(exempt) - UV_MANAGED_EXEMPT_PACKAGES
+        assert not unknown, exempt
         assert all(value is False for value in exempt.values()), exempt
     return project
 
@@ -544,8 +577,10 @@ def validate_review_recovery_current_inputs(root, manifest):
         tool_successor["previous_validator_sha256"] == source_successor["current_validator_sha256"]
     )
     pin_successor = synced_tool_pin_successor(python_floor_successor(tool_successor))
-    runtime_successor = uv_age_limit_successor(
-        streamlit_168_runtime_successor(renovate_runtime_pin_successor(pin_successor))
+    runtime_successor = uv_exempt_package_successor(
+        uv_age_limit_successor(
+            streamlit_168_runtime_successor(renovate_runtime_pin_successor(pin_successor))
+        )
     )
     assert (
         digest((root / "tests/test_dashboard_read_failure_evidence.py").read_bytes())
@@ -679,6 +714,10 @@ UV_AGE_LIMIT = 'exclude-newer = "3 days"\nexclude-newer-package = { "ruff" = fal
         (UV_AGE_LIMIT.replace("3 days", "2026-01-01"), False),
         (UV_AGE_LIMIT.replace("false", '"2020-01-01"'), False),
         ('exclude-newer-package = { "ruff" = false }\n', False),
+        (
+            UV_AGE_LIMIT.replace("}", ', "numpy" = false }'),
+            False,
+        ),
         (UV_AGE_LIMIT + 'index-strategy = "unsafe-best-match"\n', False),
     ],
 )
@@ -786,3 +825,19 @@ def test_campaign_source_successor_rejects_digest_bound_loader_edit(tmp_path):
         validate_dashboard_source_binding(
             tmp_path, binding["historical_source_sha256"], binding=binding
         )
+
+
+def test_sync_uv_age_limit_detects_unmanaged_numpy_exemption(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from sync_dev_dependencies import sync_uv_age_limit
+
+    project = tmp_path / "pyproject.toml"
+    project.write_text((ROOT / "pyproject.toml").read_text())
+    raw = project.read_text()
+    project.write_text(
+        raw.replace('"hypothesis" = false }', '"hypothesis" = false, "numpy" = false }')
+    )
+    changes, errors = sync_uv_age_limit(project, apply=False)
+    assert not errors
+    assert changes
+    assert any("numpy" in change for change in changes)
