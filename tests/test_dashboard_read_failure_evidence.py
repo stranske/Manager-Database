@@ -672,6 +672,24 @@ def test_review_recovery_accepts_synced_dev_tool_pin_bumps(tmp_path, pytest_cov_
 UV_AGE_LIMIT = 'exclude-newer = "3 days"\nexclude-newer-package = { "ruff" = false }\n'
 
 
+def _copy_review_recovery_manifest_inputs(root: Path, manifest: dict) -> None:
+    for name in manifest["current_inputs"]:
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / name).read_bytes())
+
+
+def test_deliberate_break_omitting_uv_age_limit_strip_breaks_review_recovery(monkeypatch, tmp_path):
+    """#2086 deliberate break: [tool.uv] age limit must not count as pyproject drift."""
+    manifest = json.loads((EVIDENCE / "review-recovery-20261012/manifest.json").read_text())
+    _copy_review_recovery_manifest_inputs(tmp_path, manifest)
+    monkeypatch.setattr(
+        "tests.test_dashboard_read_failure_evidence.without_uv_age_limit", lambda project: project
+    )
+    with pytest.raises(AssertionError):
+        validate_review_recovery_current_inputs(tmp_path, manifest)
+
+
 @pytest.mark.parametrize(
     "settings,accepted",
     [

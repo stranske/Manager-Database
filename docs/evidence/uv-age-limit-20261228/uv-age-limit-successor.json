@@ -2,7 +2,7 @@
   "schema": "dashboard-uv-age-limit-successor/v1",
   "source_pull_request": 2084,
   "previous_validator_sha256": "c02b58ef03ed449ce5b1b6dff6edbafb43cf5e387ef826bd9777fd06d280f3ee",
-  "current_validator_sha256": "cf1bc182b25b7e3c92d40dba98fb152e366e7b027565d76bb7c5c00dbd7d7630",
+  "current_validator_sha256": "405c93dea6635f49b0bf179ce5be781720ace60864f61352096562de8a4e04d3",
   "admitted_uv_keys": [
     "exclude-newer",
     "exclude-newer-package"
