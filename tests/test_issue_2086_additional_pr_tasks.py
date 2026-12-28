@@ -45,3 +45,17 @@ def test_additional_pr_task_gate_test_reproduces_and_passes_after_fix():
             "not slow",
         ]
     )
+
+
+def test_additional_pr_task_deliberate_break_then_restore_uv_strip():
+    """Deliberate break must fail review recovery; restored strip passes the named uv gate."""
+    assert callable(getattr(dashboard_evidence_tests, ISSUE_2086_DELIBERATE_BREAK_UV_STRIP_TEST))
+    _run_issue_2086_acceptance_pytest(
+        [
+            "-q",
+            f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2086_DELIBERATE_BREAK_UV_STRIP_TEST}",
+            f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2086_NAMED_UV_AGE_LIMIT_TEST}",
+            "-m",
+            "not slow",
+        ]
+    )

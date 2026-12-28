@@ -113,3 +113,84 @@ def test_issue_2086_subprocess_restored_strip_passes_review_recovery_archive():
             "not slow",
         ]
     )
+
+
+def test_issue_2086_acceptance_issue_suite_command_exits_zero():
+    """Mirror acceptance: ``python -m pytest -q tests/`` with the repository's ``not slow`` marker."""
+    _run_issue_2086_acceptance_pytest(["-q", "tests/", "-m", "not slow"])
+
+
+def test_issue_2086_additional_pr_tasks_checklist_gate_bundle_exits_zero():
+    """Subprocess gate for every *Additional PR tasks* checklist item on issue #2086."""
+    _run_issue_2086_acceptance_pytest(
+        [
+            "-q",
+            "tests/test_issue_2086_gate.py",
+            "tests/test_issue_2086_additional_pr_tasks.py",
+            "-k",
+            "recorded_acceptance_callables_exist or "
+            "named_uv_age_limit_gate or "
+            "review_recovery_archive_bindings or "
+            "deliberate_break_uv_strip_gate or "
+            "subprocess_deliberate_break_fails_review_recovery or "
+            "subprocess_restored_strip_passes or "
+            "subprocess_deliberate_break_fails_review_recovery_archive or "
+            "subprocess_restored_strip_passes_named_uv_age_limit or "
+            "additional_pr_task_fix_uv_age_limit or "
+            "additional_pr_task_gate_test_reproduces",
+            "-m",
+            "not slow",
+        ]
+    )
+
+
+def test_issue_2086_subprocess_deliberate_break_fails_review_recovery_archive():
+    """Subprocess deliberate break: archive review recovery must fail without uv stripping."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            ISSUE_2086_REVIEW_RECOVERY_TARGET,
+            "-p",
+            "tests._issue_2086_uv_strip_pytest_plugin",
+            "-m",
+            "not slow",
+            "--tb",
+            "line",
+        ],
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    combined = result.stdout + result.stderr
+    assert (
+        result.returncode != 0
+    ), f"expected failure without uv age-limit strip:\n{combined[-4000:]}"
+    assert "test_dashboard_review_recovery_archive_and_six_current_inputs" in combined
+
+
+def test_issue_2086_subprocess_restored_strip_passes_named_uv_age_limit_test():
+    """After restoring uv stripping, the named sync-PR #2084 gate test passes."""
+    target = (
+        "tests/test_dashboard_read_failure_evidence.py::" f"{ISSUE_2086_NAMED_UV_AGE_LIMIT_TEST}"
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            target,
+            "-m",
+            "not slow",
+        ],
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    tail = (result.stdout + result.stderr)[-8000:]
+    assert result.returncode == 0, f"expected pass with uv age-limit strip:\n{tail}"
