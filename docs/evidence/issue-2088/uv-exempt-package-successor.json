@@ -2,7 +2,7 @@
   "schema": "dashboard-uv-exempt-package-successor/v1",
   "source_issue": 2088,
   "previous_validator_sha256": "cf1bc182b25b7e3c92d40dba98fb152e366e7b027565d76bb7c5c00dbd7d7630",
-  "current_validator_sha256": "84de7ba6188f0801ab5885fb3524b0457473b04ada30b1c16b20da98e3b54096",
+  "current_validator_sha256": "da18cf09da5eec2ce5b6608c9ee785ea5792e28a510208c277df0a2534388463",
   "managed_exempt_packages": [
     "black",
     "coverage",
@@ -20,6 +20,10 @@
   "unmanaged_numpy_false_on_origin_main": {
     "archive_validator_detects": false,
     "sync_uv_age_limit_detects": false
+  },
+  "unmanaged_numpy_false_after_fix": {
+    "archive_validator_detects": true,
+    "sync_uv_age_limit_detects": true
   },
   "note": "Reject unmanaged exclude-newer-package entries (for example numpy=false) so lock refresh cannot bypass the release-age window."
 }

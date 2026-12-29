@@ -171,6 +171,11 @@ def uv_exempt_package_successor(age_limit_successor):
         "archive_validator_detects": False,
         "sync_uv_age_limit_detects": False,
     }
+    after_fix = successor["unmanaged_numpy_false_after_fix"]
+    assert after_fix == {
+        "archive_validator_detects": True,
+        "sync_uv_age_limit_detects": True,
+    }
     assert successor["origin_main_ref"] == "8843c758e6d7a7bbe87b7a06d8b48947b13dc154"
     return successor
 
@@ -930,6 +935,32 @@ def test_issue_2088_records_separate_origin_main_numpy_detection():
     sync_detects = _origin_main_sync_uv_age_limit_would_change(
         uv["exclude-newer"], uv["exclude-newer-package"], UV_EXCLUDE_NEWER_EXEMPT
     )
+    assert recorded["archive_validator_detects"] is validator_detects
+    assert recorded["sync_uv_age_limit_detects"] is sync_detects
+
+
+def test_issue_2088_records_separate_post_fix_numpy_detection(tmp_path):
+    """Successor metadata records archive-validator vs sync detection after #2088 separately."""
+    folder = ROOT / "docs/evidence/issue-2088"
+    successor = json.loads((folder / "uv-exempt-package-successor.json").read_text())
+    recorded = successor["unmanaged_numpy_false_after_fix"]
+    project = copy.deepcopy(_dashboard_project_with_numpy_exempt())
+    validator_detects = False
+    try:
+        without_uv_age_limit(project)
+    except AssertionError:
+        validator_detects = True
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from sync_dev_dependencies import sync_uv_age_limit
+
+    pyproject = tmp_path / "pyproject.toml"
+    base = (ROOT / "pyproject.toml").read_text()
+    pyproject.write_text(
+        base.replace('"hypothesis" = false }', '"hypothesis" = false, "numpy" = false }')
+    )
+    changes, errors = sync_uv_age_limit(pyproject, apply=False)
+    assert not errors
+    sync_detects = bool(changes) and any("numpy" in change for change in changes)
     assert recorded["archive_validator_detects"] is validator_detects
     assert recorded["sync_uv_age_limit_detects"] is sync_detects
 
