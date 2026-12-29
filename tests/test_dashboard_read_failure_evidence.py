@@ -932,3 +932,16 @@ def test_issue_2088_records_separate_origin_main_numpy_detection():
     )
     assert recorded["archive_validator_detects"] is validator_detects
     assert recorded["sync_uv_age_limit_detects"] is sync_detects
+
+
+def test_issue_2088_deliberate_break_regression_red_before_green_after():
+    """Deliberate-break contract for test_issue_2088_archive_validator_rejects_unmanaged_numpy_false.
+
+    Substituting the archived pre-fix ``without_uv_age_limit`` makes that regression test fail
+    (DID NOT RAISE). The fixed validator rejects unmanaged ``numpy=false`` here.
+    """
+    project = copy.deepcopy(_dashboard_project_with_numpy_exempt())
+    archived = _load_archived_validator_module()
+    archived.without_uv_age_limit(copy.deepcopy(project))
+    with pytest.raises(AssertionError):
+        without_uv_age_limit(copy.deepcopy(project))
