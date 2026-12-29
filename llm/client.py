@@ -231,7 +231,7 @@ def _is_reasoning_model(model: str) -> bool:
 
 # The Claude 5 family always thinks: it rejects a custom ``temperature`` with a 400, and
 # thinking tokens count against ``max_tokens``. langchain-anthropic falls back to 4096 for models
-# its bundled profiles do not know (e.g. claude-sonnet-5-5), which can truncate the answer, so the
+# its bundled profiles do not know (e.g. claude-sonnet-5-6), which can truncate the answer, so the
 # ceiling is explicit. 16000 keeps non-streaming calls well under the SDK's timeout heuristics.
 ANTHROPIC_THINKING_MAX_TOKENS = 16000
 

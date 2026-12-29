@@ -29,6 +29,7 @@ from tools.llm_provider import build_langsmith_metadata
 # Models that reject a forced ``tool_choice`` (type ``tool``/``any``) with a 400.
 _FORCED_TOOL_REJECTING_PREFIXES = (
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "claude-opus-5-5",
     "claude-fable-5-1",
     "claude-mythos-5-1",

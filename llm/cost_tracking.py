@@ -21,6 +21,7 @@ _MODEL_PRICING_PER_1K_TOKENS: dict[str, tuple[float, float]] = {
     "gpt-5.4-mini": (0.00075, 0.0045),
     "claude-sonnet-4-20250514": (0.003, 0.015),
     "claude-sonnet-5-5": (0.002, 0.010),
+    "claude-sonnet-5-6": (0.002, 0.010),
 }
 
 # Cached prompt tokens per 1k (billed below full input rate when the provider reports cache hits).
@@ -29,6 +30,7 @@ _MODEL_CACHED_INPUT_PER_1K_TOKENS: dict[str, float] = {
     "gpt-5.4-mini": 0.000075,
     "claude-sonnet-4-20250514": 0.0003,
     "claude-sonnet-5-5": 0.0002,
+    "claude-sonnet-5-6": 0.0002,
 }
 
 # Pre-1939 ``log_llm_usage`` ignored provider token counts and always stored zero bytes.
