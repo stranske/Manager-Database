@@ -117,11 +117,9 @@ def _toml_value(value: object) -> str:
     return json.dumps(str(value))
 
 
-def _render_exclude_newer_package(existing: dict[str, object]) -> str:
-    merged: dict[str, object] = dict(existing)
-    for name in UV_EXCLUDE_NEWER_EXEMPT:
-        merged[name] = False
-    # Keys are quoted so any package name is a valid TOML key.
+def _render_exclude_newer_package(existing: dict[str, object] | None = None) -> str:
+    # Only Workflows-pinned dev tools may be exempt; unknown keys are not preserved.
+    merged = dict.fromkeys(UV_EXCLUDE_NEWER_EXEMPT, False)
     entries = ", ".join(f"{json.dumps(k)} = {_toml_value(v)}" for k, v in merged.items())
     return f"exclude-newer-package = {{ {entries} }}"
 
@@ -141,8 +139,8 @@ def sync_uv_age_limit(pyproject_path: Path, apply: bool = False) -> tuple[list[s
     """Ensure ``[tool.uv]`` carries the fleet lock-refresh age limit.
 
     Writes ``exclude-newer = UV_EXCLUDE_NEWER`` and an ``exclude-newer-package`` inline
-    table exempting every Workflows-pinned dev tool. Consumer-owned exemptions in that
-    table are preserved. Returns (changes, errors).
+    table exempting every Workflows-pinned dev tool. Unknown package names in that table
+    are removed. Returns (changes, errors).
     """
     if not pyproject_path.exists():
         return [], []
@@ -158,7 +156,8 @@ def sync_uv_age_limit(pyproject_path: Path, apply: bool = False) -> tuple[list[s
     if not isinstance(current_exempt, dict):
         return [], [f"{pyproject_path}: [tool.uv] exclude-newer-package is not a table"]
     missing = [name for name in UV_EXCLUDE_NEWER_EXEMPT if current_exempt.get(name) is not False]
-    if current_limit == UV_EXCLUDE_NEWER and not missing:
+    extra = [name for name in current_exempt if name not in UV_EXCLUDE_NEWER_EXEMPT]
+    if current_limit == UV_EXCLUDE_NEWER and not missing and not extra:
         return [], []
 
     limit_line = f"exclude-newer = {json.dumps(UV_EXCLUDE_NEWER)}"
@@ -211,6 +210,8 @@ def sync_uv_age_limit(pyproject_path: Path, apply: bool = False) -> tuple[list[s
     changes = [f"[tool.uv] exclude-newer: {current_limit or '(unset)'} -> {UV_EXCLUDE_NEWER}"]
     if missing:
         changes.append("[tool.uv] exclude-newer-package: exempt " + ", ".join(missing))
+    if extra:
+        changes.append("[tool.uv] exclude-newer-package: drop " + ", ".join(extra))
     return changes, []
 
 

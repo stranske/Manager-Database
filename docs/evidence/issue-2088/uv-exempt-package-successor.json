@@ -1,0 +1,29 @@
+{
+  "schema": "dashboard-uv-exempt-package-successor/v1",
+  "source_issue": 2088,
+  "previous_validator_sha256": "cf1bc182b25b7e3c92d40dba98fb152e366e7b027565d76bb7c5c00dbd7d7630",
+  "current_validator_sha256": "8d046260861134e8a054ee954114f7df872fbcf936f59a5cd42631c846ecde9c",
+  "managed_exempt_packages": [
+    "black",
+    "coverage",
+    "docformatter",
+    "hypothesis",
+    "isort",
+    "mypy",
+    "pytest",
+    "pytest-cov",
+    "pytest-xdist",
+    "ruff"
+  ],
+  "origin_main_ref": "8843c758e6d7a7bbe87b7a06d8b48947b13dc154",
+  "origin_main_sync_script_sha256": "395f73f89b8bb3d41fe6d10827c622e7a9d5b6c7db26778c7ece726915657a15",
+  "unmanaged_numpy_false_on_origin_main": {
+    "archive_validator_detects": false,
+    "sync_uv_age_limit_detects": false
+  },
+  "unmanaged_numpy_false_after_fix": {
+    "archive_validator_detects": true,
+    "sync_uv_age_limit_detects": true
+  },
+  "note": "Reject unmanaged exclude-newer-package entries (for example numpy=false) so lock refresh cannot bypass the release-age window."
+}
