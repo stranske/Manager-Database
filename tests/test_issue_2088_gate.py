@@ -37,6 +37,12 @@ ISSUE_2088_POST_FIX_DETECTION = {
     "sync_uv_age_limit_detects": True,
 }
 
+# One entry per *Additional PR tasks* checkbox in the #2088 PR body.
+ISSUE_2088_ADDITIONAL_PR_TASK_TEST_IDS = (
+    "test_additional_pr_task_record_separate_archive_validator_and_sync_detection_on_main",
+    "test_additional_pr_task_regression_fails_before_fix_and_passes_after",
+)
+
 
 def _run_issue_2088_pytest(
     args: list[str], *, expect_nonzero: bool = False
@@ -103,6 +109,10 @@ def test_issue_2088_acceptance_issue_suite_command_exits_zero():
 
 def test_issue_2088_acceptance_literal_additional_pr_tasks_pytest_command_exits_zero():
     """Mirror *Additional PR tasks* checklist: record separate detection on main and deliberate-break regression."""
+    import tests.test_issue_2088_additional_pr_tasks as additional_pr_tasks
+
+    for test_id in ISSUE_2088_ADDITIONAL_PR_TASK_TEST_IDS:
+        assert callable(getattr(additional_pr_tasks, test_id))
     _run_issue_2088_pytest(
         [
             "-q",
