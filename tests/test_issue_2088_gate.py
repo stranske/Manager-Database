@@ -86,6 +86,18 @@ def test_issue_2088_subprocess_regression_passes_at_fixed_head():
     )
 
 
+def test_issue_2088_acceptance_issue_suite_command_exits_zero():
+    """Mirror acceptance: ``python -m pytest -q tests/test_dashboard_read_failure_evidence.py -k issue_2088``."""
+    _run_issue_2088_pytest(
+        [
+            "-q",
+            "tests/test_dashboard_read_failure_evidence.py",
+            "-k",
+            "issue_2088",
+        ]
+    )
+
+
 def test_issue_2088_subprocess_archived_validator_fails_regression_test():
     """Pre-#2088 archive validator must fail the regression test (red before green after)."""
     target = f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2088_REGRESSION_TEST}"
@@ -125,6 +137,7 @@ def test_issue_2088_additional_pr_tasks_gate_bundle_exits_zero():
             "recorded_detection_callables_exist or "
             "successor_metadata_records_separate_detection or "
             "subprocess_regression_passes_at_fixed_head or "
+            "acceptance_issue_suite_command_exits_zero or "
             "subprocess_archived_validator_fails_regression_test or "
             "additional_pr_task_record_separate_archive_validator_and_sync_detection_on_main or "
             "additional_pr_task_regression_fails_before_fix_and_passes_after",
