@@ -28,6 +28,15 @@ ISSUE_2088_DELIBERATE_BREAK_INPROCESS_TEST = (
 
 ISSUE_2088_SUCCESSOR_JSON = REPO_ROOT / "docs/evidence/issue-2088/uv-exempt-package-successor.json"
 
+ISSUE_2088_ORIGIN_MAIN_DETECTION = {
+    "archive_validator_detects": False,
+    "sync_uv_age_limit_detects": False,
+}
+ISSUE_2088_POST_FIX_DETECTION = {
+    "archive_validator_detects": True,
+    "sync_uv_age_limit_detects": True,
+}
+
 
 def _run_issue_2088_pytest(
     args: list[str], *, expect_nonzero: bool = False
@@ -64,14 +73,8 @@ def test_issue_2088_successor_metadata_records_separate_detection():
     successor = json.loads(ISSUE_2088_SUCCESSOR_JSON.read_text(encoding="utf-8"))
     on_main = successor["unmanaged_numpy_false_on_origin_main"]
     after_fix = successor["unmanaged_numpy_false_after_fix"]
-    assert on_main == {
-        "archive_validator_detects": False,
-        "sync_uv_age_limit_detects": False,
-    }
-    assert after_fix == {
-        "archive_validator_detects": True,
-        "sync_uv_age_limit_detects": True,
-    }
+    assert on_main == ISSUE_2088_ORIGIN_MAIN_DETECTION
+    assert after_fix == ISSUE_2088_POST_FIX_DETECTION
     assert set(on_main) == {"archive_validator_detects", "sync_uv_age_limit_detects"}
     assert set(after_fix) == {"archive_validator_detects", "sync_uv_age_limit_detects"}
 
