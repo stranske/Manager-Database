@@ -31,6 +31,17 @@ ISSUE_2086_REVIEW_RECOVERY_TARGET = (
     "test_dashboard_review_recovery_archive_and_six_current_inputs"
 )
 
+# Subprocess full-suite gates must not re-collect themselves (infinite recursion).
+_ISSUE_2086_FULL_SUITE_SUBPROCESS_K = (
+    "not issue_2086_acceptance_issue_suite_command_exits_zero and "
+    "not issue_2086_additional_pr_tasks_checklist_gate_bundle_exits_zero"
+)
+
+
+def _acceptance_issue_suite_subprocess_argv() -> list[str]:
+    """Arguments matching Gate ``pytest_markers: not nightly`` without recursive meta-tests."""
+    return ["-q", "tests/", "-m", "not nightly", "-k", _ISSUE_2086_FULL_SUITE_SUBPROCESS_K]
+
 
 def _run_issue_2086_acceptance_pytest(extra_args: list[str]) -> None:
     cmd = [sys.executable, "-m", "pytest", *extra_args]
@@ -117,7 +128,7 @@ def test_issue_2086_subprocess_restored_strip_passes_review_recovery_archive():
 
 def test_issue_2086_acceptance_issue_suite_command_exits_zero():
     """Mirror acceptance: ``python3 -m pytest -q tests/`` under the Gate ``not nightly`` selector."""
-    _run_issue_2086_acceptance_pytest(["-q", "tests/", "-m", "not nightly"])
+    _run_issue_2086_acceptance_pytest(_acceptance_issue_suite_subprocess_argv())
 
 
 def test_issue_2086_acceptance_named_gate_criterion_exits_zero():
