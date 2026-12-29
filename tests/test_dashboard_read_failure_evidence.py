@@ -693,6 +693,7 @@ def test_deliberate_break_omitting_uv_age_limit_strip_breaks_review_recovery(mon
 @pytest.mark.parametrize(
     "settings,accepted",
     [
+        (None, True),
         (UV_AGE_LIMIT, True),
         (UV_AGE_LIMIT.replace("3 days", "2026-01-01"), False),
         (UV_AGE_LIMIT.replace("false", '"2020-01-01"'), False),
@@ -700,22 +701,27 @@ def test_deliberate_break_omitting_uv_age_limit_strip_breaks_review_recovery(mon
         (UV_AGE_LIMIT + 'index-strategy = "unsafe-best-match"\n', False),
     ],
 )
-def test_review_recovery_admits_only_the_uv_age_limit(settings, accepted):
-    raw = (ROOT / "pyproject.toml").read_bytes()
-    expected = normalized_dashboard_project(raw)
-    uv = tomllib.loads(raw.decode())["tool"]["uv"]
-    text = raw.decode()
-    if "exclude-newer" in uv:
-        lines = text.splitlines(keepends=True)
-        text = "".join(line for line in lines if not line.startswith("exclude-newer"))
-        text = text.replace("[tool.uv]\n", "[tool.uv]\n" + settings)
-    else:
-        text += "\n[tool.uv]\n" + settings
+def test_review_recovery_admits_only_the_uv_age_limit(tmp_path, settings, accepted):
+    """Review recovery admits only sync PR #2084 [tool.uv] age-limit drift on archived inputs."""
+    manifest = json.loads((EVIDENCE / "review-recovery-20261012/manifest.json").read_text())
+    _copy_review_recovery_manifest_inputs(tmp_path, manifest)
+    if settings is not None:
+        project = tmp_path / "pyproject.toml"
+        raw = project.read_bytes()
+        uv = tomllib.loads(raw.decode())["tool"]["uv"]
+        text = raw.decode()
+        if "exclude-newer" in uv:
+            lines = text.splitlines(keepends=True)
+            text = "".join(line for line in lines if not line.startswith("exclude-newer"))
+            text = text.replace("[tool.uv]\n", "[tool.uv]\n" + settings)
+        else:
+            text += "\n[tool.uv]\n" + settings
+        project.write_text(text)
     if accepted:
-        assert normalized_dashboard_project(text.encode()) == expected
+        validate_review_recovery_current_inputs(tmp_path, manifest)
         return
     with pytest.raises(AssertionError):
-        assert normalized_dashboard_project(text.encode()) == expected
+        validate_review_recovery_current_inputs(tmp_path, manifest)
 
 
 @pytest.mark.parametrize("changed", [SOURCE, "tests/test_dashboard_read_failure_evidence.py"])
