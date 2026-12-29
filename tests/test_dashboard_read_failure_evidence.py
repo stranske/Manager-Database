@@ -166,6 +166,12 @@ def uv_exempt_package_successor(age_limit_successor):
         == successor["previous_validator_sha256"]
     )
     assert successor["managed_exempt_packages"] == sorted(UV_MANAGED_EXEMPT_PACKAGES)
+    detection = successor["unmanaged_numpy_false_on_origin_main"]
+    assert detection == {
+        "archive_validator_detects": False,
+        "sync_uv_age_limit_detects": False,
+    }
+    assert successor["origin_main_ref"] == "8843c758e6d7a7bbe87b7a06d8b48947b13dc154"
     return successor
 
 
@@ -561,6 +567,16 @@ def _load_archived_validator_module():
     return module
 
 
+def _origin_main_sync_uv_age_limit_would_change(
+    current_limit: str | None,
+    current_exempt: dict[str, object],
+    managed_exempt: tuple[str, ...],
+) -> bool:
+    """Early-return logic from origin/main scripts/sync_dev_dependencies.py before #2088."""
+    missing = [name for name in managed_exempt if current_exempt.get(name) is not False]
+    return not (current_limit == "3 days" and not missing)
+
+
 def validate_review_recovery_current_inputs(root, manifest):
     successor = ROOT / "docs/evidence/issue-1773-dev-tool-archive-bindings"
     binding = json.loads((successor / "current-bindings.json").read_text())
@@ -878,24 +894,41 @@ def test_issue_2088_archive_validator_rejects_unmanaged_numpy_false():
         without_uv_age_limit(project)
 
 
-def test_issue_2088_on_main_sync_left_numpy_exemption_undetected(tmp_path):
+def test_issue_2088_on_main_sync_left_numpy_exemption_undetected():
     """On origin/main, sync_uv_age_limit no-oped when only unmanaged numpy=false was extra."""
     sys.path.insert(0, str(ROOT / "scripts"))
-    from sync_dev_dependencies import UV_EXCLUDE_NEWER, UV_EXCLUDE_NEWER_EXEMPT, sync_uv_age_limit
+    from sync_dev_dependencies import UV_EXCLUDE_NEWER_EXEMPT
 
-    project = tmp_path / "pyproject.toml"
-    project.write_text((ROOT / "pyproject.toml").read_text())
-    raw = project.read_text()
-    project.write_text(
-        raw.replace('"hypothesis" = false }', '"hypothesis" = false, "numpy" = false }')
-    )
-    uv = tomllib.loads(project.read_text())["tool"]["uv"]
-    current_exempt = uv["exclude-newer-package"]
+    uv = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]
+    current_exempt = dict(uv["exclude-newer-package"])
+    current_exempt["numpy"] = False
     missing = [name for name in UV_EXCLUDE_NEWER_EXEMPT if current_exempt.get(name) is not False]
-    assert uv["exclude-newer"] == UV_EXCLUDE_NEWER
     assert not missing
     assert "numpy" in current_exempt
-    changes, errors = sync_uv_age_limit(project, apply=False)
-    assert not errors
-    assert changes
-    assert any("numpy" in change for change in changes)
+    assert not _origin_main_sync_uv_age_limit_would_change(
+        uv["exclude-newer"], current_exempt, UV_EXCLUDE_NEWER_EXEMPT
+    )
+
+
+def test_issue_2088_records_separate_origin_main_numpy_detection():
+    """Successor metadata records archive-validator vs sync detection on origin/main separately."""
+    folder = ROOT / "docs/evidence/issue-2088"
+    successor = json.loads((folder / "uv-exempt-package-successor.json").read_text())
+    recorded = successor["unmanaged_numpy_false_on_origin_main"]
+    project = copy.deepcopy(_dashboard_project_with_numpy_exempt())
+    archived = _load_archived_validator_module()
+    validator_detects = False
+    try:
+        archived.without_uv_age_limit(project)
+    except AssertionError:
+        validator_detects = True
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from sync_dev_dependencies import UV_EXCLUDE_NEWER_EXEMPT
+
+    project = _dashboard_project_with_numpy_exempt()
+    uv = project["tool"]["uv"]
+    sync_detects = _origin_main_sync_uv_age_limit_would_change(
+        uv["exclude-newer"], uv["exclude-newer-package"], UV_EXCLUDE_NEWER_EXEMPT
+    )
+    assert recorded["archive_validator_detects"] is validator_detects
+    assert recorded["sync_uv_age_limit_detects"] is sync_detects
