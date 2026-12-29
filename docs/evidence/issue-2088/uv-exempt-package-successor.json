@@ -2,7 +2,7 @@
   "schema": "dashboard-uv-exempt-package-successor/v1",
   "source_issue": 2088,
   "previous_validator_sha256": "cf1bc182b25b7e3c92d40dba98fb152e366e7b027565d76bb7c5c00dbd7d7630",
-  "current_validator_sha256": "da18cf09da5eec2ce5b6608c9ee785ea5792e28a510208c277df0a2534388463",
+  "current_validator_sha256": "8d046260861134e8a054ee954114f7df872fbcf936f59a5cd42631c846ecde9c",
   "managed_exempt_packages": [
     "black",
     "coverage",

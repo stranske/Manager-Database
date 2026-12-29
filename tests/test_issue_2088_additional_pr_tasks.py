@@ -15,6 +15,7 @@ from tests.test_issue_2088_gate import (
     ISSUE_2088_REGRESSION_TEST,
     ISSUE_2088_SUCCESSOR_JSON,
     _run_issue_2088_pytest,
+    assert_issue_2088_archived_validator_subprocess_fails_regression,
 )
 
 
@@ -66,15 +67,4 @@ def test_additional_pr_task_regression_fails_before_fix_and_passes_after():
             f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2088_REGRESSION_TEST}",
         ]
     )
-    archived = _run_issue_2088_pytest(
-        [
-            "-q",
-            f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2088_REGRESSION_TEST}",
-            "-p",
-            "tests._issue_2088_archived_validator_pytest_plugin",
-        ],
-        expect_nonzero=True,
-    )
-    combined = archived.stdout + archived.stderr
-    assert ISSUE_2088_REGRESSION_TEST in combined
-    assert "DID NOT RAISE" in combined or "AssertionError" in combined
+    assert_issue_2088_archived_validator_subprocess_fails_regression()

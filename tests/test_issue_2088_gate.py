@@ -44,9 +44,7 @@ ISSUE_2088_ADDITIONAL_PR_TASK_TEST_IDS = (
 )
 
 
-def _run_issue_2088_pytest(
-    args: list[str], *, expect_nonzero: bool = False
-) -> subprocess.CompletedProcess[str]:
+def _run_issue_2088_pytest(args: list[str]) -> subprocess.CompletedProcess[str]:
     cmd = [sys.executable, "-m", "pytest", *args, "-m", "not slow", "--tb", "line"]
     result = subprocess.run(
         cmd,
@@ -56,11 +54,40 @@ def _run_issue_2088_pytest(
         text=True,
     )
     combined = result.stdout + result.stderr
-    if expect_nonzero:
-        assert result.returncode != 0, f"expected failing pytest:\n{combined[-4000:]}"
-    else:
-        assert result.returncode == 0, f"expected passing pytest:\n{combined[-4000:]}"
+    assert result.returncode == 0, f"expected passing pytest:\n{combined[-4000:]}"
     return result
+
+
+def assert_issue_2088_archived_validator_subprocess_fails_regression() -> None:
+    """Archived validator plugin must fail the regression test with a deliberate-break shape."""
+    target = f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2088_REGRESSION_TEST}"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            target,
+            "-p",
+            "tests._issue_2088_archived_validator_pytest_plugin",
+            "-m",
+            "not slow",
+            "--tb",
+            "line",
+        ],
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode == 1, f"expected pytest exit code 1:\n{combined[-4000:]}"
+    assert ISSUE_2088_REGRESSION_TEST in combined
+    assert "DID NOT RAISE" in combined
+    assert "1 failed" in combined
+    lowered = combined.lower()
+    assert "error during collection" not in lowered
+    assert "errors during collection" not in lowered
+    assert "no tests ran" not in lowered
 
 
 def test_issue_2088_recorded_detection_callables_exist():
@@ -123,30 +150,7 @@ def test_issue_2088_acceptance_literal_additional_pr_tasks_pytest_command_exits_
 
 def test_issue_2088_subprocess_archived_validator_fails_regression_test():
     """Pre-#2088 archive validator must fail the regression test (red before green after)."""
-    target = f"tests/test_dashboard_read_failure_evidence.py::{ISSUE_2088_REGRESSION_TEST}"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            target,
-            "-p",
-            "tests._issue_2088_archived_validator_pytest_plugin",
-            "-m",
-            "not slow",
-            "--tb",
-            "line",
-        ],
-        cwd=REPO_ROOT,
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
-    )
-    combined = result.stdout + result.stderr
-    assert result.returncode != 0, f"expected failure under archived validator:\n{combined[-4000:]}"
-    assert ISSUE_2088_REGRESSION_TEST in combined
-    assert "DID NOT RAISE" in combined or "AssertionError" in combined
+    assert_issue_2088_archived_validator_subprocess_fails_regression()
 
 
 def test_issue_2088_additional_pr_tasks_gate_bundle_exits_zero():

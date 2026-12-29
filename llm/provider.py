@@ -16,7 +16,7 @@ _REQUIRED_CREDENTIAL_KEYS: dict[str, tuple[str, ...]] = {
 
 _DEFAULT_MODEL_NAMES: dict[str, str] = {
     "openai": "gpt-5.4-mini",
-    "anthropic": "claude-sonnet-5-5",
+    "anthropic": "claude-sonnet-5-6",
     "azure_openai": "gpt-5.4-mini",
 }
 

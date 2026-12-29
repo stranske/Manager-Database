@@ -512,6 +512,7 @@ UV_MANAGED_EXEMPT_PACKAGES = frozenset(
         "ruff",
     }
 )
+UV_MANAGED_EXCLUDE_NEWER = "3 days"
 
 
 def normalized_dashboard_project(raw):
@@ -546,7 +547,7 @@ def without_uv_age_limit(project):
     if "exclude-newer" in uv or "exclude-newer-package" in uv:
         limit = uv.pop("exclude-newer", None)
         exempt = uv.pop("exclude-newer-package", {})
-        assert isinstance(limit, str) and re.fullmatch(r"[1-9][0-9]* days", limit), limit
+        assert limit == UV_MANAGED_EXCLUDE_NEWER, limit
         unknown = set(exempt) - UV_MANAGED_EXEMPT_PACKAGES
         assert not unknown, exempt
         assert all(value is False for value in exempt.values()), exempt
@@ -755,6 +756,8 @@ UV_AGE_LIMIT = 'exclude-newer = "3 days"\nexclude-newer-package = { "ruff" = fal
     [
         (UV_AGE_LIMIT, True),
         (UV_AGE_LIMIT.replace("3 days", "2026-01-01"), False),
+        (UV_AGE_LIMIT.replace("3 days", "1 days"), False),
+        (UV_AGE_LIMIT.replace("3 days", "365 days"), False),
         (UV_AGE_LIMIT.replace("false", '"2020-01-01"'), False),
         ('exclude-newer-package = { "ruff" = false }\n', False),
         (
@@ -884,6 +887,17 @@ def test_sync_uv_age_limit_detects_unmanaged_numpy_exemption(tmp_path):
     assert not errors
     assert changes
     assert any("numpy" in change for change in changes)
+
+    changes, errors = sync_uv_age_limit(project, apply=True)
+    assert not errors
+    assert changes
+    uv = tomllib.loads(project.read_text(encoding="utf-8"))["tool"]["uv"]
+    assert "numpy" not in uv["exclude-newer-package"]
+    assert uv["exclude-newer-package"] == dict.fromkeys(UV_MANAGED_EXEMPT_PACKAGES, False)
+    assert uv["exclude-newer"] == UV_MANAGED_EXCLUDE_NEWER
+    changes, errors = sync_uv_age_limit(project, apply=False)
+    assert changes == []
+    assert errors == []
 
 
 def test_issue_2088_on_main_archive_validator_did_not_reject_numpy_false():

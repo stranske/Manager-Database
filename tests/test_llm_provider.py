@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import builtins
 import sys
 import types
 
@@ -36,7 +35,7 @@ def test_create_llm_anthropic_with_valid_credentials(monkeypatch):
     )
 
     assert isinstance(client, _Recorder)
-    assert client.kwargs["model_name"] == "claude-sonnet-5-5"
+    assert client.kwargs["model_name"] == "claude-sonnet-5-6"
     assert client.kwargs["api_key"].get_secret_value() == "anthropic-test"
 
 
@@ -88,19 +87,13 @@ def test_create_llm_missing_credentials_raises_value_error():
 
 
 def test_create_llm_missing_credentials_fails_before_import(monkeypatch):
-    imports: list[str] = []
-    real_import = builtins.__import__
+    def _fail_import(name, globals=None, locals=None, fromlist=(), level=0):
+        raise AssertionError(f"unexpected import: {name}")
 
-    def tracking_import(name, globals=None, locals=None, fromlist=(), level=0):
-        imports.append(name)
-        return real_import(name, globals, locals, fromlist, level)
-
-    monkeypatch.setattr(builtins, "__import__", tracking_import)
+    monkeypatch.setattr("builtins.__import__", _fail_import)
 
     with pytest.raises(ValueError, match="Missing credentials"):
         create_llm(LLMProviderConfig(provider_name="openai", credentials={}))
-
-    assert not any(name == "langchain_openai" or name.startswith("langchain_") for name in imports)
 
 
 def test_create_llm_azure_openai_requires_all_credentials():
