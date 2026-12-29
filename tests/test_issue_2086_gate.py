@@ -134,6 +134,19 @@ def test_issue_2086_acceptance_named_gate_criterion_exits_zero():
     )
 
 
+def _run_pytest_expect_failure(argv: list[str]) -> str:
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", *argv],
+        cwd=REPO_ROOT,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+    )
+    combined = result.stdout + result.stderr
+    assert result.returncode != 0, f"expected pytest failure:\n{combined[-4000:]}"
+    return combined
+
+
 def test_issue_2086_acceptance_deliberate_break_revert_criterion_exits_zero():
     """Acceptance: deliberate-break subprocess fails review recovery; restored strip passes named gate."""
     _run_issue_2086_acceptance_pytest(
@@ -147,11 +160,8 @@ def test_issue_2086_acceptance_deliberate_break_revert_criterion_exits_zero():
     target = (
         "tests/test_dashboard_read_failure_evidence.py::" f"{ISSUE_2086_NAMED_UV_AGE_LIMIT_TEST}"
     )
-    result = subprocess.run(
+    archive_out = _run_pytest_expect_failure(
         [
-            sys.executable,
-            "-m",
-            "pytest",
             "-q",
             ISSUE_2086_REVIEW_RECOVERY_TARGET,
             "-p",
@@ -160,16 +170,22 @@ def test_issue_2086_acceptance_deliberate_break_revert_criterion_exits_zero():
             "not nightly",
             "--tb",
             "line",
-        ],
-        cwd=REPO_ROOT,
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
+        ]
     )
-    combined = result.stdout + result.stderr
-    assert (
-        result.returncode != 0
-    ), f"expected failure without uv age-limit strip:\n{combined[-4000:]}"
+    assert "test_dashboard_review_recovery_archive_and_six_current_inputs" in archive_out
+    named_out = _run_pytest_expect_failure(
+        [
+            "-q",
+            target,
+            "-p",
+            "tests._issue_2086_uv_strip_pytest_plugin",
+            "-m",
+            "not nightly",
+            "--tb",
+            "line",
+        ]
+    )
+    assert ISSUE_2086_NAMED_UV_AGE_LIMIT_TEST in named_out
     _run_issue_2086_acceptance_pytest(["-q", target, "-m", "not nightly"])
 
 
