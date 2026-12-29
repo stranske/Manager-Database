@@ -626,7 +626,9 @@ types-pyyaml==6.0.12.20261223
 typing-extensions==4.16.0
     # via
     #   alembic
+    #   altair
     #   anthropic
+    #   anyio
     #   beautifulsoup4
     #   fastapi
     #   langchain-core
