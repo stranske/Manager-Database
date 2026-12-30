@@ -4,8 +4,6 @@ on:
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
-  push:
-    branches: [fix/nightly-api-startup]  # TEMPORARY: removed before merge
 
 jobs:
   nightly:
@@ -27,6 +25,6 @@ jobs:
           docker compose ps -a
           docker compose logs --no-color --tail=200
       - name: Run nightly tests
-        run: pytest -m nightly -q --ignore=tests/test_parser_snapshot_regression.py
+        run: pytest -m nightly --ignore=tests/test_parser_snapshot_regression.py
       - name: Run parser snapshot regression tests
-        run: pytest -m nightly tests/test_parser_snapshot_regression.py -q
+        run: pytest -m nightly tests/test_parser_snapshot_regression.py
