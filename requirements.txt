@@ -3,6 +3,12 @@
 #   python -m pip install -e ".[dev]"
 # Keep requirements.lock as the generated dependency snapshot guarded by tests.
 pytest
+# The api and ui images install this file, so every non-git runtime dependency
+# in pyproject.toml must be listed here too (tests/test_dependency_version_alignment.py).
+alembic
+sqlglot>=28.10.1,<29
+feedparser
+jsonschema>=4.26.0,<4.27.0
 edgartools>=5.62,<5.63
 httpx
 prefect

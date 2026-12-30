@@ -138,3 +138,26 @@ python -m pip install -r tools/requirements-llm.txt
     ]
 
     assert matches == [1]
+
+
+def test_container_requirements_list_every_runtime_dependency() -> None:
+    """api/ and ui/ Dockerfiles install requirements.txt, not pyproject.toml.
+
+    A dependency added only to pyproject.toml passes CI and then crashes the
+    container at import time. Direct git references are excluded: the slim base
+    image has no git.
+    """
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    listed = {
+        _split_spec(line.split("#", 1)[0])
+        for line in (root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.split("#", 1)[0].strip()
+    }
+    missing = [
+        entry
+        for entry in project["dependencies"]
+        if " @ " not in entry and _split_spec(entry) not in listed
+    ]
+
+    assert not missing, f"requirements.txt is missing runtime dependencies: {missing}"
