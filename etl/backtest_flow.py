@@ -27,7 +27,7 @@ from etl.point_in_time import (
     _as_of_literal,
     _instant_compare_sql,
     holdings_as_of,
-    period_authority_sort_key,
+    resolve_period_contributing_filings,
 )
 from utils.numeric import finite_float_or_none
 
@@ -319,21 +319,30 @@ def visible_holdings(conn: Any, manager_id: int, as_of: date) -> list[dict[str, 
     return [{**row, "_reporting_period": periods.get(int(row["filing_id"]))} for row in rows]
 
 
-def visible_reporting_filings(conn: Any, manager_id: int, as_of: date) -> dict[date, int]:
-    """Authoritative visible filings, including genuinely empty reporting periods.
+def visible_reporting_filings(
+    conn: Any, manager_id: int, as_of: date
+) -> dict[date, tuple[int, ...]]:
+    """Authoritative visible filing chains, including genuinely empty reporting periods.
 
     A nonempty filing whose holdings are not known yet is not an empty filing.
     Empty filings use their disclosure date, since they have no holding-level
     knowledge timestamp. Authority follows the same amendment ordering as the
-    holdings snapshot, so an empty amendment also replaces its original rows.
+    holdings snapshot: each period resolves to its baseline or latest replacement
+    restatement plus every visible later ``NEW HOLDINGS`` amendment, so an empty
+    replacement amendment still replaces its original rows.
     """
     columns = get_table_columns(conn, "filings")
-    period = "COALESCE(period_end, filed_date)" if "period_end" in columns else "filed_date"
-    filing_type = "type" if "type" in columns else "NULL"
+    period = "COALESCE(f.period_end, f.filed_date)" if "period_end" in columns else "f.filed_date"
+    filing_type = "f.type" if "type" in columns else "NULL"
+    amend_type = "f.amendment_type" if "amendment_type" in columns else "NULL"
+    payload = "f.parsed_payload" if "parsed_payload" in columns else "NULL"
     marker = get_placeholder(conn)
     query = (
-        f"SELECT filing_id, filed_date, {period}, {filing_type} FROM filings f "
-        f"WHERE manager_id = {marker} AND filed_date <= {marker}"
+        f"SELECT f.filing_id AS filing_id, f.filed_date AS filed_date, "
+        f"{period} AS reporting_period, {filing_type} AS filing_type, "
+        f"{amend_type} AS amendment_type, {payload} AS parsed_payload "
+        f"FROM filings f "
+        f"WHERE f.manager_id = {marker} AND f.filed_date <= {marker}"
     )
     params: list[Any] = [manager_id, as_of.isoformat()]
     if "knowledge_time" in get_table_columns(conn, "holdings"):
@@ -343,16 +352,31 @@ def visible_reporting_filings(conn: Any, manager_id: int, as_of: date) -> dict[d
             f" OR EXISTS (SELECT 1 FROM holdings h WHERE h.filing_id=f.filing_id AND {knowledge_cutoff}))"
         )
         params.append(_as_of_literal(decision_cutoff(as_of)))
-    selected: dict[date, tuple[int, tuple[str, bool, int]]] = {}
-    for filing_id, filed_date, period_value, kind in conn.execute(query, tuple(params)).fetchall():
+    entries: list[tuple[date, int, Any, Any, Any, Any]] = []
+    for row in conn.execute(query, tuple(params)).fetchall():
+        if hasattr(row, "keys"):
+            filing_id = row["filing_id"]
+            filed_date = row["filed_date"]
+            period_value = row["reporting_period"]
+            kind = row["filing_type"]
+            amendment_type = row["amendment_type"]
+            parsed_payload = row["parsed_payload"]
+        else:
+            filing_id, filed_date, period_value, kind, amendment_type, parsed_payload = (
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                row[4],
+                row[5],
+            )
         reporting_period = _coerce_date(period_value)
         if reporting_period is None or reporting_period > as_of:
             continue
-        rank = period_authority_sort_key(filed_date, kind, int(filing_id))
-        incumbent = selected.get(reporting_period)
-        if incumbent is None or rank > incumbent[1]:
-            selected[reporting_period] = (int(filing_id), rank)
-    return {period: entry[0] for period, entry in selected.items()}
+        entries.append(
+            (reporting_period, int(filing_id), filed_date, kind, amendment_type, parsed_payload)
+        )
+    return resolve_period_contributing_filings(entries)
 
 
 def select_adjacent_periods(
@@ -392,7 +416,7 @@ def select_new_buys(
     reporting periods, ranked by the current reported value.
     """
     filings = visible_reporting_filings(conn, manager_id, decision_date)
-    authoritative_ids = set(filings.values())
+    authoritative_ids = {filing_id for filing_ids in filings.values() for filing_id in filing_ids}
     rows = [
         row
         for row in visible_holdings(conn, manager_id, decision_date)

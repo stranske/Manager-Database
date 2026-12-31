@@ -231,7 +231,7 @@ def test_fractional_second_just_after_cutoff_excluded_from_backtest_visibility(
     cutoff_exact = datetime(2024, 5, 1, 23, 59, 59, 500_000, tzinfo=UTC)
     monkeypatch.setattr(backtest_flow, "decision_cutoff", lambda _: cutoff_exact)
     decision = cutoff_exact.date()
-    assert visible_reporting_filings(conn, 1, decision) == {date(2024, 3, 31): 10}
+    assert visible_reporting_filings(conn, 1, decision) == {date(2024, 3, 31): (10,)}
     assert {row["cusip"] for row in point_in_time.holdings_as_of(conn, 1, cutoff_exact)} == {
         "AAA000000"
     }
@@ -239,8 +239,8 @@ def test_fractional_second_just_after_cutoff_excluded_from_backtest_visibility(
     cutoff_after = cutoff_exact.replace(microsecond=500_001)
     monkeypatch.setattr(backtest_flow, "decision_cutoff", lambda _: cutoff_after)
     assert visible_reporting_filings(conn, 1, decision) == {
-        date(2024, 3, 31): 10,
-        date(2023, 12, 31): 11,
+        date(2024, 3, 31): (10,),
+        date(2023, 12, 31): (11,),
     }
     assert {row["cusip"] for row in point_in_time.holdings_as_of(conn, 1, cutoff_after)} == {
         "AAA000000",
@@ -1071,3 +1071,201 @@ def test_not_yet_known_nonempty_filing_is_not_an_empty_period(tmp_path):
     conn.execute("UPDATE holdings SET knowledge_time='2024-12-01T12:00:00Z' WHERE filing_id=11")
     conn.commit()
     assert select_new_buys(conn, 1, date(2024, 11, 1), date(2024, 5, 1)) == []
+
+
+def _connect_with_amendment_payload(tmp_path: Path) -> sqlite3.Connection:
+    conn = _connect(tmp_path)
+    conn.execute("ALTER TABLE filings ADD COLUMN parsed_payload TEXT")
+    conn.commit()
+    return conn
+
+
+def _add_amendment_filing(
+    conn: sqlite3.Connection,
+    filing_id: int,
+    period_end: str,
+    filed_date: str,
+    *,
+    amendment_type: str | None,
+) -> None:
+    payload = json.dumps({"amendment_type": amendment_type}) if amendment_type is not None else None
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, parsed_payload) "
+        "VALUES (?, 1, '13F-HR/A', ?, ?, 'us', ?)",
+        (filing_id, period_end, filed_date, payload),
+    )
+
+
+def test_new_holdings_amendment_preserves_baseline_across_adjacent_periods(tmp_path):
+    """#2100: NEW HOLDINGS amendment preserves baseline A, adds B, and prevents false Q2 buy of A."""
+    conn = _connect_with_amendment_payload(tmp_path)
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T12:00:00Z")
+    _add_amendment_filing(conn, 11, "2024-03-31", "2024-05-10", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 11, "BBB000000", "BBB", 4_000_000.0, "2024-05-10T12:00:00Z")
+    _add_filing(conn, 12, "2024-06-30", "2024-08-01")
+    _add_holding(conn, 12, "AAA000000", "AAA", 5_500_000.0, "2024-08-01T12:00:00Z")
+    conn.commit()
+
+    # Before amendment: only baseline A is visible.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 1)) == {date(2024, 3, 31): (10,)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 1))} == {"AAA"}
+    assert [r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 1), None)] == [
+        "AAA"
+    ]
+
+    # After NEW HOLDINGS amendment: both A and B are visible; only newly disclosed B is bought.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 10)) == {date(2024, 3, 31): (10, 11)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 10))} == {
+        "AAA",
+        "BBB",
+    }
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 10), date(2024, 5, 1))
+    ] == ["BBB"]
+
+    # At Q2: unchanged A from Q1 baseline must NOT trigger a Q2 new buy.
+    assert visible_reporting_filings(conn, 1, date(2024, 8, 1)) == {
+        date(2024, 3, 31): (10, 11),
+        date(2024, 6, 30): (12,),
+    }
+    assert select_new_buys(conn, 1, date(2024, 8, 1), date(2024, 5, 10)) == []
+
+    # A genuine Q2 new position C is still selected while unchanged A is ignored.
+    _add_holding(conn, 12, "CCC000000", "CCC", 3_000_000.0, "2024-08-01T12:00:00Z")
+    conn.commit()
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 8, 1), date(2024, 5, 10))
+    ] == ["CCC"]
+
+
+def test_chained_new_holdings_amendments_accumulate_and_exclude_future_and_superseded(tmp_path):
+    """#2100: Chained NEW HOLDINGS accumulate; future additions and superseded rows stay out."""
+    conn = _connect_with_amendment_payload(tmp_path)
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T12:00:00Z")
+    conn.execute(
+        "INSERT INTO holdings(filing_id, cusip, resolved_ticker, name_of_issuer, shares, "
+        "value_usd, knowledge_time, superseded_at) "
+        "VALUES (10, 'SUP000000', 'SUP', 'Superseded Corp', 1000, 2000000.0, "
+        "'2024-05-01T12:00:00Z', '2024-05-08T00:00:00Z')"
+    )
+    _add_amendment_filing(conn, 11, "2024-03-31", "2024-05-10", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 11, "BBB000000", "BBB", 4_000_000.0, "2024-05-10T12:00:00Z")
+    _add_amendment_filing(conn, 12, "2024-03-31", "2024-05-15", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 12, "CCC000000", "CCC", 3_000_000.0, "2024-05-15T12:00:00Z")
+    # Future-filed addition and same-day-filed but future-known addition.
+    _add_amendment_filing(conn, 13, "2024-03-31", "2024-05-20", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 13, "FUT000000", "FUT", 6_000_000.0, "2024-05-20T12:00:00Z")
+    _add_amendment_filing(conn, 14, "2024-03-31", "2024-05-15", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 14, "LAT000000", "LATE", 7_000_000.0, "2024-05-16T00:00:00Z")
+    _add_filing(conn, 15, "2024-06-30", "2024-08-01")
+    for cusip, ticker, value in [
+        ("AAA000000", "AAA", 5_100_000.0),
+        ("BBB000000", "BBB", 4_100_000.0),
+        ("CCC000000", "CCC", 3_100_000.0),
+        ("SUP000000", "SUP", 2_500_000.0),
+    ]:
+        _add_holding(conn, 15, cusip, ticker, value, "2024-08-01T12:00:00Z")
+    conn.commit()
+
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 15)) == {
+        date(2024, 3, 31): (10, 11, 12)
+    }
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 15))} == {
+        "AAA",
+        "BBB",
+        "CCC",
+    }
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 15), date(2024, 5, 10))
+    ] == ["CCC"]
+
+    # At Q2, AAA/BBB/CCC are carried from the Q1 chain; SUP was superseded out of Q1 so it is new.
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 8, 1), date(2024, 5, 15))
+    ] == ["SUP"]
+
+
+def test_replacement_restatement_removes_omitted_positions_before_later_additions(tmp_path):
+    """#2100: RESTATEMENT drops omitted baseline rows; later NEW HOLDINGS accumulate on top."""
+    conn = _connect_with_amendment_payload(tmp_path)
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T12:00:00Z")
+    _add_holding(conn, 10, "OMT000000", "OMITTED", 4_000_000.0, "2024-05-01T12:00:00Z")
+    # Replacement restatement omits OMITTED without requiring superseded_at on filing 10.
+    _add_amendment_filing(conn, 11, "2024-03-31", "2024-05-05", amendment_type="RESTATEMENT")
+    _add_holding(conn, 11, "AAA000000", "AAA", 5_000_000.0, "2024-05-05T12:00:00Z")
+    # Later NEW HOLDINGS adds BBB on top of restatement 11 (not original 10).
+    _add_amendment_filing(conn, 12, "2024-03-31", "2024-05-10", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 12, "BBB000000", "BBB", 3_500_000.0, "2024-05-10T12:00:00Z")
+    _add_filing(conn, 13, "2024-06-30", "2024-08-01")
+    for cusip, ticker, value in [
+        ("AAA000000", "AAA", 5_200_000.0),
+        ("BBB000000", "BBB", 3_600_000.0),
+        ("OMT000000", "OMITTED", 4_100_000.0),
+    ]:
+        _add_holding(conn, 13, cusip, ticker, value, "2024-08-01T12:00:00Z")
+    conn.commit()
+
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 5)) == {date(2024, 3, 31): (11,)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 5))} == {"AAA"}
+
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 10)) == {date(2024, 3, 31): (11, 12)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 10))} == {
+        "AAA",
+        "BBB",
+    }
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 10), date(2024, 5, 5))
+    ] == ["BBB"]
+
+    # Q2 selects only OMITTED because Q1 restatement removed it while keeping AAA and adding BBB.
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 8, 1), date(2024, 5, 10))
+    ] == ["OMITTED"]
+
+    # An undeclared later 13F-HR/A replaces the entire prior chain (10, 11, 12).
+    _add_amendment_filing(conn, 14, "2024-03-31", "2024-05-20", amendment_type=None)
+    _add_holding(conn, 14, "DDD000000", "DDD", 6_000_000.0, "2024-05-20T12:00:00Z")
+    conn.commit()
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 20)) == {date(2024, 3, 31): (14,)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 20))} == {"DDD"}
+
+
+def test_same_day_new_holdings_amendment_respects_knowledge_cutoff(tmp_path):
+    """#2100: Same-day NEW HOLDINGS addition is invisible before its knowledge cutoff and merges after."""
+    conn = _connect_with_amendment_payload(tmp_path)
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T12:00:00Z")
+    _add_amendment_filing(conn, 11, "2024-03-31", "2024-05-01", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 11, "BBB000000", "BBB", 4_000_000.0, "2024-05-01T23:59:59.500000Z")
+    conn.commit()
+
+    # On 2024-05-01 (cutoff 23:59:59Z), only baseline A is known; fractional-second addition B is excluded.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 1)) == {date(2024, 3, 31): (10,)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 1))} == {"AAA"}
+    assert [r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 1), None)] == [
+        "AAA"
+    ]
+
+    # Exact intraday cutoffs agree with point_in_time.holdings_as_of.
+    before_addition = datetime(2024, 5, 1, 23, 59, 59, tzinfo=UTC)
+    exact_addition = datetime(2024, 5, 1, 23, 59, 59, 500_000, tzinfo=UTC)
+    assert {r["cusip"] for r in point_in_time.holdings_as_of(conn, 1, before_addition)} == {
+        "AAA000000"
+    }
+    assert {r["cusip"] for r in point_in_time.holdings_as_of(conn, 1, exact_addition)} == {
+        "AAA000000",
+        "BBB000000",
+    }
+
+    # On 2024-05-02, both same-day filings contribute; only newly visible B is selected.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 2)) == {date(2024, 3, 31): (10, 11)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 2))} == {
+        "AAA",
+        "BBB",
+    }
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 2), date(2024, 5, 1))
+    ] == ["BBB"]
