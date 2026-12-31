@@ -213,7 +213,7 @@ class EmailChannel(NotificationChannel):
 
 
 class SlackChannel(NotificationChannel):
-    """Send Slack webhook notifications with simple rate limiting and retry."""
+    """Send Slack webhook notifications with simple rate limiting."""
 
     channel_name = "slack"
 
@@ -239,7 +239,7 @@ class SlackChannel(NotificationChannel):
 
         payload = format_slack_blocks(alert)
         await self._respect_rate_limit()
-        return await self._post_with_retry(payload)
+        return await self._post_once(payload)
 
     async def _respect_rate_limit(self) -> None:
         async with self._lock:
@@ -248,29 +248,24 @@ class SlackChannel(NotificationChannel):
                 await asyncio.sleep(delay)
             self._last_sent_monotonic = time.monotonic()
 
-    async def _post_with_retry(self, payload: dict[str, Any]) -> DeliveryResult:
-        last_error: str | None = None
-        for attempt in range(2):
-            try:
-                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                    response = await client.post(self.webhook_url, json=payload)
-            except httpx.HTTPError as exc:
-                last_error = f"Slack delivery failed: {exc}"
-            else:
-                if 200 <= response.status_code < 300:
-                    return DeliveryResult(channel=self.channel_name, success=True)
-                if response.status_code not in (429, 500, 502, 503, 504):
-                    return DeliveryResult(
-                        channel=self.channel_name,
-                        success=False,
-                        error_message=f"Slack delivery failed: HTTP {response.status_code}",
-                    )
-                last_error = f"Slack delivery failed: HTTP {response.status_code}"
+    async def _post_once(self, payload: dict[str, Any]) -> DeliveryResult:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                response = await client.post(self.webhook_url, json=payload)
+        except httpx.HTTPError as exc:
+            return DeliveryResult(
+                channel=self.channel_name,
+                success=False,
+                error_message=f"Slack delivery failed: {exc}",
+            )
 
-            if attempt == 0:
-                await asyncio.sleep(self.min_interval_seconds)
-
-        return DeliveryResult(channel=self.channel_name, success=False, error_message=last_error)
+        if 200 <= response.status_code < 300:
+            return DeliveryResult(channel=self.channel_name, success=True)
+        return DeliveryResult(
+            channel=self.channel_name,
+            success=False,
+            error_message=f"Slack delivery failed: HTTP {response.status_code}",
+        )
 
 
 class StreamlitChannel(NotificationChannel):

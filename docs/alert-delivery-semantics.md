@@ -17,6 +17,10 @@ neither a delivered channel nor a recorded error means the outcome is unknown;
 reconcile with the provider before any manual action. Claims and history must be
 retained for deduplication to hold.
 
+The Slack webhook channel issues exactly one HTTP POST per `deliver` call. Transport
+errors and every non-2xx response, including HTTP 429, record a failed outcome; Slack
+does not retry within the same attempt.
+
 Operators reconcile using `GET /api/alerts/history`: each entry's
 `channel_outcomes` maps every channel to `delivered`, `error`, `skipped` or
 `unknown` (claimed in `alert_delivery_attempts` with no recorded outcome), and

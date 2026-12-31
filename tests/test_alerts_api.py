@@ -575,6 +575,82 @@ def test_history_reports_unknown_for_claim_without_outcome(tmp_path, monkeypatch
     assert acknowledged.json()["channel_outcomes"] == {"email": "delivered", "slack": "unknown"}
 
 
+@pytest.mark.asyncio
+async def test_history_reports_error_for_failed_slack_delivery(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from alerts.channels import SlackChannel
+    from alerts.db import ensure_alert_tables, fetch_rule_by_id, rule_from_row
+    from alerts.dispatch import AlertDispatcher
+    from alerts.models import AlertEvent, FiredAlert
+
+    db_path = tmp_path / "alerts.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+
+    create_response = await _request(
+        "POST",
+        "/api/alerts/rules",
+        json=_create_rule_payload(event_type="new_filing", channels=["slack"]),
+    )
+    assert create_response.status_code == 201
+    rule_id = create_response.json()["rule_id"]
+
+    posts: list[httpx.Request] = []
+    real_async_client = httpx.AsyncClient
+
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        status_code = 503 if len(posts) == 1 else 200
+        return httpx.Response(status_code, request=request)
+
+    transport = httpx.MockTransport(transport_handler)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS managers (manager_id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+        )
+        conn.execute("INSERT OR IGNORE INTO managers(manager_id, name) VALUES (1, 'Elliott')")
+        ensure_alert_tables(conn)
+        rule_row = fetch_rule_by_id(conn, rule_id)
+        assert rule_row is not None
+        rule = rule_from_row(rule_row)
+        fired = FiredAlert(
+            rule=rule,
+            event=AlertEvent(
+                event_type="new_filing",
+                manager_id=1,
+                occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
+                payload={"filing_id": 99, "type": "13F-HR"},
+            ),
+            channels=["slack"],
+        )
+        dispatcher = AlertDispatcher(
+            conn,
+            {
+                "slack": SlackChannel(
+                    webhook_url="https://hooks.slack.test/services/abc", min_interval_seconds=0.0
+                )
+            },
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "alerts.channels.httpx.AsyncClient",
+                lambda *args, **kwargs: real_async_client(*args, transport=transport, **kwargs),
+            )
+            await dispatcher.dispatch_single(fired)
+        assert len(posts) == 1
+    finally:
+        conn.close()
+
+    response = await _request("GET", "/api/alerts/history", params={"event_type": "new_filing"})
+    assert response.status_code == 200
+    alerts = response.json()
+    assert len(alerts) == 1
+    assert alerts[0]["delivered_channels"] == []
+    assert alerts[0]["channel_outcomes"] == {"slack": "error"}
+
+
 def test_acknowledge_all_respects_event_type_filter(tmp_path, monkeypatch):
     db_path = tmp_path / "alerts.db"
     monkeypatch.setenv("DB_PATH", str(db_path))
