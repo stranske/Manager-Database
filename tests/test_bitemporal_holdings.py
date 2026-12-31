@@ -1124,3 +1124,138 @@ def test_is_new_holdings_amendment_logs_malformed_payloads_quiet_on_absent(caplo
         assert len(caplog.records) == 1
         assert "JSON" in caplog.records[0].message
         assert "SECRET_JSON_TOKEN" not in caplog.records[0].message
+
+
+def test_holdings_as_of_preserves_baseline_with_new_holdings_amendment(tmp_path):
+    """#2100: holdings_as_of returns baseline plus known NEW HOLDINGS additions and respects restatements."""
+    conn = _connect(tmp_path)
+    conn.execute("ALTER TABLE filings ADD COLUMN parsed_payload TEXT")
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, parsed_payload) "
+        "VALUES (?, 1, ?, '2024-03-31', ?, 'us', ?, ?)",
+        [
+            (10, "13F-HR", "2024-05-01", "acc-base", None),
+            (
+                11,
+                "13F-HR/A",
+                "2024-05-10",
+                "acc-add-1",
+                '{"amendment_type": "NEW HOLDINGS"}',
+            ),
+            (
+                12,
+                "13F-HR/A",
+                "2024-05-20",
+                "acc-add-2",
+                '{"amendment_type": "NEW HOLDINGS"}',
+            ),
+            (
+                13,
+                "13F-HR/A",
+                "2024-05-25",
+                "acc-restate",
+                '{"amendment_type": "RESTATEMENT"}',
+            ),
+            (
+                14,
+                "13F-HR/A",
+                "2024-05-30",
+                "acc-add-3",
+                '{"amendment_type": "NEW HOLDINGS"}',
+            ),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        [
+            (10, "BASE00001", "Base A", 100, 1000.0, "h-a", "2024-05-01T12:00:00Z", None),
+            (
+                10,
+                "SUP000001",
+                "Superseded S",
+                50,
+                500.0,
+                "h-s",
+                "2024-05-01T12:00:00Z",
+                "2024-05-08T00:00:00Z",
+            ),
+            (11, "ADD000001", "Added B", 200, 2000.0, "h-b", "2024-05-10T12:00:00Z", None),
+            (12, "ADD000002", "Future C", 300, 3000.0, "h-c", "2024-05-20T12:00:00Z", None),
+            (13, "RST000001", "Restated R", 400, 4000.0, "h-r", "2024-05-25T12:00:00Z", None),
+            (14, "ADD000003", "Post-Restate D", 500, 5000.0, "h-d", "2024-05-30T12:00:00Z", None),
+        ],
+    )
+    conn.commit()
+
+    # Before first addition: baseline rows (including not-yet-superseded row).
+    before = point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 5, tzinfo=UTC))
+    assert {row["cusip"] for row in before} == {"BASE00001", "SUP000001"}
+    assert {int(row["filing_id"]) for row in before} == {10}
+
+    # After first addition (and after supersession): baseline A + addition B; superseded S and future C excluded.
+    after_add1 = point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 11, tzinfo=UTC))
+    assert {row["cusip"] for row in after_add1} == {"BASE00001", "ADD000001"}
+    assert {int(row["filing_id"]) for row in after_add1} == {10, 11}
+
+    # After second addition: baseline A + additions B and C accumulate.
+    after_add2 = point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 21, tzinfo=UTC))
+    assert {row["cusip"] for row in after_add2} == {"BASE00001", "ADD000001", "ADD000002"}
+    assert {int(row["filing_id"]) for row in after_add2} == {10, 11, 12}
+
+    # After replacement restatement: omitted prior positions are removed.
+    after_restate = point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 26, tzinfo=UTC))
+    assert {row["cusip"] for row in after_restate} == {"RST000001"}
+    assert {int(row["filing_id"]) for row in after_restate} == {13}
+
+    # After post-restatement NEW HOLDINGS addition: merges with restatement 13, not original 10.
+    after_add3 = point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 31, tzinfo=UTC))
+    assert {row["cusip"] for row in after_add3} == {"RST000001", "ADD000003"}
+    assert {int(row["filing_id"]) for row in after_add3} == {13, 14}
+
+
+def test_holdings_as_of_amendment_type_column_precedence_and_empty_payload(tmp_path):
+    """#2100: holdings_as_of honors filings.amendment_type over parsed_payload and handles column-only rows."""
+    conn = _connect(tmp_path)
+    conn.execute("ALTER TABLE filings ADD COLUMN amendment_type TEXT")
+    conn.execute("ALTER TABLE filings ADD COLUMN parsed_payload TEXT")
+    conn.executemany(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, raw_key, "
+        "amendment_type, parsed_payload) VALUES (?, 1, ?, '2024-03-31', ?, 'us', ?, ?, ?)",
+        [
+            (10, "13F-HR", "2024-05-01", "acc-base", None, None),
+            # Conflicting row: column says RESTATEMENT while payload says NEW HOLDINGS.
+            (
+                11,
+                "13F-HR/A",
+                "2024-05-05",
+                "acc-conflict",
+                "RESTATEMENT",
+                '{"amendment_type": "NEW HOLDINGS"}',
+            ),
+            # Column-only row: column says NEW HOLDINGS with empty payload.
+            (12, "13F-HR/A", "2024-05-10", "acc-col-only", "NEW HOLDINGS", None),
+        ],
+    )
+    conn.executemany(
+        "INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd, "
+        "content_hash, knowledge_time, superseded_at, version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1)",
+        [
+            (10, "BASE00001", "Base A", 100, 1000.0, "h-a", "2024-05-01T12:00:00Z"),
+            (11, "RST000001", "Restated B", 200, 2000.0, "h-b", "2024-05-05T12:00:00Z"),
+            (12, "ADD000001", "Added C", 300, 3000.0, "h-c", "2024-05-10T12:00:00Z"),
+        ],
+    )
+    conn.commit()
+
+    # Column RESTATEMENT overrides payload NEW HOLDINGS, replacing baseline 10.
+    after_conflict = point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 6, tzinfo=UTC))
+    assert {row["cusip"] for row in after_conflict} == {"RST000001"}
+    assert {int(row["filing_id"]) for row in after_conflict} == {11}
+
+    # Column-only NEW HOLDINGS with empty payload accumulates onto restatement 11.
+    after_col_only = point_in_time.holdings_as_of(conn, 1, datetime(2024, 5, 11, tzinfo=UTC))
+    assert {row["cusip"] for row in after_col_only} == {"RST000001", "ADD000001"}
+    assert {int(row["filing_id"]) for row in after_col_only} == {11, 12}

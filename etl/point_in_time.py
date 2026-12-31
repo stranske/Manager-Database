@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Hashable, Iterable, Mapping
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -133,6 +133,43 @@ def is_new_holdings_amendment(
     return "NEW HOLDINGS" in normalized_type
 
 
+def resolve_period_contributing_filings[PeriodT: Hashable](
+    filings: Iterable[tuple[PeriodT, int, Any, Any, Any, Any]],
+) -> dict[PeriodT, tuple[int, ...]]:
+    """Resolve each period's visible filings to ordered contributing filing IDs.
+
+    Each entry is ``(period_key, filing_id, filed_date, filing_type,
+    amendment_type, parsed_payload)``. Filings within a period are ordered by
+    ``period_authority_sort_key``; walking downward from the highest-authority
+    filing keeps every declared ``NEW HOLDINGS`` amendment down to and including
+    the latest baseline or replacement restatement (mirroring
+    ``diff_holdings._fetch_authoritative_period_holdings``). Returned tuples are
+    ordered from baseline/restatement first to latest addition last.
+    """
+    by_period: dict[PeriodT, list[tuple[tuple[str, bool, int], int, bool]]] = {}
+    for period_key, filing_id, filed_date, filing_type, amendment_type, parsed_payload in filings:
+        fid = int(filing_id)
+        rank = period_authority_sort_key(filed_date, filing_type, fid)
+        is_addition = is_new_holdings_amendment(filing_type, amendment_type, parsed_payload)
+        by_period.setdefault(period_key, []).append((rank, fid, is_addition))
+
+    resolved: dict[PeriodT, tuple[int, ...]] = {}
+    for period_key, entries in by_period.items():
+        entries.sort(key=lambda item: item[0], reverse=True)
+        chain: list[int] = []
+        seen: set[int] = set()
+        for _rank, fid, is_addition in entries:
+            if fid in seen:
+                continue
+            seen.add(fid)
+            chain.append(fid)
+            if not is_addition:
+                break
+        chain.reverse()
+        resolved[period_key] = tuple(chain)
+    return resolved
+
+
 def holdings_visibility_sql(
     conn: Any, as_of: date | datetime | None = None, table_alias: str = "h"
 ) -> tuple[str, tuple[Any, ...]]:
@@ -231,10 +268,12 @@ def holdings_as_of(
 
     A row is visible when ``knowledge_time <= as_of`` and
     (``superseded_at`` is null or ``superseded_at > as_of``). Among filings with
-    ``filed_date <= as_of``, the latest filing per ``period_end`` (else
-    ``filed_date``) is selected, then that filing's visible holdings are returned.
-    Same-day ties prefer amendments, then the largest filing ID, matching the
-    holdings-diff selector. Schemas without a filing type retain the ID tie-break.
+    ``filed_date <= as_of``, each ``period_end`` (else ``filed_date``) resolves
+    to its baseline or latest replacement restatement plus every known later
+    declared ``NEW HOLDINGS`` amendment, then those filings' visible holdings
+    are returned. Same-day ties prefer amendments, then the largest filing ID,
+    matching the holdings-diff selector. Schemas without a filing type retain
+    the ID tie-break.
     """
     holdings_columns = get_table_columns(conn, "holdings")
     filing_columns = get_table_columns(conn, "filings")
@@ -256,12 +295,17 @@ def holdings_as_of(
         "COALESCE(f.period_end, f.filed_date)" if "period_end" in filing_columns else "f.filed_date"
     )
 
-    # Load candidate filings for the manager filed by as_of, then pick latest
-    # per period in Python so SQLite/Postgres stay aligned without dialect SQL.
+    # Load candidate filings for the manager filed by as_of, then resolve
+    # contributing filing chains per period in Python so SQLite/Postgres stay
+    # aligned without dialect SQL.
     type_expr = "f.type" if "type" in filing_columns else "NULL"
+    amend_type_expr = "f.amendment_type" if "amendment_type" in filing_columns else "NULL"
+    payload_expr = "f.parsed_payload" if "parsed_payload" in filing_columns else "NULL"
     filing_sql = (
         f"SELECT f.filing_id, f.filed_date, {period_expr} AS event_time, "
-        f"{type_expr} AS filing_type "
+        f"{type_expr} AS filing_type, "
+        f"{amend_type_expr} AS amendment_type, "
+        f"{payload_expr} AS parsed_payload "
         f"FROM filings f "
         f"WHERE f.manager_id = {marker} "
         f"AND f.filed_date IS NOT NULL "
@@ -281,23 +325,39 @@ def holdings_as_of(
     if not filing_rows:
         return []
 
-    latest_by_period: dict[str, tuple[int, tuple[str, bool, int]]] = {}
+    period_entries: list[tuple[str, int, Any, Any, Any, Any]] = []
     for row in filing_rows:
         if hasattr(row, "keys"):
             filing_id = row["filing_id"]
             filed_date = row["filed_date"]
             event_time = row["event_time"]
             filing_type = row["filing_type"]
+            amendment_type = row["amendment_type"]
+            parsed_payload = row["parsed_payload"]
         else:
-            filing_id, filed_date, event_time, filing_type = row[0], row[1], row[2], row[3]
-        period_key = str(event_time)
-        rank = period_authority_sort_key(filed_date, filing_type, int(filing_id))
-        candidate = (int(filing_id), rank)
-        prev = latest_by_period.get(period_key)
-        if prev is None or rank > prev[1]:
-            latest_by_period[period_key] = candidate
+            (
+                filing_id,
+                filed_date,
+                event_time,
+                filing_type,
+                amendment_type,
+                parsed_payload,
+            ) = (row[0], row[1], row[2], row[3], row[4], row[5])
+        period_entries.append(
+            (
+                str(event_time),
+                int(filing_id),
+                filed_date,
+                filing_type,
+                amendment_type,
+                parsed_payload,
+            )
+        )
 
-    selected_ids = [int(item[0]) for item in latest_by_period.values()]
+    contributing_by_period = resolve_period_contributing_filings(period_entries)
+    selected_ids = [
+        filing_id for filing_ids in contributing_by_period.values() for filing_id in filing_ids
+    ]
     if not selected_ids:
         return []
 
