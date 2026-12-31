@@ -82,7 +82,7 @@ jobs:
       - name: Run backtest acceptance against PostgreSQL
         run: python -m pytest -q tests/test_backtest_flow.py tests/test_schema_postgres_bootstrap.py
       - name: Run disposable Postgres restore drill
-        run: pytest -v tests/test_restore_drill.py
+        run: pytest -v -s tests/test_restore_drill.py
 
   prefect-schedule-serving:
     name: Prefect schedule serving smoke

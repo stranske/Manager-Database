@@ -83,7 +83,11 @@ def _create_pair(pg_test_url: str) -> RestoreDrillDatabases:
     psycopg = pytest.importorskip("psycopg")
     with psycopg.connect(maintenance, autocommit=True) as conn:
         conn.execute(f'CREATE DATABASE "{source_name}"')
-        conn.execute(f'CREATE DATABASE "{target_name}"')
+        try:
+            conn.execute(f'CREATE DATABASE "{target_name}"')
+        except Exception:
+            conn.execute(f'DROP DATABASE IF EXISTS "{source_name}" WITH (FORCE)')
+            raise
     return RestoreDrillDatabases(
         source_url=_url_with_database(pg_test_url, source_name),
         target_url=_url_with_database(pg_test_url, target_name),
@@ -192,6 +196,10 @@ def _install_s3_stub(monkeypatch: pytest.MonkeyPatch, store_root: Path) -> None:
     monkeypatch.setattr(subprocess, "run", _run)
 
 
+def _stub_snapshot_uri(store_root: Path, dump_path: Path) -> str:
+    return f"s3://{dump_path.relative_to(store_root).as_posix()}"
+
+
 def _assert_distinct_target(source_url: str, target_url: str) -> None:
     if make_url(source_url).database == make_url(target_url).database:
         raise RestoreDrillError("restore target must not point at the source database")
@@ -278,7 +286,7 @@ def _run_backup_and_restore(
     db_snapshot_restore._run_backup(pair.source_url, DRILL_BUCKET_URI, None)
     objects = list((tmp_path / "s3").rglob("*.dump"))
     assert objects, "stubbed S3 store missing pg_dump artifact"
-    snapshot_uri = f"{DRILL_BUCKET_URI}/{objects[0].relative_to(tmp_path / 's3').as_posix()}"
+    snapshot_uri = _stub_snapshot_uri(tmp_path / "s3", objects[0])
     db_snapshot_restore._run_restore(pair.target_url, snapshot_uri)
 
 
@@ -292,6 +300,31 @@ def _prepare_source(pair: RestoreDrillDatabases) -> RestoreDrillFixture:
 @pytest.fixture
 def pg_test_url() -> str:
     return _require_mgrdb_pg_test_url()
+
+
+def test_create_pair_drops_source_when_target_create_fails(
+    pg_test_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    executed: list[str] = []
+
+    class FakeConn:
+        def __enter__(self) -> FakeConn:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, sql: str) -> None:
+            executed.append(sql)
+            if "CREATE DATABASE" in sql and "_tgt_" in sql:
+                raise psycopg.Error("injected target create failure")
+
+    monkeypatch.setattr(psycopg, "connect", lambda *_a, **_k: FakeConn())
+    with pytest.raises(psycopg.Error, match="injected target create failure"):
+        _create_pair(pg_test_url)
+    assert any("DROP DATABASE" in sql and "_src_" in sql for sql in executed)
 
 
 def test_restore_drill_round_trip_reads_manager_filing_holding_join(
@@ -366,7 +399,7 @@ def test_deliberate_break_skipping_pg_restore_fails_drill(
         monkeypatch.setattr(subprocess, "run", _run)
         db_snapshot_restore._run_backup(pair.source_url, DRILL_BUCKET_URI, None)
         objects = list((tmp_path / "s3").rglob("*.dump"))
-        snapshot_uri = f"{DRILL_BUCKET_URI}/{objects[0].relative_to(tmp_path / 's3').as_posix()}"
+        snapshot_uri = _stub_snapshot_uri(tmp_path / "s3", objects[0])
         db_snapshot_restore._run_restore(pair.target_url, snapshot_uri)
         with pytest.raises(RestoreDrillError, match="no matching"):
             _verify_restored_target(pair, fixture)
