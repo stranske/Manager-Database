@@ -289,10 +289,18 @@ def _registered_deployment_crons(api_url: str) -> dict[str, str]:
     crons: dict[str, str] = {}
     for item in deployments:
         name = item.get("name")
-        schedule = item.get("schedule") or {}
-        cron = schedule.get("cron")
-        if isinstance(name, str) and isinstance(cron, str):
-            crons[name] = cron
+        if not isinstance(name, str):
+            continue
+        for entry in item.get("schedules") or []:
+            if not isinstance(entry, dict):
+                continue
+            schedule = entry.get("schedule")
+            if not isinstance(schedule, dict):
+                continue
+            cron = schedule.get("cron")
+            if isinstance(cron, str):
+                crons[name] = cron
+                break
     return crons
 
 
@@ -407,7 +415,7 @@ def _wait_for_scheduled_news_ingestion(
     raise AssertionError("Fixture news persisted but no completed Prefect flow run was observed")
 
 
-def _start_prefect_server(prefect_home: Path, prefect_api_url: str) -> subprocess.Popen[str]:
+def _start_prefect_server(prefect_home: Path, prefect_api_url: str) -> subprocess.Popen[bytes]:
     prefect_port = urllib.parse.urlparse(prefect_api_url).port
     if prefect_port is None:
         raise AssertionError(f"Could not parse port from Prefect API URL {prefect_api_url!r}")
@@ -663,6 +671,7 @@ def _start_etl_scheduler_container(
         "DB_PATH=/tmp/schedule_serving.db",
         "NEWS_SOURCES=rss",
         "NEWS_RSS_FEEDS=http://127.0.0.1:9/feed.xml",
+        "PREFECT_HOME=/prefect",
         f"PREFECT_API_URL={prefect_api_url}",
     ]
     run_cmd = ["docker", "run", "-d", *extra_run_args]
@@ -675,17 +684,47 @@ def _start_etl_scheduler_container(
     return container_id
 
 
-def _wait_for_registered_default_crons(api_url: str, timeout: float = 90.0) -> dict[str, str]:
+def _container_is_running(container_id: str) -> bool:
+    running = subprocess.check_output(
+        ["docker", "inspect", "-f", "{{.State.Running}}", container_id],
+        text=True,
+    ).strip()
+    return running == "true"
+
+
+def _container_logs(container_id: str) -> str:
+    return subprocess.check_output(
+        ["docker", "logs", container_id],
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def _wait_for_registered_default_crons(
+    *,
+    api_url: str,
+    container_id: str,
+    timeout: float = 120.0,
+) -> dict[str, str]:
     deadline = time.time() + timeout
+    crons: dict[str, str] = {}
+    last_logs = ""
     while time.time() < deadline:
+        if not _container_is_running(container_id):
+            last_logs = _container_logs(container_id)
+            raise AssertionError(f"Scheduler container exited during startup:\n{last_logs[-5000:]}")
         try:
             crons = _registered_deployment_crons(api_url)
-        except (OSError, urllib.error.URLError, AssertionError):
+        except (OSError, urllib.error.URLError, AssertionError, urllib.error.HTTPError):
             crons = {}
         if crons.get("edgar-nightly") == "0 4 * * *" and crons.get("news-hourly") == "0 * * * *":
             return crons
         time.sleep(2)
-    raise AssertionError(f"Default deployment crons not registered at {api_url}: {crons!r}")
+    last_logs = _container_logs(container_id)
+    raise AssertionError(
+        f"Default deployment crons not registered at {api_url}: {crons!r}\n"
+        f"container_logs_tail:\n{last_logs[-5000:]}"
+    )
 
 
 @pytest.mark.integration
@@ -715,7 +754,10 @@ def test_scheduler_image_documented_command_exposes_default_schedules() -> None:
             prefect_api_url=container_prefect_url,
             extra_run_args=extra_args,
         )
-        crons = _wait_for_registered_default_crons(prefect_api_url)
+        crons = _wait_for_registered_default_crons(
+            api_url=prefect_api_url,
+            container_id=container_id,
+        )
         print("etl-image-startup crons:", crons)
     finally:
         if container_id:
