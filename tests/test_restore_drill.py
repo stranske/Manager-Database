@@ -1,8 +1,10 @@
 """Disposable Postgres restore drill (issue #2119).
 
 Runs real ``pg_dump`` / ``pg_restore`` through ``scripts/db_snapshot_restore.py`` with
-only ``aws s3 cp`` stubbed to a local directory. Requires ``MGRDB_PG_TEST_URL`` (maintenance
-connection to the shared Postgres service) and PostgreSQL 16 client tools on ``PATH``.
+only ``aws s3 cp`` stubbed to a local directory. Uses ``MGRDB_PG_TEST_URL`` when set;
+otherwise probes the standard local pgvector URL, then starts a disposable
+``pgvector/pgvector:pg16`` container when Docker is available. PostgreSQL client
+tools (``pg_dump``, ``pg_restore``, ``psql``) must be on ``PATH``.
 
     pytest -q tests/test_restore_drill.py
 """
@@ -13,7 +15,9 @@ import asyncio
 import json
 import os
 import shutil
+import socket
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import date
@@ -33,6 +37,9 @@ FIXTURE_CIK = "0002119001"
 FIXTURE_CUSIP = "211911219"
 FIXTURE_ISSUER = "Restore Drill Issuer Inc."
 DRILL_BUCKET_URI = "s3://manager-db-restore-drill-local"
+_PGVECTOR_IMAGE = "pgvector/pgvector:pg16"
+_DEFAULT_PG_URL = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
+_DOCKER_CONTAINER_ID: str | None = None
 
 
 class RestoreDrillError(Exception):
@@ -56,12 +63,137 @@ class RestoreDrillDatabases:
     maintenance_url: str
 
 
-def _require_mgrdb_pg_test_url() -> str:
-    url = os.environ.get("MGRDB_PG_TEST_URL", "").strip()
-    if not url:
-        pytest.skip("MGRDB_PG_TEST_URL not set; skipping Postgres restore drill")
-    if shutil.which("pg_dump") is None or shutil.which("pg_restore") is None:
-        pytest.skip("pg_dump/pg_restore not on PATH; skipping restore drill")
+def _require_pg_client_tools() -> None:
+    missing = [tool for tool in ("pg_dump", "pg_restore", "psql") if shutil.which(tool) is None]
+    if missing:
+        pytest.fail(
+            "restore drill requires PostgreSQL client tools on PATH "
+            f"(missing: {', '.join(missing)})"
+        )
+
+
+def _probe_live_pg_url(url: str, *, timeout_s: float = 3.0) -> bool:
+    psycopg = pytest.importorskip("psycopg")
+    deadline = time.monotonic() + timeout_s
+    last_error: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            with psycopg.connect(url, connect_timeout=1) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1")
+                    cur.execute(
+                        "SELECT 1 FROM pg_available_extensions WHERE name = %s",
+                        ("vector",),
+                    )
+                    if cur.fetchone() is None:
+                        raise RuntimeError("pgvector extension is not available")
+            return True
+        except Exception as exc:  # noqa: BLE001 — probe loop
+            last_error = exc
+            time.sleep(0.25)
+    if last_error is not None:
+        print(f"restore-drill postgres probe failed for {url!r}: {last_error}", flush=True)
+    return False
+
+
+def _candidate_probe_urls() -> list[str]:
+    urls: list[str] = []
+    configured = os.environ.get("MGRDB_PG_TEST_URL", "").strip()
+    if configured:
+        urls.append(configured)
+        return urls
+    urls.append(_DEFAULT_PG_URL)
+    user = os.environ.get("USER", "").strip()
+    if user:
+        urls.append(f"postgresql://{user}@127.0.0.1:5432/postgres")
+    return urls
+
+
+def _pick_free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _docker_bin() -> str | None:
+    found = shutil.which("docker")
+    if found:
+        return found
+    for candidate in (
+        "/usr/local/bin/docker",
+        "/opt/homebrew/bin/docker",
+        "/Applications/Docker.app/Contents/Resources/bin/docker",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _start_docker_pgvector() -> str:
+    global _DOCKER_CONTAINER_ID
+    docker = _docker_bin()
+    if docker is None:
+        pytest.fail(
+            "restore drill needs Postgres: set MGRDB_PG_TEST_URL or run Docker "
+            f"to launch {_PGVECTOR_IMAGE}"
+        )
+    port = _pick_free_tcp_port()
+    proc = subprocess.run(
+        [
+            docker,
+            "run",
+            "-d",
+            "--rm",
+            "-p",
+            f"127.0.0.1:{port}:5432",
+            "-e",
+            "POSTGRES_PASSWORD=postgres",
+            _PGVECTOR_IMAGE,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        pytest.fail(
+            "restore drill could not start disposable pgvector container: "
+            + (proc.stderr or proc.stdout or "unknown docker error").strip()
+        )
+    container_id = proc.stdout.strip()
+    if not container_id:
+        pytest.fail("docker run returned no container id for restore drill")
+    _DOCKER_CONTAINER_ID = container_id
+    url = f"postgresql://postgres:postgres@127.0.0.1:{port}/postgres"
+    if not _probe_live_pg_url(url, timeout_s=60.0):
+        _stop_docker_pgvector()
+        pytest.fail("restore drill timed out waiting for disposable pgvector postgres")
+    print(f"restore-drill started disposable pgvector on {url}", flush=True)
+    return url
+
+
+def _stop_docker_pgvector() -> None:
+    global _DOCKER_CONTAINER_ID
+    container_id = _DOCKER_CONTAINER_ID
+    _DOCKER_CONTAINER_ID = None
+    if not container_id:
+        return
+    docker = _docker_bin()
+    if docker is None:
+        return
+    subprocess.run([docker, "rm", "-f", container_id], check=False, capture_output=True)
+    print(f"restore-drill stopped disposable pgvector container {container_id[:12]}", flush=True)
+
+
+def _resolve_pg_test_url() -> str:
+    for candidate in _candidate_probe_urls():
+        if _probe_live_pg_url(candidate):
+            os.environ["MGRDB_PG_TEST_URL"] = candidate
+            return candidate
+    configured = os.environ.get("MGRDB_PG_TEST_URL", "").strip()
+    if configured:
+        pytest.fail(f"MGRDB_PG_TEST_URL is set but not reachable: {configured!r}")
+    url = _start_docker_pgvector()
+    os.environ["MGRDB_PG_TEST_URL"] = url
     return url
 
 
@@ -297,15 +429,22 @@ def _prepare_source(pair: RestoreDrillDatabases) -> RestoreDrillFixture:
         return _seed_source(conn)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def pg_test_url() -> str:
-    return _require_mgrdb_pg_test_url()
+    _require_pg_client_tools()
+    url = _resolve_pg_test_url()
+    container_started = _DOCKER_CONTAINER_ID is not None
+    try:
+        yield url
+    finally:
+        if container_started:
+            _stop_docker_pgvector()
 
 
 def test_create_pair_drops_source_when_target_create_fails(
-    pg_test_url: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pg_test_url = "postgresql://postgres:postgres@127.0.0.1:5432/postgres"
     psycopg = pytest.importorskip("psycopg")
     executed: list[str] = []
 
