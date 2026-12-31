@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import shutil
 import socket
@@ -25,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 ACCELERATED_DEPLOYMENT_NAME = "schedule-serving-smoke-news"
 ACCELERATED_HEADLINE = "Issue 2114 schedule serving smoke headline"
+DOCUMENTED_ETL_SERVE_CMD = ["python", "-m", "etl.serve_schedules"]
+SCHEDULE_SMOKE_TIMEOUT_SECONDS = 120.0
 
 
 class _StubRssHandler(BaseHTTPRequestHandler):
@@ -131,6 +134,13 @@ def test_disabled_deployments_absent_and_enabled_deployments_served_once(
     assert set(all_names) == set(serve_schedules.DEPLOYMENT_REGISTRY)
 
 
+def test_documented_compose_and_dockerfile_serve_schedules_command() -> None:
+    dockerfile = (ROOT / "etl" / "Dockerfile").read_text(encoding="utf-8")
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert 'CMD ["python", "-m", "etl.serve_schedules"]' in dockerfile
+    assert 'command: ["python", "-m", "etl.serve_schedules"]' in compose
+
+
 def test_default_served_deployments_keep_shipped_crons() -> None:
     edgar = serve_schedules.DEPLOYMENT_REGISTRY["edgar-nightly"][0]
     news = serve_schedules.DEPLOYMENT_REGISTRY["news-hourly"][0]
@@ -188,7 +198,7 @@ def _wait_for_scheduled_news_ingestion(
     db_path: Path,
     headline: str,
     scheduler_log: Path,
-    timeout: float = 120.0,
+    timeout: float = SCHEDULE_SMOKE_TIMEOUT_SECONDS,
 ) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -309,6 +319,7 @@ def _schedule_smoke_once(*, db_path: Path) -> int:
         rss_server.shutdown()
 
 
+@pytest.mark.integration
 def test_accelerated_schedule_writes_fixture_news_record(disposable_sqlite_db: Path) -> None:
     count = _schedule_smoke_once(db_path=disposable_sqlite_db)
     assert count == 1
@@ -320,6 +331,7 @@ def test_accelerated_schedule_writes_fixture_news_record(disposable_sqlite_db: P
     assert row == (ACCELERATED_HEADLINE, "rss")
 
 
+@pytest.mark.integration
 def test_deliberate_break_stopping_scheduler_prevents_new_records(
     disposable_sqlite_db: Path,
 ) -> None:
@@ -387,10 +399,11 @@ def test_deliberate_break_stopping_scheduler_prevents_new_records(
         rss_server.shutdown()
 
 
-@pytest.mark.skipif(shutil.which("docker") is None, reason="docker not available")
-def test_scheduler_image_documented_command_exposes_default_schedules() -> None:
-    compose = shutil.which("docker")
-    assert compose is not None
+def _docker_compose_binary() -> str | None:
+    return shutil.which("docker")
+
+
+def _build_etl_scheduler_image(compose: str) -> None:
     build = subprocess.run(
         [compose, "compose", "build", "etl"],
         cwd=ROOT,
@@ -401,6 +414,50 @@ def test_scheduler_image_documented_command_exposes_default_schedules() -> None:
     if build.returncode != 0:
         pytest.skip(f"docker compose build etl unavailable: {build.stderr[:300]}")
 
+
+def _etl_service_image_reference(compose: str) -> str:
+    listed = subprocess.run(
+        [compose, "compose", "config", "--images"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    for line in listed.stdout.splitlines():
+        name = line.strip()
+        if name.endswith("-etl"):
+            return name
+    raise AssertionError("No etl service image in docker compose config --images")
+
+
+def _etl_image_id(compose: str) -> str:
+    image_ref = _etl_service_image_reference(compose)
+    inspected = subprocess.run(
+        ["docker", "image", "inspect", image_ref, "--format", "{{.Id}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    image_id = inspected.stdout.strip()
+    if not image_id:
+        raise AssertionError(f"No image id for etl service image {image_ref!r}")
+    return image_id
+
+
+def _image_cmd(image_id: str) -> list[str]:
+    inspected = subprocess.run(
+        ["docker", "inspect", image_id, "--format", "{{json .Config.Cmd}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    cmd = json.loads(inspected.stdout)
+    if not isinstance(cmd, list):
+        raise AssertionError(f"Unexpected image Cmd type: {type(cmd)!r}")
+    return cmd
+
+
+def _assert_default_deployments_in_etl_container(compose: str) -> None:
     inspect_cmd = textwrap.dedent("""
         from etl.serve_schedules import deployments_to_serve
         deployments = deployments_to_serve()
@@ -415,13 +472,28 @@ def test_scheduler_image_documented_command_exposes_default_schedules() -> None:
         assert crons["news-hourly"] == "0 * * * *"
         """)
     run = subprocess.run(
-        [compose, "compose", "run", "--rm", "--no-deps", "etl", "python", "-c", inspect_cmd],
+        [compose, "compose", "run", "--rm", "--no-deps", "-T", "etl", "python", "-c", inspect_cmd],
         cwd=ROOT,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
-    assert "edgar-nightly" in run.stdout or run.returncode == 0
+    if run.returncode != 0:
+        raise AssertionError(
+            "etl container failed default deployment inspection:\n"
+            f"stdout={run.stdout}\nstderr={run.stderr}"
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(_docker_compose_binary() is None, reason="docker not available")
+def test_scheduler_image_documented_command_exposes_default_schedules() -> None:
+    compose = _docker_compose_binary()
+    assert compose is not None
+    _build_etl_scheduler_image(compose)
+    image_id = _etl_image_id(compose)
+    assert _image_cmd(image_id) == DOCUMENTED_ETL_SERVE_CMD
+    _assert_default_deployments_in_etl_container(compose)
 
 
 def test_schedule_serving_module_is_importable_without_side_effects() -> None:
