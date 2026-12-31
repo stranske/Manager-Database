@@ -91,18 +91,29 @@ def _server_major_from_url(url: str) -> int:
     return server_version_num // 10000
 
 
+def _safe_url_display(url: str) -> str:
+    return make_url(url).render_as_string(hide_password=True)
+
+
+def _pg_client_mismatch_message(server_major: int, mismatched: list[str]) -> str:
+    return (
+        "restore drill requires PostgreSQL client major version "
+        f"{server_major} for {', '.join(mismatched)}; install "
+        f"postgresql-client-{server_major} (PG 17+ dumps emit transaction_timeout "
+        "that PG 16 cannot restore)"
+    )
+
+
 def _require_pg_client_matches_server(server_major: int) -> None:
     mismatched: list[str] = []
     for tool in ("pg_dump", "pg_restore"):
         if _parse_pg_tool_major(tool) != server_major:
             mismatched.append(tool)
     if mismatched:
-        pytest.skip(
-            "restore drill requires PostgreSQL client major version "
-            f"{server_major} for {', '.join(mismatched)}; install "
-            f"postgresql-client-{server_major} (PG 17+ dumps emit transaction_timeout "
-            "that PG 16 cannot restore)"
-        )
+        message = _pg_client_mismatch_message(server_major, mismatched)
+        if os.environ.get("CI"):
+            pytest.fail(message)
+        pytest.skip(message)
 
 
 def _probe_live_pg_url(url: str, *, timeout_s: float = 3.0) -> bool:
@@ -125,7 +136,10 @@ def _probe_live_pg_url(url: str, *, timeout_s: float = 3.0) -> bool:
             last_error = exc
             time.sleep(0.25)
     if last_error is not None:
-        print(f"restore-drill postgres probe failed for {url!r}: {last_error}", flush=True)
+        print(
+            f"restore-drill postgres probe failed for {_safe_url_display(url)!r}: {last_error}",
+            flush=True,
+        )
     return False
 
 
@@ -207,13 +221,26 @@ def _start_docker_pgvector() -> str:
 def _stop_docker_pgvector() -> None:
     global _DOCKER_CONTAINER_ID
     container_id = _DOCKER_CONTAINER_ID
-    _DOCKER_CONTAINER_ID = None
     if not container_id:
         return
     docker = _docker_bin()
     if docker is None:
         return
-    subprocess.run([docker, "rm", "-f", container_id], check=False, capture_output=True)
+    proc = subprocess.run(
+        [docker, "rm", "-f", container_id],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "unknown docker error").strip()
+        print(
+            f"restore-drill failed to stop disposable pgvector container "
+            f"{container_id[:12]}: {err}",
+            flush=True,
+        )
+        return
+    _DOCKER_CONTAINER_ID = None
     print(f"restore-drill stopped disposable pgvector container {container_id[:12]}", flush=True)
 
 
@@ -225,7 +252,9 @@ def _resolve_pg_test_url() -> str:
             return candidate
     configured = os.environ.get("MGRDB_PG_TEST_URL", "").strip()
     if configured:
-        pytest.fail(f"MGRDB_PG_TEST_URL is set but not reachable: {configured!r}")
+        pytest.fail(
+            f"MGRDB_PG_TEST_URL is set but not reachable: {_safe_url_display(configured)!r}"
+        )
     _require_pg_client_matches_server(16)
     url = _start_docker_pgvector()
     os.environ["MGRDB_PG_TEST_URL"] = url
@@ -499,6 +528,58 @@ def test_create_pair_drops_source_when_target_create_fails(
     with pytest.raises(psycopg.Error, match="injected target create failure"):
         _create_pair(pg_test_url)
     assert any("DROP DATABASE" in sql and "_src_" in sql for sql in executed)
+
+
+def test_safe_url_display_hides_password() -> None:
+    url = "postgresql://mgruser:s3cr3tpass@db.example.com:5432/postgres"
+    rendered = _safe_url_display(url)
+    assert "s3cr3tpass" not in rendered
+    assert "mgruser" in rendered
+
+
+def test_pg_client_version_mismatch_skips_outside_ci(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(
+        "tests.test_restore_drill._parse_pg_tool_major",
+        lambda _tool: 17,
+    )
+    with pytest.raises(pytest.skip.Exception, match="postgresql-client-16"):
+        _require_pg_client_matches_server(16)
+
+
+def test_pg_client_version_mismatch_fails_in_ci(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setattr(
+        "tests.test_restore_drill._parse_pg_tool_major",
+        lambda _tool: 17,
+    )
+    with pytest.raises(pytest.fail.Exception, match="postgresql-client-16"):
+        _require_pg_client_matches_server(16)
+
+
+def test_stop_docker_pgvector_keeps_id_when_rm_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    global _DOCKER_CONTAINER_ID
+    container_id = "deadbeefdeadbeefdeadbeefdeadbeef"
+    _DOCKER_CONTAINER_ID = container_id
+    try:
+        monkeypatch.setattr(
+            "tests.test_restore_drill._docker_bin",
+            lambda: "/usr/bin/docker",
+        )
+
+        def _fake_rm(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            assert command[-1] == container_id
+            return subprocess.CompletedProcess(command, 1, "", "removal denied")
+
+        monkeypatch.setattr(subprocess, "run", _fake_rm)
+        _stop_docker_pgvector()
+        assert _DOCKER_CONTAINER_ID == container_id
+        assert "failed to stop" in capsys.readouterr().out
+    finally:
+        _DOCKER_CONTAINER_ID = None
 
 
 def test_restore_drill_round_trip_reads_manager_filing_holding_join(
