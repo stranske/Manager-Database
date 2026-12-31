@@ -590,7 +590,7 @@ starlette==1.11.2
     #   streamlit
 stranske-pdf-extract @ git+https://github.com/stranske/Workflows.git@a0ee3aa25c08d4eeb8e96dc6c8d7791930cd2d9a#subdirectory=packages/stranske_pdf_extract
     # via manager-database (pyproject.toml)
-streamlit==1.68.0
+streamlit==1.69.0
     # via
     #   manager-database (pyproject.toml)
     #   extra-streamlit-components
@@ -626,9 +626,7 @@ types-pyyaml==6.0.12.20261223
 typing-extensions==4.16.0
     # via
     #   alembic
-    #   altair
     #   anthropic
-    #   anyio
     #   beautifulsoup4
     #   fastapi
     #   langchain-core
@@ -685,7 +683,7 @@ uvicorn==0.58.0
     #   streamlit
 virtualenv==21.19.0
     # via pre-commit
-watchdog==7.1.1 ; sys_platform != 'darwin'
+watchdog==7.1.1 ; sys_platform != 'emscripten'
     # via streamlit
 watchfiles==1.3.0
     # via pydocket
