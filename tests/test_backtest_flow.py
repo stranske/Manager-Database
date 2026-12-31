@@ -1269,3 +1269,53 @@ def test_same_day_new_holdings_amendment_respects_knowledge_cutoff(tmp_path):
     assert [
         r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 2), date(2024, 5, 1))
     ] == ["BBB"]
+
+
+def test_amendment_type_column_precedence_and_empty_payload_in_backtest(tmp_path):
+    """#2100: visible_reporting_filings and visible_holdings honor filings.amendment_type over payload."""
+    conn = _connect_with_amendment_payload(tmp_path)
+    conn.execute("ALTER TABLE filings ADD COLUMN amendment_type TEXT")
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T12:00:00Z")
+    # Conflicting metadata: column declares RESTATEMENT while payload claims NEW HOLDINGS.
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, "
+        "amendment_type, parsed_payload) "
+        "VALUES (11, 1, '13F-HR/A', '2024-03-31', '2024-05-05', 'us', 'RESTATEMENT', ?)",
+        (json.dumps({"amendment_type": "NEW HOLDINGS"}),),
+    )
+    _add_holding(conn, 11, "BBB000000", "BBB", 4_000_000.0, "2024-05-05T12:00:00Z")
+    # Column-only addition: column declares NEW HOLDINGS with empty payload.
+    conn.execute(
+        "INSERT INTO filings(filing_id, manager_id, type, period_end, filed_date, source, "
+        "amendment_type, parsed_payload) "
+        "VALUES (12, 1, '13F-HR/A', '2024-03-31', '2024-05-10', 'us', 'NEW HOLDINGS', NULL)"
+    )
+    _add_holding(conn, 12, "CCC000000", "CCC", 3_000_000.0, "2024-05-10T12:00:00Z")
+    _add_filing(conn, 13, "2024-06-30", "2024-08-01")
+    for cusip, ticker, value in [
+        ("AAA000000", "AAA", 5_100_000.0),
+        ("BBB000000", "BBB", 4_100_000.0),
+        ("CCC000000", "CCC", 3_100_000.0),
+    ]:
+        _add_holding(conn, 13, cusip, ticker, value, "2024-08-01T12:00:00Z")
+    conn.commit()
+
+    # Conflicting column wins over payload: filing 11 replaces baseline 10 and drops AAA.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 5)) == {date(2024, 3, 31): (11,)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 5))} == {"BBB"}
+
+    # Column-only NEW HOLDINGS with empty payload accumulates onto restatement 11.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 10)) == {date(2024, 3, 31): (11, 12)}
+    assert {r["resolved_ticker"] for r in visible_holdings(conn, 1, date(2024, 5, 10))} == {
+        "BBB",
+        "CCC",
+    }
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 10), date(2024, 5, 5))
+    ] == ["CCC"]
+
+    # At Q2, BBB and CCC carry from Q1 while AAA (dropped by restatement 11) is a genuine new buy.
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 8, 1), date(2024, 5, 10))
+    ] == ["AAA"]
