@@ -200,6 +200,7 @@ def _fired_alert(pg_conn: PgAlertFixture) -> FiredAlert:
 def test_ensure_alert_tables_creates_postgres_tables(pg_conn: PgAlertFixture):
     with pg_conn.conn.cursor() as cur:
         cur.execute("SAVEPOINT alert_table_contract")
+        cur.execute("DROP TABLE IF EXISTS activism_event_alert_pending")
         cur.execute("DROP TABLE IF EXISTS alert_delivery_attempts")
         cur.execute("DROP TABLE IF EXISTS alert_history")
         cur.execute("DROP TABLE IF EXISTS alert_rules")
