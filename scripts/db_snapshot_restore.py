@@ -164,6 +164,13 @@ def _database_url(env_name: str) -> str:
     return value
 
 
+def _restore_database_url(env_name: str) -> str:
+    value = os.getenv(env_name)
+    if value is None or not value.strip():
+        raise SystemExit(f"{env_name} is required")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -204,7 +211,7 @@ def main(argv: list[str] | None = None) -> int:
         _run_backup(database_url, args.bucket_uri, args.kms_key_id)
         return 0
 
-    database_url = _database_url(args.database_url_env)
+    database_url = _restore_database_url(args.database_url_env)
     plan = build_restore_plan(database_url=database_url, snapshot=args.snapshot_uri)
     if args.dry_run:
         _print_plan(plan)

@@ -59,6 +59,10 @@ The dry run prints a masked JSON plan and does not call `pg_dump` or `aws`.
 Restore into a disposable database first. Do not point the restore command at
 production until the owner has confirmed the target database may be replaced.
 
+Restore never falls back to `DB_URL`. Set the restore target explicitly (by
+default `DB_RESTORE_DATABASE_URL`, or the env name passed to
+`--database-url-env`).
+
 ```bash
 export DB_RESTORE_DATABASE_URL="postgresql://..."
 
