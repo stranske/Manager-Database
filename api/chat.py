@@ -672,10 +672,8 @@ def _context_filter_requested(context: dict[str, Any], *keys: str) -> bool:
     return False
 
 
-def _validated_holdings_filters(
-    context: dict[str, Any],
-) -> tuple[list[int] | None, list[str] | None, tuple[date, date] | None]:
-    """Normalize explicit holdings filters without silently widening their scope."""
+def _reject_unresolved_manager_filter(context: dict[str, Any]) -> None:
+    """Reject explicit manager selections that normalize to no usable IDs."""
     manager_ids = _normalize_manager_ids(context.get("manager_ids"))
     if _context_filter_requested(context, "manager_ids", "manager_id", "manager_name"):
         if not manager_ids:
@@ -683,6 +681,14 @@ def _validated_holdings_filters(
                 status_code=400,
                 detail="Manager filter did not resolve to any manager IDs",
             )
+
+
+def _validated_holdings_filters(
+    context: dict[str, Any],
+) -> tuple[list[int] | None, list[str] | None, tuple[date, date] | None]:
+    """Normalize explicit holdings filters without silently widening their scope."""
+    manager_ids = _normalize_manager_ids(context.get("manager_ids"))
+    _reject_unresolved_manager_filter(context)
 
     cusips = _normalize_cusips(context.get("cusips"))
     if _context_filter_requested(context, "cusips") and not cusips:
@@ -1018,6 +1024,9 @@ async def _run_chain(
             None,
             None,
         )
+
+    if chain_name in ("rag_search", "nl_query"):
+        _reject_unresolved_manager_filter(normalized_context)
 
     holdings_manager_ids: list[int] | None = None
     holdings_cusips: list[str] | None = None
