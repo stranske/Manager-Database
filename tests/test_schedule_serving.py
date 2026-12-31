@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -13,10 +14,14 @@ import sys
 import textwrap
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -24,10 +29,17 @@ from etl import serve_schedules
 
 ROOT = Path(__file__).resolve().parents[1]
 
-ACCELERATED_DEPLOYMENT_NAME = "schedule-serving-smoke-news"
 ACCELERATED_HEADLINE = "Issue 2114 schedule serving smoke headline"
+ACCELERATED_INTERVAL_SECONDS = 5
 DOCUMENTED_ETL_SERVE_CMD = ["python", "-m", "etl.serve_schedules"]
 SCHEDULE_SMOKE_TIMEOUT_SECONDS = 120.0
+
+
+@dataclass(frozen=True)
+class ScheduleSmokeEvidence:
+    flow_run_id: str
+    elapsed_seconds: float
+    fixture_row: tuple[Any, ...]
 
 
 class _StubRssHandler(BaseHTTPRequestHandler):
@@ -153,6 +165,41 @@ def test_opt_in_env_rejects_unknown_deployment_name() -> None:
         serve_schedules.parse_opt_in_deployment_names("not-a-real-deployment")
 
 
+def test_parse_opt_in_deployment_names_ignores_whitespace_and_empty_segments() -> None:
+    names = serve_schedules.parse_opt_in_deployment_names(" uk-nightly , data-quality , ,")
+    assert names == {"uk-nightly", "data-quality"}
+
+
+def test_main_serves_default_deployments_with_pause_on_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_serve(*deployments: Any, pause_on_shutdown: bool = False) -> None:
+        captured["deployments"] = deployments
+        captured["pause_on_shutdown"] = pause_on_shutdown
+
+    monkeypatch.setattr(serve_schedules, "serve", fake_serve)
+    monkeypatch.delenv(serve_schedules.OPT_IN_ENV_VAR, raising=False)
+    serve_schedules.main()
+    names = {deployment.name for deployment in captured["deployments"]}
+    assert names == serve_schedules.DEFAULT_DEPLOYMENT_NAMES
+    assert captured["pause_on_shutdown"] is True
+
+
+def test_main_serves_opt_in_deployments_when_env_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_serve(*deployments: Any, pause_on_shutdown: bool = False) -> None:
+        captured["deployments"] = deployments
+
+    monkeypatch.setattr(serve_schedules, "serve", fake_serve)
+    monkeypatch.setenv(serve_schedules.OPT_IN_ENV_VAR, "  uk-nightly , ,")
+    serve_schedules.main()
+    names = {deployment.name for deployment in captured["deployments"]}
+    assert names == serve_schedules.DEFAULT_DEPLOYMENT_NAMES | {"uk-nightly"}
+
+
 def _start_stub_rss_server(
     link: str,
     title: str,
@@ -166,6 +213,18 @@ def _start_stub_rss_server(
     return server, port
 
 
+def _update_stub_rss_feed(
+    rss_server: HTTPServer,
+    *,
+    link: str,
+    title: str,
+    pub_date: str,
+) -> int:
+    _StubRssHandler.rss_xml = _rss_xml(link=link, title=title, pub_date=pub_date)
+    port = rss_server.server_address[1]
+    return int(port)
+
+
 def _reserve_local_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -173,7 +232,6 @@ def _reserve_local_port() -> int:
 
 
 def _wait_for_prefect_api(api_url: str, timeout: float = 60.0) -> None:
-    os.environ["PREFECT_API_URL"] = api_url
     health_url = api_url.rstrip("/") + "/health"
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -186,6 +244,39 @@ def _wait_for_prefect_api(api_url: str, timeout: float = 60.0) -> None:
     raise AssertionError(f"Prefect API did not become healthy at {health_url}")
 
 
+def _prefect_post_json(api_url: str, path: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    request_url = api_url.rstrip("/") + path
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        request_url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        parsed = json.loads(response.read().decode("utf-8"))
+    if not isinstance(parsed, list):
+        raise AssertionError(f"Expected list response from {path}, got {type(parsed)!r}")
+    return parsed
+
+
+def _completed_flow_run_id_from_log(log_path: Path) -> str | None:
+    if not log_path.exists():
+        return None
+    contents = log_path.read_text(encoding="utf-8", errors="replace")
+    if "Finished in state Completed()" not in contents:
+        return None
+    for pattern in (
+        r"Flow run '([0-9a-f-]{36})'",
+        r"flow_run_id=([0-9a-f-]{36})",
+        r"([0-9a-f-]{36}).*Finished in state Completed\(\)",
+    ):
+        match = re.search(pattern, contents)
+        if match:
+            return match.group(1)
+    return "completed-run-logged"
+
+
 def _scheduler_log_shows_completed_run(log_path: Path) -> bool:
     if not log_path.exists():
         return False
@@ -193,23 +284,16 @@ def _scheduler_log_shows_completed_run(log_path: Path) -> bool:
     return "Finished in state Completed()" in contents
 
 
-def _wait_for_scheduled_news_ingestion(
-    *,
-    db_path: Path,
-    headline: str,
-    scheduler_log: Path,
-    timeout: float = SCHEDULE_SMOKE_TIMEOUT_SECONDS,
-) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if _count_news_headlines(db_path, headline) > 0 and _scheduler_log_shows_completed_run(
-            scheduler_log
-        ):
-            return
-        time.sleep(1)
-    if _count_news_headlines(db_path, headline) == 0:
-        raise AssertionError("Scheduled smoke did not persist the fixture news record")
-    raise AssertionError("Fixture news persisted but no completed Prefect flow run was observed")
+def _registered_deployment_crons(api_url: str) -> dict[str, str]:
+    deployments = _prefect_post_json(api_url, "/deployments/filter", {"limit": 50})
+    crons: dict[str, str] = {}
+    for item in deployments:
+        name = item.get("name")
+        schedule = item.get("schedule") or {}
+        cron = schedule.get("cron")
+        if isinstance(name, str) and isinstance(cron, str):
+            crons[name] = cron
+    return crons
 
 
 def _count_news_headlines(db_path: Path, headline: str) -> int:
@@ -221,14 +305,47 @@ def _count_news_headlines(db_path: Path, headline: str) -> int:
     return int(row[0])
 
 
-def _run_accelerated_scheduler(
+def _read_fixture_news_row(db_path: Path, headline: str) -> tuple[Any, ...]:
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT headline, source FROM news_items WHERE headline = ?",
+            (headline,),
+        ).fetchone()
+    if row is None:
+        raise AssertionError(f"No fixture news row for headline {headline!r}")
+    return row
+
+
+def _scheduler_child_script(*, interval_seconds: int) -> str:
+    return textwrap.dedent(f"""
+        from datetime import timedelta
+
+        import etl.serve_schedules as serve_schedules
+        from etl.news_flow import news_flow
+
+        _interval = {interval_seconds}
+
+        def deployments_to_serve(*, enable_all=False):
+            return [
+                news_flow.to_deployment(
+                    "news-hourly",
+                    interval=timedelta(seconds=_interval),
+                )
+            ]
+
+        serve_schedules.deployments_to_serve = deployments_to_serve
+        serve_schedules.main()
+        """)
+
+
+def _run_serve_schedules_scheduler(
     *,
     db_path: Path,
     prefect_home: Path,
     prefect_api_url: str,
     rss_port: int,
     scheduler_log: Path,
-    interval_seconds: int = 5,
+    interval_seconds: int = ACCELERATED_INTERVAL_SECONDS,
 ) -> subprocess.Popen[str]:
     env = os.environ.copy()
     env.update(
@@ -240,20 +357,9 @@ def _run_accelerated_scheduler(
             "PREFECT_API_URL": prefect_api_url,
         }
     )
-    script = textwrap.dedent(f"""
-        from datetime import timedelta
-        from prefect import serve
-        from etl.news_flow import news_flow
-
-        deployment = news_flow.to_deployment(
-            {ACCELERATED_DEPLOYMENT_NAME!r},
-            interval=timedelta(seconds={interval_seconds}),
-        )
-        serve(deployment, pause_on_shutdown=False)
-        """)
     log_handle = scheduler_log.open("w", encoding="utf-8")
     return subprocess.Popen(
-        [sys.executable, "-c", script],
+        [sys.executable, "-c", _scheduler_child_script(interval_seconds=interval_seconds)],
         env=env,
         cwd=ROOT,
         stdout=log_handle,
@@ -262,8 +368,102 @@ def _run_accelerated_scheduler(
     )
 
 
-def _schedule_smoke_once(*, db_path: Path) -> int:
-    prefect_home = db_path.parent / "prefect_home"
+def _stop_scheduler(proc: subprocess.Popen[str] | None, *, timeout: float = 15.0) -> None:
+    if proc is None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=timeout)
+
+
+def _wait_for_scheduled_news_ingestion(
+    *,
+    db_path: Path,
+    headline: str,
+    scheduler_log: Path,
+    deadline: float,
+) -> ScheduleSmokeEvidence:
+    started = time.monotonic()
+    while time.monotonic() < deadline:
+        flow_run_id = _completed_flow_run_id_from_log(scheduler_log)
+        if (
+            _count_news_headlines(db_path, headline) > 0
+            and flow_run_id
+            and _scheduler_log_shows_completed_run(scheduler_log)
+        ):
+            row = _read_fixture_news_row(db_path, headline)
+            elapsed = time.monotonic() - started
+            return ScheduleSmokeEvidence(
+                flow_run_id=flow_run_id,
+                elapsed_seconds=elapsed,
+                fixture_row=row,
+            )
+        time.sleep(1)
+    if _count_news_headlines(db_path, headline) == 0:
+        raise AssertionError("Scheduled smoke did not persist the fixture news record")
+    raise AssertionError("Fixture news persisted but no completed Prefect flow run was observed")
+
+
+def _start_prefect_server(prefect_home: Path, prefect_api_url: str) -> subprocess.Popen[str]:
+    prefect_port = urllib.parse.urlparse(prefect_api_url).port
+    if prefect_port is None:
+        raise AssertionError(f"Could not parse port from Prefect API URL {prefect_api_url!r}")
+    base_env = os.environ.copy()
+    base_env.update({"PREFECT_HOME": str(prefect_home), "PREFECT_API_URL": prefect_api_url})
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "prefect",
+            "server",
+            "start",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(prefect_port),
+        ],
+        env=base_env,
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+    )
+
+
+def _run_accelerated_smoke(
+    *,
+    db_path: Path,
+    headline: str,
+    prefect_home: Path,
+    prefect_api_url: str,
+    rss_server: HTTPServer,
+    rss_port: int,
+    scheduler_log: Path,
+    deadline: float,
+) -> tuple[ScheduleSmokeEvidence, subprocess.Popen[str]]:
+    scheduler_proc = _run_serve_schedules_scheduler(
+        db_path=db_path,
+        prefect_home=prefect_home,
+        prefect_api_url=prefect_api_url,
+        rss_port=rss_port,
+        scheduler_log=scheduler_log,
+    )
+    evidence = _wait_for_scheduled_news_ingestion(
+        db_path=db_path,
+        headline=headline,
+        scheduler_log=scheduler_log,
+        deadline=deadline,
+    )
+    return evidence, scheduler_proc
+
+
+@pytest.mark.integration
+@pytest.mark.nightly
+def test_accelerated_schedule_writes_fixture_news_record(disposable_sqlite_db: Path) -> None:
+    deadline = time.monotonic() + SCHEDULE_SMOKE_TIMEOUT_SECONDS
+    prefect_home = disposable_sqlite_db.parent / "prefect_home"
     if prefect_home.exists():
         shutil.rmtree(prefect_home)
     prefect_home.mkdir()
@@ -273,63 +473,36 @@ def _schedule_smoke_once(*, db_path: Path) -> int:
 
     prefect_port = _reserve_local_port()
     prefect_api_url = f"http://127.0.0.1:{prefect_port}/api"
-    base_env = os.environ.copy()
-    base_env["PREFECT_HOME"] = str(prefect_home)
-    base_env["PREFECT_API_URL"] = prefect_api_url
-    server_proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "prefect",
-            "server",
-            "start",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(prefect_port),
-        ],
-        env=base_env,
-        cwd=ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-    )
-    scheduler_log = db_path.parent / "scheduler.log"
+    server_proc = _start_prefect_server(prefect_home, prefect_api_url)
+    scheduler_log = disposable_sqlite_db.parent / "scheduler.log"
     scheduler_proc: subprocess.Popen[str] | None = None
     try:
         _wait_for_prefect_api(prefect_api_url)
-        scheduler_proc = _run_accelerated_scheduler(
-            db_path=db_path,
+        evidence, scheduler_proc = _run_accelerated_smoke(
+            db_path=disposable_sqlite_db,
+            headline=ACCELERATED_HEADLINE,
             prefect_home=prefect_home,
             prefect_api_url=prefect_api_url,
+            rss_server=rss_server,
             rss_port=rss_port,
             scheduler_log=scheduler_log,
+            deadline=deadline,
         )
-        _wait_for_scheduled_news_ingestion(
-            db_path=db_path,
-            headline=ACCELERATED_HEADLINE,
-            scheduler_log=scheduler_log,
+        assert evidence.fixture_row == (ACCELERATED_HEADLINE, "rss")
+        assert evidence.elapsed_seconds <= SCHEDULE_SMOKE_TIMEOUT_SECONDS
+        print(
+            "schedule-smoke evidence:",
+            {
+                "flow_run_id": evidence.flow_run_id,
+                "elapsed_seconds": round(evidence.elapsed_seconds, 2),
+                "fixture_row": evidence.fixture_row,
+            },
         )
-        return _count_news_headlines(db_path, ACCELERATED_HEADLINE)
     finally:
-        if scheduler_proc is not None:
-            scheduler_proc.terminate()
-            scheduler_proc.wait(timeout=15)
+        _stop_scheduler(scheduler_proc)
         server_proc.terminate()
         server_proc.wait(timeout=15)
         rss_server.shutdown()
-
-
-@pytest.mark.integration
-@pytest.mark.nightly
-def test_accelerated_schedule_writes_fixture_news_record(disposable_sqlite_db: Path) -> None:
-    count = _schedule_smoke_once(db_path=disposable_sqlite_db)
-    assert count == 1
-    with sqlite3.connect(disposable_sqlite_db) as conn:
-        row = conn.execute(
-            "SELECT headline, source FROM news_items WHERE headline = ?",
-            (ACCELERATED_HEADLINE,),
-        ).fetchone()
-    assert row == (ACCELERATED_HEADLINE, "rss")
 
 
 @pytest.mark.integration
@@ -337,72 +510,87 @@ def test_accelerated_schedule_writes_fixture_news_record(disposable_sqlite_db: P
 def test_deliberate_break_stopping_scheduler_prevents_new_records(
     disposable_sqlite_db: Path,
 ) -> None:
-    assert _schedule_smoke_once(db_path=disposable_sqlite_db) == 1
-
+    smoke_deadline = time.monotonic() + SCHEDULE_SMOKE_TIMEOUT_SECONDS
     prefect_home = disposable_sqlite_db.parent / "prefect_break_home"
     if prefect_home.exists():
         shutil.rmtree(prefect_home)
     prefect_home.mkdir()
 
-    second_link = f"http://schedule-serving-smoke.example/article-{time.time_ns()}"
-    rss_server, rss_port = _start_stub_rss_server(
-        second_link,
-        f"{ACCELERATED_HEADLINE} second",
-        pub_date="Thu, 01 Jan 2026 12:00:00 GMT",
-    )
+    first_link = f"http://schedule-serving-smoke.example/article-{time.time_ns()}"
+    rss_server, rss_port = _start_stub_rss_server(first_link, ACCELERATED_HEADLINE)
+    second_headline = f"{ACCELERATED_HEADLINE} second"
+
     prefect_port = _reserve_local_port()
     prefect_api_url = f"http://127.0.0.1:{prefect_port}/api"
-    base_env = os.environ.copy()
-    base_env.update({"PREFECT_HOME": str(prefect_home), "PREFECT_API_URL": prefect_api_url})
-    server_proc = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "prefect",
-            "server",
-            "start",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(prefect_port),
-        ],
-        env=base_env,
-        cwd=ROOT,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-    )
+    server_proc = _start_prefect_server(prefect_home, prefect_api_url)
+    scheduler_log = disposable_sqlite_db.parent / "scheduler.log"
     scheduler_proc: subprocess.Popen[str] | None = None
     try:
         _wait_for_prefect_api(prefect_api_url)
-        time.sleep(15)
-        assert _count_news_headlines(disposable_sqlite_db, f"{ACCELERATED_HEADLINE} second") == 0
+        evidence, scheduler_proc = _run_accelerated_smoke(
+            db_path=disposable_sqlite_db,
+            headline=ACCELERATED_HEADLINE,
+            prefect_home=prefect_home,
+            prefect_api_url=prefect_api_url,
+            rss_server=rss_server,
+            rss_port=rss_port,
+            scheduler_log=scheduler_log,
+            deadline=smoke_deadline,
+        )
+        assert evidence.fixture_row == (ACCELERATED_HEADLINE, "rss")
 
-        scheduler_log = disposable_sqlite_db.parent / "scheduler-second.log"
-        scheduler_proc = _run_accelerated_scheduler(
+        _stop_scheduler(scheduler_proc)
+        scheduler_proc = None
+
+        second_link = f"http://schedule-serving-smoke.example/article-{time.time_ns()}"
+        _update_stub_rss_feed(
+            rss_server,
+            link=second_link,
+            title=second_headline,
+            pub_date="Thu, 01 Jan 2026 12:00:00 GMT",
+        )
+
+        stale_deadline = time.monotonic() + (ACCELERATED_INTERVAL_SECONDS * 3)
+        while time.monotonic() < stale_deadline:
+            if _count_news_headlines(disposable_sqlite_db, second_headline) > 0:
+                raise AssertionError("Second headline appeared while scheduler was stopped")
+            time.sleep(1)
+
+        with pytest.raises(AssertionError, match="did not persist the fixture news record"):
+            _wait_for_scheduled_news_ingestion(
+                db_path=disposable_sqlite_db,
+                headline=second_headline,
+                scheduler_log=disposable_sqlite_db.parent / "scheduler-stopped.log",
+                deadline=time.monotonic() + ACCELERATED_INTERVAL_SECONDS * 2,
+            )
+
+        scheduler_proc = _run_serve_schedules_scheduler(
             db_path=disposable_sqlite_db,
             prefect_home=prefect_home,
             prefect_api_url=prefect_api_url,
             rss_port=rss_port,
-            scheduler_log=scheduler_log,
+            scheduler_log=disposable_sqlite_db.parent / "scheduler-second.log",
         )
-        _wait_for_scheduled_news_ingestion(
+        recovery = _wait_for_scheduled_news_ingestion(
             db_path=disposable_sqlite_db,
-            headline=f"{ACCELERATED_HEADLINE} second",
-            scheduler_log=scheduler_log,
+            headline=second_headline,
+            scheduler_log=disposable_sqlite_db.parent / "scheduler-second.log",
+            deadline=time.monotonic() + SCHEDULE_SMOKE_TIMEOUT_SECONDS,
         )
         assert _count_news_headlines(disposable_sqlite_db, ACCELERATED_HEADLINE) == 1
-        assert _count_news_headlines(disposable_sqlite_db, f"{ACCELERATED_HEADLINE} second") == 1
+        assert _count_news_headlines(disposable_sqlite_db, second_headline) == 1
+        assert recovery.fixture_row == (second_headline, "rss")
     finally:
-        if scheduler_proc is not None:
-            scheduler_proc.terminate()
-            scheduler_proc.wait(timeout=15)
+        _stop_scheduler(scheduler_proc)
         server_proc.terminate()
         server_proc.wait(timeout=15)
         rss_server.shutdown()
 
 
 def _docker_compose_binary() -> str | None:
-    return shutil.which("docker")
+    if shutil.which("docker") is None:
+        return None
+    return shutil.which("docker-compose") or shutil.which("docker")
 
 
 def _build_etl_scheduler_image(compose: str) -> None:
@@ -413,8 +601,7 @@ def _build_etl_scheduler_image(compose: str) -> None:
         capture_output=True,
         text=True,
     )
-    if build.returncode != 0:
-        pytest.skip(f"docker compose build etl unavailable: {build.stderr[:300]}")
+    assert build.returncode == 0, f"docker compose build etl failed:\n{build.stderr[:500]}"
 
 
 def _etl_service_image_reference(compose: str) -> str:
@@ -459,32 +646,46 @@ def _image_cmd(image_id: str) -> list[str]:
     return cmd
 
 
-def _assert_default_deployments_in_etl_container(compose: str) -> None:
-    inspect_cmd = textwrap.dedent("""
-        from etl.serve_schedules import deployments_to_serve
-        deployments = deployments_to_serve()
-        names = sorted(deployment.name for deployment in deployments)
-        crons = {
-            deployment.name: deployment.schedules[0].schedule.cron
-            for deployment in deployments
-            if deployment.schedules
-        }
-        assert names == ["edgar-nightly", "news-hourly"], names
-        assert crons["edgar-nightly"] == "0 4 * * *"
-        assert crons["news-hourly"] == "0 * * * *"
-        """)
-    run = subprocess.run(
-        [compose, "compose", "run", "--rm", "--no-deps", "-T", "etl", "python", "-c", inspect_cmd],
-        cwd=ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if run.returncode != 0:
-        raise AssertionError(
-            "etl container failed default deployment inspection:\n"
-            f"stdout={run.stdout}\nstderr={run.stderr}"
-        )
+def _prefect_api_url_for_container(prefect_port: int) -> tuple[str, list[str]]:
+    if sys.platform == "linux":
+        return f"http://127.0.0.1:{prefect_port}/api", ["--network=host"]
+    host_url = f"http://host.docker.internal:{prefect_port}/api"
+    return host_url, ["--add-host=host.docker.internal:host-gateway"]
+
+
+def _start_etl_scheduler_container(
+    image_id: str,
+    *,
+    prefect_api_url: str,
+    extra_run_args: list[str],
+) -> str:
+    env_pairs = [
+        "DB_PATH=/tmp/schedule_serving.db",
+        "NEWS_SOURCES=rss",
+        "NEWS_RSS_FEEDS=http://127.0.0.1:9/feed.xml",
+        f"PREFECT_API_URL={prefect_api_url}",
+    ]
+    run_cmd = ["docker", "run", "-d", *extra_run_args]
+    for pair in env_pairs:
+        run_cmd.extend(["-e", pair])
+    run_cmd.append(image_id)
+    container_id = subprocess.check_output(run_cmd, text=True).strip()
+    if not container_id:
+        raise AssertionError("docker run did not return a container id")
+    return container_id
+
+
+def _wait_for_registered_default_crons(api_url: str, timeout: float = 90.0) -> dict[str, str]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            crons = _registered_deployment_crons(api_url)
+        except (OSError, urllib.error.URLError, AssertionError):
+            crons = {}
+        if crons.get("edgar-nightly") == "0 4 * * *" and crons.get("news-hourly") == "0 * * * *":
+            return crons
+        time.sleep(2)
+    raise AssertionError(f"Default deployment crons not registered at {api_url}: {crons!r}")
 
 
 @pytest.mark.integration
@@ -496,8 +697,41 @@ def test_scheduler_image_documented_command_exposes_default_schedules() -> None:
     _build_etl_scheduler_image(compose)
     image_id = _etl_image_id(compose)
     assert _image_cmd(image_id) == DOCUMENTED_ETL_SERVE_CMD
-    _assert_default_deployments_in_etl_container(compose)
+
+    prefect_home = ROOT / ".pytest_cache" / "prefect_scheduler_image_home"
+    if prefect_home.exists():
+        shutil.rmtree(prefect_home)
+    prefect_home.mkdir(parents=True)
+
+    prefect_port = _reserve_local_port()
+    prefect_api_url = f"http://127.0.0.1:{prefect_port}/api"
+    server_proc = _start_prefect_server(prefect_home, prefect_api_url)
+    container_id = ""
+    try:
+        _wait_for_prefect_api(prefect_api_url)
+        container_prefect_url, extra_args = _prefect_api_url_for_container(prefect_port)
+        container_id = _start_etl_scheduler_container(
+            image_id,
+            prefect_api_url=container_prefect_url,
+            extra_run_args=extra_args,
+        )
+        crons = _wait_for_registered_default_crons(prefect_api_url)
+        print("etl-image-startup crons:", crons)
+    finally:
+        if container_id:
+            subprocess.run(["docker", "rm", "-f", container_id], check=False)
+        server_proc.terminate()
+        server_proc.wait(timeout=15)
 
 
-def test_schedule_serving_module_is_importable_without_side_effects() -> None:
+def test_serve_schedules_import_does_not_call_serve(monkeypatch: pytest.MonkeyPatch) -> None:
+    import prefect
+
+    called: list[Any] = []
+
+    def unexpected_serve(*_args: Any, **_kwargs: Any) -> None:
+        called.append(True)
+
+    monkeypatch.setattr(prefect, "serve", unexpected_serve)
     importlib.reload(serve_schedules)
+    assert called == []

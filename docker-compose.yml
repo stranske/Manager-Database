@@ -67,7 +67,18 @@ services:
       <<: [*shared-db-env, *shared-minio-env]
       PREFECT_API_URL: http://prefect:4200/api
       UK_COMPANY_NUMBERS: ${UK_COMPANY_NUMBERS:-}
+      COMPANIES_HOUSE_API_KEY: ${COMPANIES_HOUSE_API_KEY:-}
       ETL_OPT_IN_DEPLOYMENTS: ${ETL_OPT_IN_DEPLOYMENTS:-}
+      DIGEST_EMAIL_TO: ${DIGEST_EMAIL_TO:-}
+      DIGEST_EMAIL_FROM: ${DIGEST_EMAIL_FROM:-}
+      DIGEST_DRY_RUN: ${DIGEST_DRY_RUN:-}
+      DIGEST_LOOKBACK_HOURS: ${DIGEST_LOOKBACK_HOURS:-}
+      LOCAL_TZ: ${LOCAL_TZ:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      SENDGRID_API_KEY: ${SENDGRID_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     depends_on:
       prefect:
         condition: service_healthy

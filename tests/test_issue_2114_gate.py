@@ -34,6 +34,7 @@ ISSUE_2114_DELIBERATE_BREAK_TEST = "test_deliberate_break_stopping_scheduler_pre
 ISSUE_2114_DOCKER_IMAGE_CMD_TEST = (
     "test_scheduler_image_documented_command_exposes_default_schedules"
 )
+ISSUE_2114_MAIN_ENTRYPOINT_TEST = "test_main_serves_default_deployments_with_pause_on_shutdown"
 
 
 def _run_schedule_serving_pytest(extra_args: list[str]) -> None:
@@ -58,6 +59,7 @@ def test_issue_2114_recorded_acceptance_callables_exist() -> None:
         ISSUE_2114_ACCELERATED_SMOKE_TEST,
         ISSUE_2114_DELIBERATE_BREAK_TEST,
         ISSUE_2114_DOCKER_IMAGE_CMD_TEST,
+        ISSUE_2114_MAIN_ENTRYPOINT_TEST,
     ):
         assert callable(getattr(schedule_serving_tests, name))
 

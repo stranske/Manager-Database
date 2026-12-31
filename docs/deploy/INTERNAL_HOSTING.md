@@ -20,6 +20,12 @@ The compose stack (`docker-compose.yml`) already defines every service needed:
 | `prefect` | `prefect server start` | 4200 | Local Prefect API/scheduler (`PREFECT_API_URL` for workers) |
 | `etl`   | `python -m etl.serve_schedules` | — | Default EDGAR/news Prefect schedules (`ETL_OPT_IN_DEPLOYMENTS` for opt-ins) |
 | `api`   | `uvicorn api.chat:app` | 8000 | Deterministic + chat API |
+
+`docker-compose.yml` forwards the documented opt-in prerequisite variables (digest
+email settings, Companies House API key, alert mailer keys, `LOCAL_TZ`, and related
+LLM credentials) into `etl` with empty defaults. For production secrets, add a
+`docker-compose.override.yml` that sets the same keys under `services.etl.environment`
+or point `etl` at an `env_file` so host exports reach the container.
 | `ui`    | Streamlit | 8501 | Analyst browser UI |
 
 The `api` service has a healthcheck and the deterministic routes

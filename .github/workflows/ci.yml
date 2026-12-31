@@ -66,6 +66,23 @@ jobs:
       - name: Run backtest acceptance against PostgreSQL
         run: python -m pytest -q tests/test_backtest_flow.py tests/test_schema_postgres_bootstrap.py
 
+  prefect-schedule-serving:
+    name: Prefect schedule serving smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+      - name: Install test dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Run schedule serving acceptance tests
+        run: |
+          python -m pytest -q tests/test_schedule_serving.py -m 'not integration and not nightly'
+          python -m pytest -q -rs tests/test_schedule_serving.py -m 'integration and nightly'
+
   golden:
     name: Golden offline gate
     runs-on: ubuntu-latest

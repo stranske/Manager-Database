@@ -18,7 +18,9 @@ on:
       - 'api/Dockerfile'
       - 'ui/Dockerfile'
       - 'etl/Dockerfile'
+      - 'etl/serve_schedules.py'
       - 'requirements.txt'
+      - 'requirements.lock'
       - 'docker-compose.yml'
       - '.github/workflows/pr-container-smoke.yml'
 
@@ -65,6 +67,59 @@ jobs:
       - name: Run pip check for ui
         run: |
           docker compose run --rm --no-deps --entrypoint python ui -m pip check
+
+      - name: Run pip check for etl
+        run: |
+          docker compose run --rm --no-deps --entrypoint python etl -m pip check
+
+      - name: Verify etl image CMD serves Prefect schedules
+        run: |
+          set -euo pipefail
+          image_id=""
+          while IFS= read -r name; do
+            if [[ "$name" == *-etl ]]; then
+              image_id="$name"
+              break
+            fi
+          done < <(docker compose config --images)
+          if [[ -z "$image_id" ]]; then
+            echo "No etl service image in docker compose config --images" >&2
+            exit 1
+          fi
+          python - "$image_id" <<'PYTHON'
+          import json
+          import subprocess
+          import sys
+
+          image_id = sys.argv[1]
+          inspected = subprocess.run(
+              ["docker", "image", "inspect", image_id, "--format", "{{json .Config.Cmd}}"],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          cmd = json.loads(inspected.stdout)
+          assert cmd == ["python", "-m", "etl.serve_schedules"], cmd
+          print(f"etl image CMD OK: {cmd}")
+          PYTHON
+
+      - name: Verify default Prefect deployments in etl container
+        run: |
+          docker compose run --rm --no-deps -T etl python - <<'PYTHON'
+          from etl.serve_schedules import deployments_to_serve
+
+          deployments = deployments_to_serve()
+          names = sorted(deployment.name for deployment in deployments)
+          crons = {
+              deployment.name: deployment.schedules[0].schedule.cron
+              for deployment in deployments
+              if deployment.schedules
+          }
+          assert names == ["edgar-nightly", "news-hourly"], names
+          assert crons["edgar-nightly"] == "0 4 * * *"
+          assert crons["news-hourly"] == "0 * * * *"
+          print("default deployments:", names, crons)
+          PYTHON
 
       - name: Check package versions for api and ui
         run: |

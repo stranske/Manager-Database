@@ -155,7 +155,10 @@ Feel free to open issues or pull requests as you iterate.
    The `etl` service runs `python -m etl.serve_schedules` with `PREFECT_API_URL` pointed at
    the local `prefect` server. Opt in to additional deployments with
    `ETL_OPT_IN_DEPLOYMENTS` (comma-separated Prefect deployment names). Each opt-in name and
-   its prerequisites are documented in `etl/serve_schedules.py`.
+   its prerequisites are documented in `etl/serve_schedules.py`. Compose forwards the
+   documented prerequisite environment variables into `etl` (empty when unset). For site-specific
+   secrets or overrides, add a `docker-compose.override.yml` (or `docker compose --env-file`) that
+   sets the same variables under the `etl` service `environment` block or via `env_file`.
    Use `python etl/edgar_flow.py` or `python etl/news_flow.py` for one-off manual runs.
 
    The UK Companies House adapter uses HTTP Basic auth for live filing-history
