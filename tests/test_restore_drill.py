@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -69,6 +71,37 @@ def _require_pg_client_tools() -> None:
         pytest.fail(
             "restore drill requires PostgreSQL client tools on PATH "
             f"(missing: {', '.join(missing)})"
+        )
+
+
+def _parse_pg_tool_major(tool: str) -> int:
+    proc = subprocess.run([tool, "--version"], capture_output=True, text=True, check=True)
+    match = re.search(r"\(PostgreSQL\)\s+(\d+)", proc.stdout)
+    if not match:
+        pytest.fail(f"restore drill could not parse {tool} version from: {proc.stdout!r}")
+    return int(match.group(1))
+
+
+def _server_major_from_url(url: str) -> int:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(url, connect_timeout=5) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SHOW server_version_num")
+            server_version_num = int(cur.fetchone()[0])
+    return server_version_num // 10000
+
+
+def _require_pg_client_matches_server(server_major: int) -> None:
+    mismatched: list[str] = []
+    for tool in ("pg_dump", "pg_restore"):
+        if _parse_pg_tool_major(tool) != server_major:
+            mismatched.append(tool)
+    if mismatched:
+        pytest.skip(
+            "restore drill requires PostgreSQL client major version "
+            f"{server_major} for {', '.join(mismatched)}; install "
+            f"postgresql-client-{server_major} (PG 17+ dumps emit transaction_timeout "
+            "that PG 16 cannot restore)"
         )
 
 
@@ -188,10 +221,12 @@ def _resolve_pg_test_url() -> str:
     for candidate in _candidate_probe_urls():
         if _probe_live_pg_url(candidate):
             os.environ["MGRDB_PG_TEST_URL"] = candidate
+            _require_pg_client_matches_server(_server_major_from_url(candidate))
             return candidate
     configured = os.environ.get("MGRDB_PG_TEST_URL", "").strip()
     if configured:
         pytest.fail(f"MGRDB_PG_TEST_URL is set but not reachable: {configured!r}")
+    _require_pg_client_matches_server(16)
     url = _start_docker_pgvector()
     os.environ["MGRDB_PG_TEST_URL"] = url
     return url
@@ -430,7 +465,7 @@ def _prepare_source(pair: RestoreDrillDatabases) -> RestoreDrillFixture:
 
 
 @pytest.fixture(scope="session")
-def pg_test_url() -> str:
+def pg_test_url() -> Iterator[str]:
     _require_pg_client_tools()
     url = _resolve_pg_test_url()
     container_started = _DOCKER_CONTAINER_ID is not None
