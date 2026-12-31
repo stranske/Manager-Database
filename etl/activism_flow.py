@@ -567,8 +567,7 @@ async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tu
             "events_dispatched": dispatched,
         },
     )
-    if is_sqlite(conn):
-        conn.commit()
+    conn.commit()
     return pending_before, dispatched
 
 

@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+import etl.activism_flow as activism_flow
 import etl.edgar_flow as flow
 from alerts.channels import DeliveryResult, NotificationChannel
 from alerts.db import (
@@ -200,6 +201,7 @@ def _fired_alert(pg_conn: PgAlertFixture) -> FiredAlert:
 def test_ensure_alert_tables_creates_postgres_tables(pg_conn: PgAlertFixture):
     with pg_conn.conn.cursor() as cur:
         cur.execute("SAVEPOINT alert_table_contract")
+        cur.execute("DROP TABLE IF EXISTS activism_event_alert_pending")
         cur.execute("DROP TABLE IF EXISTS alert_delivery_attempts")
         cur.execute("DROP TABLE IF EXISTS alert_history")
         cur.execute("DROP TABLE IF EXISTS alert_rules")
@@ -291,6 +293,57 @@ async def test_fire_alerts_for_event_records_streamlit_channel(pg_conn: PgAlertF
 
     assert row is not None
     assert "streamlit" in row[0]
+
+
+@pytest.mark.asyncio
+async def test_pending_activism_drain_commits_on_caller_managed_postgres_connection(
+    pg_conn: PgAlertFixture, pg_url, psycopg_module, monkeypatch
+):
+    """Drained rows must be gone for other sessions, not only inside the drain transaction."""
+    conn = pg_conn.conn
+    assert conn.autocommit is False
+    monkeypatch.setattr(
+        activism_flow.alert_integration,
+        "build_configured_channels",
+        lambda: {"streamlit": MockStreamlitChannel()},
+    )
+    conn.execute(
+        "UPDATE alert_rules SET event_type = 'activism_event', condition_json = '{}'::jsonb"
+    )
+    filing_id = conn.execute(
+        """
+        INSERT INTO activism_filings(manager_id, filing_type, subject_company, filed_date, url)
+        VALUES (%s, 'SC 13D', 'Target Corp', '2026-04-15', 'https://example.test/13d')
+        RETURNING filing_id
+        """,
+        (pg_conn.manager_id,),
+    ).fetchone()[0]
+    event_id = conn.execute(
+        """
+        INSERT INTO activism_events(manager_id, filing_id, event_type, subject_company)
+        VALUES (%s, %s, 'initial_stake', 'Target Corp')
+        RETURNING event_id
+        """,
+        (pg_conn.manager_id, filing_id),
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO activism_event_alert_pending(event_id, rule_id, channel, detected_at) "
+        "VALUES (%s, %s, 'streamlit', '2026-04-15T00:00:00+00:00')",
+        (event_id, pg_conn.rule_id),
+    )
+    conn.commit()
+
+    with psycopg_module.connect(pg_url, autocommit=True) as reader:
+        pending_sql = "SELECT COUNT(*) FROM activism_event_alert_pending"
+        assert reader.execute(pending_sql).fetchone()[0] == 1
+
+        drained = await activism_flow._drain_pending_activism_event_alerts(conn, pg_conn.manager_id)
+
+        assert drained == (1, 1)
+        assert reader.execute(pending_sql).fetchone()[0] == 0
+        assert reader.execute("SELECT delivered_channels FROM alert_history").fetchall() == [
+            (["streamlit"],)
+        ]
 
 
 @pytest.mark.asyncio
