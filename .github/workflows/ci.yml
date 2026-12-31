@@ -18,10 +18,19 @@ name: CI
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - 'etl/serve_schedules.py'
+      - 'etl/Dockerfile'
+      - 'tests/test_schedule_serving.py'
+      - 'tests/test_issue_2114_gate.py'
+      - 'docker-compose.yml'
+      - '.github/workflows/ci.yml'
   workflow_dispatch:
 
 jobs:
   python:
+    if: github.event_name != 'pull_request'
     name: Python CI
     uses: stranske/Workflows/.github/workflows/reusable-10-ci-python.yml@main
     with:
@@ -32,6 +41,7 @@ jobs:
     secrets: inherit
 
   postgres-integration:
+    if: github.event_name != 'pull_request'
     name: Postgres chain integration
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -84,6 +94,7 @@ jobs:
           python -m pytest -q -rs tests/test_schedule_serving.py -m 'integration and nightly'
 
   golden:
+    if: github.event_name != 'pull_request'
     name: Golden offline gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -102,6 +113,7 @@ jobs:
         run: pytest -m golden -v
 
   docker-smoke:
+    if: github.event_name != 'pull_request'
     name: Docker stack smoke
     runs-on: ubuntu-latest
     timeout-minutes: 20
