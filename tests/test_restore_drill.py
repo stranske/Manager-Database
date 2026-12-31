@@ -104,6 +104,14 @@ def _pg_client_mismatch_message(server_major: int, mismatched: list[str]) -> str
     )
 
 
+def _restore_drill_strict_pg_client() -> bool:
+    return os.environ.get("MGRDB_RESTORE_DRILL_STRICT_PG_CLIENT", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def _require_pg_client_matches_server(server_major: int) -> None:
     mismatched: list[str] = []
     for tool in ("pg_dump", "pg_restore"):
@@ -111,7 +119,7 @@ def _require_pg_client_matches_server(server_major: int) -> None:
             mismatched.append(tool)
     if mismatched:
         message = _pg_client_mismatch_message(server_major, mismatched)
-        if os.environ.get("CI"):
+        if _restore_drill_strict_pg_client():
             pytest.fail(message)
         pytest.skip(message)
 
@@ -542,6 +550,14 @@ def test_safe_url_display_hides_password() -> None:
     assert "mgruser" in rendered
 
 
+def test_restore_drill_wired_into_postgres_integration_job() -> None:
+    """T4: postgres-integration must install matching PG 16 clients and run this module."""
+    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    assert "Run disposable Postgres restore drill" in ci_text
+    assert "postgresql-client-16" in ci_text
+    assert "tests/test_restore_drill.py" in ci_text
+
+
 def test_pg_client_version_mismatch_skips_outside_ci(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.setattr(
@@ -552,8 +568,8 @@ def test_pg_client_version_mismatch_skips_outside_ci(monkeypatch: pytest.MonkeyP
         _require_pg_client_matches_server(16)
 
 
-def test_pg_client_version_mismatch_fails_in_ci(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CI", "true")
+def test_pg_client_version_mismatch_fails_when_strict(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MGRDB_RESTORE_DRILL_STRICT_PG_CLIENT", "1")
     monkeypatch.setattr(
         "tests.test_restore_drill._parse_pg_tool_major",
         lambda _tool: 17,

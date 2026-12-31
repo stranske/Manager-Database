@@ -59,6 +59,7 @@ jobs:
           --health-retries 5
     env:
       MGRDB_PG_TEST_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      MGRDB_RESTORE_DRILL_STRICT_PG_CLIENT: "1"
       DOCUMENT_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7
