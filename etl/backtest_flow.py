@@ -431,11 +431,16 @@ def select_new_buys(
     # decision, without excluding re-entries from older reporting periods.
     if prior_date is not None:
         current_period = _coerce_date(current[0].get("_reporting_period"))
+        prior_filings = visible_reporting_filings(conn, manager_id, prior_date)
+        prior_authoritative_ids = {
+            filing_id for filing_ids in prior_filings.values() for filing_id in filing_ids
+        }
         already_disclosed = visible_holdings(conn, manager_id, prior_date)
         prior_keys.update(
             key
             for row in already_disclosed
-            if _coerce_date(row.get("_reporting_period")) == current_period
+            if int(row["filing_id"]) in prior_authoritative_ids
+            and _coerce_date(row.get("_reporting_period")) == current_period
             and (key := _security_key(row)) is not None
         )
 

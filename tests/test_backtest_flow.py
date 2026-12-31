@@ -1319,3 +1319,43 @@ def test_amendment_type_column_precedence_and_empty_payload_in_backtest(tmp_path
     assert [
         r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 8, 1), date(2024, 5, 10))
     ] == ["AAA"]
+
+
+def test_empty_replacement_then_new_holdings_and_empty_addition_preserve_authority(tmp_path):
+    """#2100: Empty replacement suppresses prior baseline in prior_date checks; empty NEW HOLDINGS preserves chain."""
+    conn = _connect_with_amendment_payload(tmp_path)
+    _add_filing(conn, 10, "2024-03-31", "2024-05-01")
+    _add_holding(conn, 10, "AAA000000", "AAA", 5_000_000.0, "2024-05-01T12:00:00Z")
+    # Empty replacement restatement wipes Q1 baseline AAA as of 2024-05-05.
+    _add_amendment_filing(conn, 11, "2024-03-31", "2024-05-05", amendment_type="RESTATEMENT")
+    # Later NEW HOLDINGS adds AAA back and introduces BBB.
+    _add_amendment_filing(conn, 12, "2024-03-31", "2024-05-10", amendment_type="NEW HOLDINGS")
+    _add_holding(conn, 12, "AAA000000", "AAA", 6_000_000.0, "2024-05-10T12:00:00Z")
+    _add_holding(conn, 12, "BBB000000", "BBB", 4_000_000.0, "2024-05-10T12:00:00Z")
+    # A subsequent empty NEW HOLDINGS amendment must not wipe out filings 11-12.
+    _add_amendment_filing(conn, 13, "2024-03-31", "2024-05-12", amendment_type="NEW HOLDINGS")
+    _add_filing(conn, 14, "2024-06-30", "2024-08-01")
+    _add_holding(conn, 14, "AAA000000", "AAA", 6_100_000.0, "2024-08-01T12:00:00Z")
+    _add_holding(conn, 14, "CCC000000", "CCC", 3_000_000.0, "2024-08-01T12:00:00Z")
+    conn.commit()
+
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 5)) == {date(2024, 3, 31): (11,)}
+    assert select_new_buys(conn, 1, date(2024, 5, 5), date(2024, 5, 1)) == []
+
+    # On 2024-05-10, AAA was NOT visible on prior_date 2024-05-05 (replaced by empty 11),
+    # so both AAA and BBB are newly disclosed by filing 12.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 10)) == {date(2024, 3, 31): (11, 12)}
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 5, 10), date(2024, 5, 5))
+    ] == ["AAA", "BBB"]
+
+    # Empty NEW HOLDINGS amendment 13 keeps (11, 12, 13) authoritative and triggers no new buys.
+    assert visible_reporting_filings(conn, 1, date(2024, 5, 12)) == {
+        date(2024, 3, 31): (11, 12, 13)
+    }
+    assert select_new_buys(conn, 1, date(2024, 5, 12), date(2024, 5, 10)) == []
+
+    # At Q2, AAA carries from filing 12 (not wiped by empty addition 13); only CCC is bought.
+    assert [
+        r["resolved_ticker"] for r in select_new_buys(conn, 1, date(2024, 8, 1), date(2024, 5, 12))
+    ] == ["CCC"]
