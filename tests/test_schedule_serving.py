@@ -320,6 +320,7 @@ def _schedule_smoke_once(*, db_path: Path) -> int:
 
 
 @pytest.mark.integration
+@pytest.mark.nightly
 def test_accelerated_schedule_writes_fixture_news_record(disposable_sqlite_db: Path) -> None:
     count = _schedule_smoke_once(db_path=disposable_sqlite_db)
     assert count == 1
@@ -332,6 +333,7 @@ def test_accelerated_schedule_writes_fixture_news_record(disposable_sqlite_db: P
 
 
 @pytest.mark.integration
+@pytest.mark.nightly
 def test_deliberate_break_stopping_scheduler_prevents_new_records(
     disposable_sqlite_db: Path,
 ) -> None:
@@ -486,6 +488,7 @@ def _assert_default_deployments_in_etl_container(compose: str) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.nightly
 @pytest.mark.skipif(_docker_compose_binary() is None, reason="docker not available")
 def test_scheduler_image_documented_command_exposes_default_schedules() -> None:
     compose = _docker_compose_binary()
