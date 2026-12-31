@@ -560,6 +560,7 @@ def test_restore_drill_wired_into_postgres_integration_job() -> None:
 
 def test_pg_client_version_mismatch_skips_outside_ci(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("MGRDB_RESTORE_DRILL_STRICT_PG_CLIENT", raising=False)
     monkeypatch.setattr(
         "tests.test_restore_drill._parse_pg_tool_major",
         lambda _tool: 17,
