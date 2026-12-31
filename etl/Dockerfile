@@ -5,8 +5,9 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY requirements.lock /tmp/requirements.lock
 RUN pip install --no-cache-dir -r /tmp/requirements.lock
-COPY pyproject.toml README.md config.py /app/
-COPY embeddings.py /app/
+COPY pyproject.toml README.md /app/
+# Root-level Python modules imported by ETL/adapters (not package dirs).
+COPY *.py /app/
 COPY adapters adapters
 COPY alerts alerts
 COPY utils utils
