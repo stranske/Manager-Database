@@ -331,12 +331,22 @@
         {
           "path": "etl/activism_flow.py",
           "function": "fetch_activism_filings",
-          "calls": "_stage_activism_event_alert_pending"
+          "calls": "_persist_new_activism_events_and_pending"
         },
         {
           "path": "etl/activism_flow.py",
           "function": "fetch_activism_filings",
           "calls": "_drain_pending_activism_event_alerts"
+        },
+        {
+          "path": "etl/activism_flow.py",
+          "function": "_drain_pending_activism_event_alerts",
+          "calls": "_backfill_missing_activism_event_alert_pending"
+        },
+        {
+          "path": "etl/activism_flow.py",
+          "function": "_backfill_missing_activism_event_alert_pending",
+          "calls": "_stage_activism_event_alert_pending"
         },
         {
           "path": "etl/activism_flow.py",
