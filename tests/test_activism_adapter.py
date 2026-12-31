@@ -149,28 +149,44 @@ async def test_reconstructed_activism_event_reuses_delivery_claims(
     monkeypatch.setattr(alert_models, "datetime", Clock)
     monkeypatch.setattr(alert_engine, "datetime", Clock)
     monkeypatch.setattr(activism_detection, "datetime", Clock)
-    insert_events = activism_flow.insert_activism_events
-    dispatch = activism_flow.fire_alerts_for_event
+    monkeypatch.setattr(activism_flow, "datetime", Clock)
+    dispatch = alert_integration.fire_alerts_for_event
     constructed: list[alert_models.AlertEvent] = []
 
-    def repeat_retained_event(conn, events):
-        nonlocal current
-        persisted = insert_events(conn, events)
-        retained = next(event for event in persisted if event.event_type == "initial_stake")
-        yield retained
-        current = start + timedelta(hours=1)
-        yield retained
-
-    async def record_dispatch(conn, alert):
+    async def record_dispatch(conn, alert, **kwargs):
         constructed.append(alert)
         if rewrite_alert_time:
             # Exercise key stability independently of the producer's retained timestamp.
             alert = alert.model_copy(update={"occurred_at": current})
-        return await dispatch(conn, alert)
+        return await dispatch(conn, alert, **kwargs)
 
-    monkeypatch.setattr(activism_flow, "insert_activism_events", repeat_retained_event)
-    monkeypatch.setattr(activism_flow, "fire_alerts_for_event", record_dispatch)
+    monkeypatch.setattr(alert_integration, "fire_alerts_for_event", record_dispatch)
     await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    current = start + timedelta(hours=1)
+    with closing(sqlite3.connect(db_path)) as conn:
+        retained_time = conn.execute(
+            "SELECT detected_at FROM activism_events WHERE event_type = 'initial_stake'"
+        ).fetchone()[0]
+        occurred_at = datetime.fromisoformat(str(retained_time)).replace(tzinfo=UTC)
+        replay = alert_models.AlertEvent(
+            event_type=activism_detection.ALERT_EVENT_TYPE,
+            manager_id=1,
+            payload={
+                "manager_id": 1,
+                "filing_id": 1,
+                "event_type": "initial_stake",
+                "subject_company": conn.execute(
+                    "SELECT subject_company FROM activism_events WHERE event_type = 'initial_stake'"
+                ).fetchone()[0],
+                "subject_cusip": "037833100",
+                "ownership_pct": 5.1,
+                "previous_pct": None,
+                "delta_pct": None,
+                "threshold_crossed": None,
+            },
+            occurred_at=occurred_at,
+        )
+        await record_dispatch(conn, replay)
 
     assert len(constructed) == 2
     assert constructed[0] is not constructed[1]
@@ -226,24 +242,40 @@ async def test_reconstructed_activism_splits_history_when_occurred_at_in_deliver
     monkeypatch.setattr(alert_models, "datetime", Clock)
     monkeypatch.setattr(alert_engine, "datetime", Clock)
     monkeypatch.setattr(activism_detection, "datetime", Clock)
-    insert_events = activism_flow.insert_activism_events
-    dispatch = activism_flow.fire_alerts_for_event
+    monkeypatch.setattr(activism_flow, "datetime", Clock)
+    dispatch = alert_integration.fire_alerts_for_event
 
-    def repeat_retained_event(conn, events):
-        nonlocal current
-        persisted = insert_events(conn, events)
-        retained = next(event for event in persisted if event.event_type == "initial_stake")
-        yield retained
-        current = start + timedelta(hours=1)
-        yield retained
-
-    async def record_dispatch(conn, alert):
+    async def record_dispatch(conn, alert, **kwargs):
         alert = alert.model_copy(update={"occurred_at": current})
-        return await dispatch(conn, alert)
+        return await dispatch(conn, alert, **kwargs)
 
-    monkeypatch.setattr(activism_flow, "insert_activism_events", repeat_retained_event)
-    monkeypatch.setattr(activism_flow, "fire_alerts_for_event", record_dispatch)
+    monkeypatch.setattr(alert_integration, "fire_alerts_for_event", record_dispatch)
     await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    current = start + timedelta(hours=1)
+    with closing(sqlite3.connect(db_path)) as conn:
+        retained_time = conn.execute(
+            "SELECT detected_at FROM activism_events WHERE event_type = 'initial_stake'"
+        ).fetchone()[0]
+        occurred_at = datetime.fromisoformat(str(retained_time)).replace(tzinfo=UTC)
+        replay = alert_models.AlertEvent(
+            event_type=activism_detection.ALERT_EVENT_TYPE,
+            manager_id=1,
+            payload={
+                "manager_id": 1,
+                "filing_id": 1,
+                "event_type": "initial_stake",
+                "subject_company": conn.execute(
+                    "SELECT subject_company FROM activism_events WHERE event_type = 'initial_stake'"
+                ).fetchone()[0],
+                "subject_cusip": "037833100",
+                "ownership_pct": 5.1,
+                "previous_pct": None,
+                "delta_pct": None,
+                "threshold_crossed": None,
+            },
+            occurred_at=occurred_at,
+        )
+        await record_dispatch(conn, replay)
 
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
@@ -378,51 +410,208 @@ async def test_activism_ingest_distinct_delivery_identities_per_domain_event(
     assert attempts == ["email", "slack"] * 4
 
 
+def _pending_alert_count(db_path: Path) -> int:
+    with closing(sqlite3.connect(db_path)) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM activism_event_alert_pending").fetchone()[0])
+
+
 @pytest.mark.asyncio
-async def test_fetch_activism_filings_restart_skips_events_after_claim(
-    monkeypatch, activism_ingest
+@pytest.mark.parametrize(
+    "recovery",
+    ["restart", "disabled", "expired", "new-channel"],
+    ids=["restart", "disabled", "expired", "new-channel"],
+)
+async def test_fetch_activism_filings_recovers_pending_dispatch_after_interrupt(
+    monkeypatch, activism_ingest, recovery
 ):
+    import alerts.engine as alert_engine
+    import alerts.models as alert_models
+    import etl.activism_detection as activism_detection
     import etl.activism_flow as activism_flow
 
     db_path, channels, attempts = activism_ingest
+    start = datetime(2026, 1, 2, tzinfo=UTC)
+    current = start
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return current.astimezone(tz)
 
     async def interrupt_before_delivery(alert):
         raise RuntimeError("interrupted after the email claim")
 
-    with monkeypatch.context() as interrupted:
-        # Closing this connection models the interrupted process's connection teardown.
-        with closing(activism_flow.connect_db(str(db_path))) as conn:
-            # Match every event so later events would produce history if replayed.
-            with conn:
-                conn.execute("UPDATE alert_rules SET condition_json = '{}'")
-            interrupted.setattr(activism_flow, "connect_db", lambda path: conn)
-            interrupted.setattr(channels["email"], "deliver", interrupt_before_delivery)
-            with pytest.raises(RuntimeError, match="interrupted after the email claim"):
-                await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    monkeypatch.setattr(alert_models, "datetime", Clock)
+    monkeypatch.setattr(alert_engine, "datetime", Clock)
+    monkeypatch.setattr(activism_detection, "datetime", Clock)
+    monkeypatch.setattr(activism_flow, "datetime", Clock)
+
+    real_connect_db = activism_flow.connect_db
+    with closing(activism_flow.connect_db(str(db_path))) as conn:
+        conn.execute("UPDATE alert_rules SET condition_json = '{}'")
+        conn.commit()
+        monkeypatch.setattr(activism_flow, "connect_db", lambda path: conn)
+
+        class InterruptingEmail(NotificationChannel):
+            channel_name = "email"
+
+            async def deliver(self, alert):
+                return await interrupt_before_delivery(alert)
+
+        monkeypatch.setattr(
+            alert_integration,
+            "build_configured_channels",
+            lambda: {"email": InterruptingEmail(), "slack": channels["slack"]},
+        )
+        with pytest.raises(RuntimeError, match="interrupted after the email claim"):
+            await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    monkeypatch.setattr(activism_flow, "connect_db", real_connect_db)
+    monkeypatch.setattr(alert_integration, "build_configured_channels", lambda: channels)
 
     before_restart = _read_ingest_state(db_path)
-    assert before_restart["filings"] == [(1, "037833100", "2024-05-03")]
-    assert before_restart["events"] == [
-        (1, "initial_stake", None),
-        (1, "threshold_crossing", 5.0),
-        (1, "group_formation", None),
-    ]
     [(alert_id, event_key, delivered, errors)] = before_restart["history"]
     assert event_key
     assert (delivered, errors) == ("[]", None)
     assert before_restart["claims"] == [(alert_id, "email")]
+    assert len(before_restart["events"]) == 3
+    assert _pending_alert_count(db_path) > 0
     assert attempts == []
 
-    restarted = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    with closing(sqlite3.connect(db_path)) as conn:
+        if recovery == "disabled":
+            conn.execute("UPDATE alert_rules SET enabled = 0")
+        if recovery == "expired":
+            conn.execute(
+                "UPDATE alert_rules SET condition_json = ?",
+                ('{"time_window_hours": 2}',),
+            )
+            current = start + timedelta(hours=3)
+        if recovery == "new-channel":
+            conn.execute("UPDATE alert_rules SET channels = ?", ('["email","slack","webhook"]',))
+            channels["webhook"] = type(channels["email"])("webhook")
+        conn.commit()
 
+    restarted = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
     assert [row["filing_id"] for row in restarted] == [1]
+
     after_restart = _read_ingest_state(db_path)
-    assert after_restart == before_restart
-    # Recovery skips the whole filing (not just the first event); pending slack and two
-    # undispatched domain events stay locally unclaimed — external replay is unverified.
+    if recovery == "restart":
+        assert len(after_restart["history"]) == 3
+        assert len({row[1] for row in after_restart["history"]}) == 3
+        email_claims = [row for row in after_restart["claims"] if row[1] == "email"]
+        assert email_claims[0] == (alert_id, "email")
+        assert len(email_claims) == 3
+        slack_claims = [row for row in after_restart["claims"] if row[1] == "slack"]
+        assert len(slack_claims) == 3
+        assert attempts.count("slack") == 3
+        assert attempts.count("email") == 2
+        first_history = next(row for row in after_restart["history"] if row[0] == alert_id)
+        assert "email" not in str(first_history[2])
+        assert _pending_alert_count(db_path) == 0
+
+        second = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+        assert [row["filing_id"] for row in second] == [1]
+        assert _read_ingest_state(db_path) == after_restart
+        assert attempts.count("slack") == 3
+        assert _pending_alert_count(db_path) == 0
+        return
+
+    if recovery == "new-channel":
+        assert len(after_restart["history"]) == 3
+        assert "webhook" not in attempts
+        assert all(channel != "webhook" for _, channel in after_restart["claims"])
+        assert _pending_alert_count(db_path) == 0
+        webhook_attempts_before = attempts.count("webhook")
+        second = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+        assert [row["filing_id"] for row in second] == [1]
+        assert attempts.count("webhook") == webhook_attempts_before
+        assert all(channel != "webhook" for _, channel in _read_ingest_state(db_path)["claims"])
+        assert _pending_alert_count(db_path) == 0
+        return
+
     assert len(after_restart["history"]) == 1
     assert after_restart["claims"] == [(alert_id, "email")]
     assert attempts == []
+    assert "webhook" not in attempts
+    assert _pending_alert_count(db_path) == 0
+
+
+@pytest.mark.asyncio
+async def test_drain_clears_pending_when_dispatcher_has_no_registered_channel(
+    monkeypatch, activism_ingest
+):
+    """Pending rows must retire when dispatch cannot claim an otherwise-eligible channel."""
+    import etl.activism_flow as activism_flow
+
+    db_path, channels, _ = activism_ingest
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    assert _pending_alert_count(db_path) == 0
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        event_id = int(
+            conn.execute(
+                "SELECT event_id FROM activism_events WHERE event_type = 'initial_stake'"
+            ).fetchone()[0]
+        )
+        detected_at = conn.execute(
+            "SELECT detected_at FROM activism_events WHERE event_id = ?", (event_id,)
+        ).fetchone()[0]
+        rule_id = int(conn.execute("SELECT rule_id FROM alert_rules LIMIT 1").fetchone()[0])
+        conn.execute("DELETE FROM activism_event_alert_pending")
+        conn.execute(
+            "INSERT INTO activism_event_alert_pending(event_id, rule_id, channel, detected_at) "
+            "VALUES (?, ?, ?, ?)",
+            (event_id, rule_id, "webhook", detected_at),
+        )
+        conn.commit()
+
+    real_fire = alert_integration.fire_alerts_for_event
+
+    async def fire_without_webhook(conn, event, channels=None, *, observed_channels=None):
+        configured = dict(alert_integration.build_configured_channels())
+        configured.pop("webhook", None)
+        return await real_fire(
+            conn,
+            event,
+            channels=channels or configured,
+            observed_channels=observed_channels,
+        )
+
+    monkeypatch.setattr(alert_integration, "fire_alerts_for_event", fire_without_webhook)
+    channels["webhook"] = type(channels["email"])("webhook")
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    assert _pending_alert_count(db_path) == 0
+
+
+@pytest.mark.asyncio
+async def test_drain_clears_orphan_pending_for_unconfigured_channel(monkeypatch, activism_ingest):
+    """Legacy pending rows for channels outside build_configured_channels must not block drain."""
+    import etl.activism_flow as activism_flow
+
+    db_path, _, _ = activism_ingest
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        event_id = int(
+            conn.execute(
+                "SELECT event_id FROM activism_events WHERE event_type = 'initial_stake'"
+            ).fetchone()[0]
+        )
+        detected_at = conn.execute(
+            "SELECT detected_at FROM activism_events WHERE event_id = ?", (event_id,)
+        ).fetchone()[0]
+        rule_id = int(conn.execute("SELECT rule_id FROM alert_rules LIMIT 1").fetchone()[0])
+        conn.execute("DELETE FROM activism_event_alert_pending")
+        conn.execute(
+            "INSERT INTO activism_event_alert_pending(event_id, rule_id, channel, detected_at) "
+            "VALUES (?, ?, ?, ?)",
+            (event_id, rule_id, "webhook", detected_at),
+        )
+        conn.commit()
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    assert _pending_alert_count(db_path) == 0
 
 
 @pytest.mark.asyncio
