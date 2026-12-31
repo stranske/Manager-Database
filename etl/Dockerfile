@@ -10,6 +10,7 @@ COPY embeddings.py /app/
 COPY adapters adapters
 COPY alerts alerts
 COPY utils utils
+COPY services services
 COPY api api
 COPY etl etl
 COPY llm llm
