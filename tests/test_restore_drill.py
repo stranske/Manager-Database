@@ -1,0 +1,393 @@
+"""Disposable Postgres restore drill (issue #2119).
+
+Runs real ``pg_dump`` / ``pg_restore`` through ``scripts/db_snapshot_restore.py`` with
+only ``aws s3 cp`` stubbed to a local directory. Requires ``MGRDB_PG_TEST_URL`` (maintenance
+connection to the shared Postgres service) and PostgreSQL 16 client tools on ``PATH``.
+
+    pytest -q tests/test_restore_drill.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import uuid
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy.engine import make_url
+
+from scripts import db_snapshot_restore
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA_SQL = ROOT / "schema.sql"
+
+FIXTURE_MANAGER_NAME = "RestoreDrill Fund LLC"
+FIXTURE_CIK = "0002119001"
+FIXTURE_CUSIP = "211911219"
+FIXTURE_ISSUER = "Restore Drill Issuer Inc."
+DRILL_BUCKET_URI = "s3://manager-db-restore-drill-local"
+
+
+class RestoreDrillError(Exception):
+    """Raised when restore drill preconditions or verification fail."""
+
+
+@dataclass(frozen=True)
+class RestoreDrillFixture:
+    manager_id: int
+    filing_id: int
+    manager_name: str
+    cusip: str
+
+
+@dataclass(frozen=True)
+class RestoreDrillDatabases:
+    source_url: str
+    target_url: str
+    source_name: str
+    target_name: str
+    maintenance_url: str
+
+
+def _require_mgrdb_pg_test_url() -> str:
+    url = os.environ.get("MGRDB_PG_TEST_URL", "").strip()
+    if not url:
+        pytest.skip("MGRDB_PG_TEST_URL not set; skipping Postgres restore drill")
+    if shutil.which("pg_dump") is None or shutil.which("pg_restore") is None:
+        pytest.skip("pg_dump/pg_restore not on PATH; skipping restore drill")
+    return url
+
+
+def _url_with_database(base_url: str, database: str) -> str:
+    return make_url(base_url).set(database=database).render_as_string(hide_password=False)
+
+
+def _maintenance_url(pg_test_url: str) -> str:
+    parsed = make_url(pg_test_url)
+    maintenance_db = parsed.database or "postgres"
+    return parsed.set(database=maintenance_db).render_as_string(hide_password=False)
+
+
+def _create_pair(pg_test_url: str) -> RestoreDrillDatabases:
+    suffix = uuid.uuid4().hex[:10]
+    source_name = f"mgrdb_r2119_src_{suffix}"
+    target_name = f"mgrdb_r2119_tgt_{suffix}"
+    maintenance = _maintenance_url(pg_test_url)
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(maintenance, autocommit=True) as conn:
+        conn.execute(f'CREATE DATABASE "{source_name}"')
+        conn.execute(f'CREATE DATABASE "{target_name}"')
+    return RestoreDrillDatabases(
+        source_url=_url_with_database(pg_test_url, source_name),
+        target_url=_url_with_database(pg_test_url, target_name),
+        source_name=source_name,
+        target_name=target_name,
+        maintenance_url=maintenance,
+    )
+
+
+def _drop_databases(pair: RestoreDrillDatabases) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(pair.maintenance_url, autocommit=True) as conn:
+        conn.execute(f'DROP DATABASE IF EXISTS "{pair.target_name}" WITH (FORCE)')
+        conn.execute(f'DROP DATABASE IF EXISTS "{pair.source_name}" WITH (FORCE)')
+    print(
+        f"restore-drill teardown: dropped source={pair.source_name} target={pair.target_name}",
+        flush=True,
+    )
+
+
+def _apply_schema(db_url: str) -> None:
+    subprocess.run(
+        ["psql", db_url, "-v", "ON_ERROR_STOP=1", "-f", str(SCHEMA_SQL)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _seed_source(conn: Any) -> RestoreDrillFixture:
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
+            (FIXTURE_MANAGER_NAME, FIXTURE_CIK),
+        )
+        manager_id = int(cur.fetchone()[0])
+        cur.execute(
+            """
+            INSERT INTO filings(manager_id, type, period_end, filed_date, source, url, raw_key)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING filing_id
+            """,
+            (
+                manager_id,
+                "13F-HR",
+                date(2026, 6, 30),
+                date(2026, 7, 15),
+                "sec",
+                "https://example.com/restore-drill/filing",
+                "restore-drill-filing-key",
+            ),
+        )
+        filing_id = int(cur.fetchone()[0])
+        cur.execute(
+            """
+            INSERT INTO holdings(filing_id, cusip, name_of_issuer, shares, value_usd)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (filing_id, FIXTURE_CUSIP, FIXTURE_ISSUER, 2119, 211900.0),
+        )
+    conn.commit()
+    fixture = RestoreDrillFixture(
+        manager_id=manager_id,
+        filing_id=filing_id,
+        manager_name=FIXTURE_MANAGER_NAME,
+        cusip=FIXTURE_CUSIP,
+    )
+    print(
+        "restore-drill fixture identity:",
+        json.dumps(
+            {
+                "manager_id": fixture.manager_id,
+                "filing_id": fixture.filing_id,
+                "manager_name": fixture.manager_name,
+                "cik": FIXTURE_CIK,
+                "cusip": fixture.cusip,
+                "issuer": FIXTURE_ISSUER,
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+    return fixture
+
+
+def _install_s3_stub(monkeypatch: pytest.MonkeyPatch, store_root: Path) -> None:
+    store_root.mkdir(parents=True, exist_ok=True)
+    real_run = subprocess.run
+
+    def _run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if len(command) >= 4 and command[0:3] == ["aws", "s3", "cp"]:
+            src, dst = command[3], command[4]
+            if dst.startswith("s3://"):
+                key = dst[len("s3://") :]
+                dest = store_root / key
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+            elif src.startswith("s3://"):
+                key = src[len("s3://") :]
+                shutil.copy2(store_root / key, dst)
+            else:
+                raise AssertionError(f"unexpected aws s3 cp transfer: {command!r}")
+            return subprocess.CompletedProcess(command, 0, "", "")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _run)
+
+
+def _assert_distinct_target(source_url: str, target_url: str) -> None:
+    if make_url(source_url).database == make_url(target_url).database:
+        raise RestoreDrillError("restore target must not point at the source database")
+
+
+def _read_join(db_url: str, fixture: RestoreDrillFixture) -> tuple[str, str, str] | None:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            db_name = str(cur.fetchone()[0])
+            cur.execute(
+                """
+                SELECT m.name, f.type, h.cusip
+                FROM managers m
+                JOIN filings f ON f.manager_id = m.manager_id
+                JOIN holdings h ON h.filing_id = f.filing_id
+                WHERE m.manager_id = %s AND f.filing_id = %s AND h.cusip = %s
+                """,
+                (fixture.manager_id, fixture.filing_id, fixture.cusip),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            if db_name != make_url(db_url).database:
+                raise RestoreDrillError(f"connection database mismatch: {db_name!r}")
+            return str(row[0]), str(row[1]), str(row[2])
+
+
+def _verify_restored_target(
+    pair: RestoreDrillDatabases,
+    fixture: RestoreDrillFixture,
+) -> None:
+    _assert_distinct_target(pair.source_url, pair.target_url)
+    row = _read_join(pair.target_url, fixture)
+    if row is None:
+        raise RestoreDrillError("restored target has no matching manager/filing/holding join")
+    manager_name, filing_type, cusip = row
+    assert manager_name == fixture.manager_name
+    assert filing_type == "13F-HR"
+    assert cusip == fixture.cusip
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(pair.target_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            current = str(cur.fetchone()[0])
+    assert current == pair.target_name
+    assert current != pair.source_name
+    print(
+        "restore-drill target identity:",
+        json.dumps(
+            {"current_database": current, "expected_database": pair.target_name},
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+
+def _health_detailed_for_db(
+    db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
+    from api import chat
+
+    monkeypatch.setenv("DB_URL", db_url)
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setattr(chat, "_ping_minio", lambda _timeout: None)
+
+    response = asyncio.run(chat.health_detailed())
+    payload = json.loads(response.body)
+    print("restore-drill /health/detailed:", json.dumps(payload, sort_keys=True), flush=True)
+    assert payload["components"]["database"]["healthy"] is True
+    return payload
+
+
+def _run_backup_and_restore(
+    pair: RestoreDrillDatabases,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _install_s3_stub(monkeypatch, tmp_path / "s3")
+    _assert_distinct_target(pair.source_url, pair.target_url)
+    db_snapshot_restore._run_backup(pair.source_url, DRILL_BUCKET_URI, None)
+    objects = list((tmp_path / "s3").rglob("*.dump"))
+    assert objects, "stubbed S3 store missing pg_dump artifact"
+    snapshot_uri = f"{DRILL_BUCKET_URI}/{objects[0].relative_to(tmp_path / 's3').as_posix()}"
+    db_snapshot_restore._run_restore(pair.target_url, snapshot_uri)
+
+
+def _prepare_source(pair: RestoreDrillDatabases) -> RestoreDrillFixture:
+    _apply_schema(pair.source_url)
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(pair.source_url) as conn:
+        return _seed_source(conn)
+
+
+@pytest.fixture
+def pg_test_url() -> str:
+    return _require_mgrdb_pg_test_url()
+
+
+def test_restore_drill_round_trip_reads_manager_filing_holding_join(
+    pg_test_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    pair = _create_pair(pg_test_url)
+    try:
+        fixture = _prepare_source(pair)
+        _apply_schema(pair.target_url)
+        _run_backup_and_restore(pair, monkeypatch, tmp_path)
+        _verify_restored_target(pair, fixture)
+        health = _health_detailed_for_db(pair.target_url, monkeypatch)
+        assert health["components"]["database"]["healthy"] is True
+    finally:
+        _drop_databases(pair)
+
+
+def test_restore_drill_fails_when_target_points_at_source(
+    pg_test_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    pair = _create_pair(pg_test_url)
+    try:
+        fixture = _prepare_source(pair)
+        _run_backup_and_restore(pair, monkeypatch, tmp_path)
+        same_target = RestoreDrillDatabases(
+            source_url=pair.source_url,
+            target_url=pair.source_url,
+            source_name=pair.source_name,
+            target_name=pair.source_name,
+            maintenance_url=pair.maintenance_url,
+        )
+        with pytest.raises(RestoreDrillError, match="must not point at the source"):
+            _verify_restored_target(same_target, fixture)
+    finally:
+        _drop_databases(pair)
+
+
+def test_restore_drill_fails_on_empty_target(
+    pg_test_url: str,
+) -> None:
+    pair = _create_pair(pg_test_url)
+    try:
+        fixture = _prepare_source(pair)
+        _apply_schema(pair.target_url)
+        with pytest.raises(RestoreDrillError, match="no matching"):
+            _verify_restored_target(pair, fixture)
+    finally:
+        _drop_databases(pair)
+
+
+def test_deliberate_break_skipping_pg_restore_fails_drill(
+    pg_test_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    pair = _create_pair(pg_test_url)
+    try:
+        fixture = _prepare_source(pair)
+        _apply_schema(pair.target_url)
+        _install_s3_stub(monkeypatch, tmp_path / "s3")
+        s3_run = subprocess.run
+
+        def _run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if command and command[0] == "pg_restore":
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return s3_run(command, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", _run)
+        db_snapshot_restore._run_backup(pair.source_url, DRILL_BUCKET_URI, None)
+        objects = list((tmp_path / "s3").rglob("*.dump"))
+        snapshot_uri = f"{DRILL_BUCKET_URI}/{objects[0].relative_to(tmp_path / 's3').as_posix()}"
+        db_snapshot_restore._run_restore(pair.target_url, snapshot_uri)
+        with pytest.raises(RestoreDrillError, match="no matching"):
+            _verify_restored_target(pair, fixture)
+    finally:
+        _drop_databases(pair)
+
+    parsed = make_url(pg_test_url)
+    schema_env = {
+        **os.environ,
+        "PGHOST": parsed.host or "localhost",
+        "PGPORT": str(parsed.port or 5432),
+        "PGUSER": parsed.username or "postgres",
+    }
+    if parsed.password:
+        schema_env["PGPASSWORD"] = parsed.password
+    schema_check = subprocess.run(
+        ["bash", str(ROOT / "scripts" / "verify_schema_idempotence.sh")],
+        cwd=ROOT,
+        env=schema_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert schema_check.returncode == 0, schema_check.stdout + schema_check.stderr

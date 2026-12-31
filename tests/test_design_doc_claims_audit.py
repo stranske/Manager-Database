@@ -63,6 +63,8 @@ def test_design_doc_claims_audit_snapshot_row_records_workflow_and_gaps() -> Non
     assert "**Tested restore-plan behavior:**" in content
     assert "scripts/db_snapshot_restore.py" in content
     assert "tests/test_db_snapshot_restore.py" in content
+    assert "**Tested CI restore drill:**" in content
+    assert "tests/test_restore_drill.py" in content
     assert "**Live verification still missing:**" in content
     assert "(1) live S3 restore" in content
     assert "(2) terraform reprovisioning" in content

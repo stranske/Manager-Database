@@ -89,6 +89,44 @@ python scripts/db_snapshot_restore.py restore \
 The restore command downloads the snapshot and runs
 `pg_restore --clean --if-exists --no-owner` against the target database.
 
+### CI restore drill (`tests/test_restore_drill.py`)
+
+Separate from `scripts/verify_schema_idempotence.sh` (schema-only, single empty
+database) and from live S3 recovery (owner secrets + OIDC), the restore drill in
+`tests/test_restore_drill.py` proves that a seeded disposable Postgres database
+round-trips through the production backup/restore tooling:
+
+- Creates **two** disposable databases on the shared `pgvector/pgvector:pg16`
+  service used by the `postgres-integration` CI job.
+- Seeds linked `managers`, `filings`, and `holdings` rows with a stable fixture
+  identity logged in the CI output.
+- Runs real `pg_dump` and `scripts/db_snapshot_restore.py` `_run_backup` /
+  `_run_restore`, stubbing **only** `aws s3 cp` to a local directory (no live
+  S3).
+- Restores into the explicitly named **second** database, verifies readback on
+  a **fresh** connection (manager/filing/holding join), asserts
+  `current_database()` is the target and not the source, and calls
+  `/health/detailed` with `DB_URL` pointed at the restored database.
+- Drops both databases on success and failure; the job log must show the drill
+  executed (not skipped), fixture identity, health result, and teardown.
+
+What this drill **does** prove: custom-format snapshot capture and restore moves
+manager data into a distinct empty target database and the API health probe can
+reach it.
+
+What it **does not** prove: live encrypted S3 upload/download, terraform
+reprovisioning, or production timeline recovery — those remain owner-operated
+gates documented under **Live verification still missing** in
+`docs/reports/design-doc-behavioral-claims-audit.md`.
+
+Local run (Postgres 16 clients on `PATH`, `MGRDB_PG_TEST_URL` aimed at a
+maintenance connection):
+
+```bash
+export MGRDB_PG_TEST_URL=postgresql://postgres:postgres@localhost:5432/postgres
+pytest -q tests/test_restore_drill.py
+```
+
 ## Owner Prerequisites And Required Secrets
 
 The snapshot workflow does not provision cloud resources, IAM roles, S3
@@ -147,3 +185,5 @@ recorded S3 object readback (URI, timestamp, nonzero size, encryption mode),
 and one restore dry-run output in the deployment notes. A quarterly restore
 drill should restore the newest snapshot into a disposable database and run the
 Postgres schema idempotence verifier plus the `/health/detailed` smoke.
+`tests/test_restore_drill.py` automates the disposable-database variant in CI
+(stubbed S3 transport only); it is not a substitute for live S3 recovery.
