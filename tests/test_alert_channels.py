@@ -247,7 +247,7 @@ def _fired_slack(*, filing_id: int = 7) -> FiredAlert:
 def _install_recording_slack_client(
     monkeypatch: pytest.MonkeyPatch,
     handler,
-) -> tuple[AlertDispatcher, list[int]]:
+) -> tuple[SlackChannel, list[int]]:
     posts: list[int] = []
 
     class FakeAsyncClient:
