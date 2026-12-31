@@ -18,7 +18,7 @@ monitoring/
 data/
 codex-prompt-*.md
 codex-session-*.jsonl
-.env
-.env.*
-*.db
-*.pem
+**/.env
+**/.env.*
+**/*.db
+**/*.pem

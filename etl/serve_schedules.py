@@ -38,11 +38,12 @@ DEPLOYMENT_REGISTRY: Mapping[str, DeploymentRecord] = {
     ),
     "daily-diff": (
         daily_diff_deployment,
-        "Requires manager and filing data; uses LOCAL_TZ for the morning schedule.",
+        "Requires manager and filing data; uses TZ for the morning schedule.",
     ),
     "data-quality": (
         data_quality_deployment,
-        "Requires harvest freshness inputs in Postgres; optional DQ_* threshold env vars.",
+        "Requires harvest freshness inputs in Postgres; uses TZ for the morning schedule. "
+        "Optional DQ_* threshold env vars.",
     ),
     "edgar-nightly": (
         edgar_deployment,

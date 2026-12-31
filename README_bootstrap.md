@@ -155,10 +155,12 @@ Feel free to open issues or pull requests as you iterate.
    The `etl` service runs `python -m etl.serve_schedules` with `PREFECT_API_URL` pointed at
    the local `prefect` server. Opt in to additional deployments with
    `ETL_OPT_IN_DEPLOYMENTS` (comma-separated Prefect deployment names). Each opt-in name and
-   its prerequisites are documented in `etl/serve_schedules.py`. Compose forwards the
-   documented prerequisite environment variables into `etl` (empty when unset). For site-specific
-   secrets or overrides, add a `docker-compose.override.yml` (or `docker compose --env-file`) that
-   sets the same variables under the `etl` service `environment` block or via `env_file`.
+   its prerequisites are documented in `etl/serve_schedules.py`. Compose reads settings from the
+   host environment or a project `.env` file and forwards the interpolated values to `etl`.
+   For a separate `KEY=value` file, run `docker compose --env-file secrets.env up -d db minio prefect etl`.
+   A `docker-compose.override.yml` can also set the variables directly under `services.etl.environment`.
+   Set `TZ` for the `daily-diff` and `data-quality` schedules. Compose falls back to `LOCAL_TZ`
+   and then `UTC`.
    Use `python etl/edgar_flow.py` or `python etl/news_flow.py` for one-off manual runs.
 
    The UK Companies House adapter uses HTTP Basic auth for live filing-history
@@ -171,7 +173,7 @@ Feel free to open issues or pull requests as you iterate.
    ```
    The digest reads recent `filings`, manager-linked `news_items`, and unacknowledged
    important `alert_history` rows from `DB_PATH`/`DB_URL`. Configure
-   `DIGEST_LOOKBACK_HOURS`, `DIGEST_EMAIL_TO`, and `DIGEST_EMAIL_FROM` for scheduled
+   `DIGEST_LOOKBACK_HOURS` (default `24`), `DIGEST_EMAIL_TO`, and `DIGEST_EMAIL_FROM` for scheduled
    delivery; it reuses the existing SMTP/SendGrid environment variables from alert email
    delivery.
 

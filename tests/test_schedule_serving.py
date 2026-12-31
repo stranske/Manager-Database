@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -459,13 +460,46 @@ def _run_accelerated_smoke(
         rss_port=rss_port,
         scheduler_log=scheduler_log,
     )
-    evidence = _wait_for_scheduled_news_ingestion(
-        db_path=db_path,
-        headline=headline,
-        scheduler_log=scheduler_log,
-        deadline=deadline,
-    )
+    evidence = None
+    try:
+        evidence = _wait_for_scheduled_news_ingestion(
+            db_path=db_path,
+            headline=headline,
+            scheduler_log=scheduler_log,
+            deadline=deadline,
+        )
+    finally:
+        if evidence is None:
+            _stop_scheduler(scheduler_proc)
     return evidence, scheduler_proc
+
+
+def test_accelerated_smoke_stops_scheduler_when_ingestion_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    scheduler_proc = Mock(spec=subprocess.Popen)
+    monkeypatch.setattr(
+        f"{__name__}._run_serve_schedules_scheduler", Mock(return_value=scheduler_proc)
+    )
+    monkeypatch.setattr(
+        f"{__name__}._wait_for_scheduled_news_ingestion",
+        Mock(side_effect=AssertionError("fixture ingestion timed out")),
+    )
+
+    with pytest.raises(AssertionError, match="fixture ingestion timed out"):
+        _run_accelerated_smoke(
+            db_path=tmp_path / "schedule_serving.db",
+            headline=ACCELERATED_HEADLINE,
+            prefect_home=tmp_path / "prefect_home",
+            prefect_api_url="http://127.0.0.1:4200/api",
+            rss_server=Mock(spec=HTTPServer),
+            rss_port=0,
+            scheduler_log=tmp_path / "scheduler.log",
+            deadline=time.monotonic(),
+        )
+
+    scheduler_proc.terminate.assert_called_once_with()
+    scheduler_proc.wait.assert_called_once_with(timeout=15.0)
 
 
 @pytest.mark.integration
@@ -709,14 +743,15 @@ def _wait_for_registered_default_crons(
 ) -> dict[str, str]:
     deadline = time.time() + timeout
     crons: dict[str, str] = {}
-    last_logs = ""
+    last_poll_error: Exception | None = None
     while time.time() < deadline:
         if not _container_is_running(container_id):
             last_logs = _container_logs(container_id)
             raise AssertionError(f"Scheduler container exited during startup:\n{last_logs[-5000:]}")
         try:
             crons = _registered_deployment_crons(api_url)
-        except (OSError, urllib.error.URLError, AssertionError, urllib.error.HTTPError):
+        except (OSError, AssertionError) as exc:
+            last_poll_error = exc
             crons = {}
         if crons.get("edgar-nightly") == "0 4 * * *" and crons.get("news-hourly") == "0 * * * *":
             return crons
@@ -725,7 +760,7 @@ def _wait_for_registered_default_crons(
     raise AssertionError(
         f"Default deployment crons not registered at {api_url}: {crons!r}\n"
         f"container_logs_tail:\n{last_logs[-5000:]}"
-    )
+    ) from last_poll_error
 
 
 @pytest.mark.integration
