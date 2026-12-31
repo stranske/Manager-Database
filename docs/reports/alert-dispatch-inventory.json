@@ -341,12 +341,12 @@
         {
           "path": "etl/activism_flow.py",
           "function": "_drain_pending_activism_event_alerts",
-          "calls": "_backfill_missing_activism_event_alert_pending"
+          "calls": "_retire_activism_event_alert_pending"
         },
         {
           "path": "etl/activism_flow.py",
-          "function": "_backfill_missing_activism_event_alert_pending",
-          "calls": "_stage_activism_event_alert_pending"
+          "function": "_drain_pending_activism_event_alerts",
+          "calls": "_pending_observed_channels"
         },
         {
           "path": "etl/activism_flow.py",
@@ -367,7 +367,8 @@
       "tests": [
         "tests/test_activism_detection.py:test_insert_activism_events_deduplicates_reruns",
         "tests/test_activism_detection.py:test_fire_alerts_for_matching_activism_event",
-        "tests/test_activism_adapter.py:test_fetch_activism_filings_stores_rows_and_raw_documents"
+        "tests/test_activism_adapter.py:test_fetch_activism_filings_stores_rows_and_raw_documents",
+        "tests/test_activism_adapter.py:test_fetch_activism_filings_recovers_pending_dispatch_after_interrupt"
       ],
       "replay": "generated occurred_at is part of delivery key; filing/event domain dedup is separate from retry of a delivery attempt; external crash-window durability UNKNOWN",
       "owners": [
