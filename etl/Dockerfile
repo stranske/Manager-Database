@@ -9,6 +9,7 @@ COPY pyproject.toml README.md config.py /app/
 COPY embeddings.py /app/
 COPY adapters adapters
 COPY alerts alerts
+COPY utils utils
 COPY api api
 COPY etl etl
 COPY llm llm
