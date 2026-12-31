@@ -18,7 +18,14 @@ from alerts.channels import (
     StreamlitChannel,
     build_configured_channels,
 )
-from alerts.db import deserialize_json_array, deserialize_json_object, ensure_alert_tables
+from alerts.db import (
+    deserialize_json_array,
+    deserialize_json_object,
+    ensure_alert_tables,
+    insert_pending_alert,
+    record_delivery_error,
+    record_delivery_success,
+)
 from alerts.dispatch import AlertDispatcher
 from alerts.models import AlertEvent, AlertRule, FiredAlert
 
@@ -836,3 +843,143 @@ def test_concurrent_same_column_interleaving_preserves_both_channels(
     assert row is not None
     assert set(deserialize_json_array(row[0])) == expected_delivered
     assert deserialize_json_object(row[1]) == expected_errors
+
+
+def _seed_sqlite_alert_row(conn: sqlite3.Connection, *, filing_id: int = 900) -> int:
+    fired = FiredAlert(
+        rule=_build_rule(channels=["email", "slack"]),
+        event=AlertEvent(
+            event_type="new_filing",
+            manager_id=1,
+            payload={"filing_id": filing_id, "type": "13F-HR"},
+        ),
+        channels=["email", "slack"],
+    )
+    return insert_pending_alert(conn, fired)
+
+
+@pytest.mark.parametrize(
+    ("seed_channels", "expected_channels"),
+    [
+        pytest.param('["slack"]', ["slack", "email"], id="valid-control"),
+        pytest.param("{not-json", ["email"], id="malformed-json"),
+        pytest.param('{"slack":true}', ["email"], id="wrong-container-object"),
+        pytest.param("42", ["email"], id="wrong-container-scalar"),
+        pytest.param("", ["email"], id="empty-string"),
+    ],
+)
+def test_record_delivery_success_normalizes_malformed_and_non_array_channels(
+    tmp_path, seed_channels, expected_channels
+):
+    db_path = tmp_path / "normalize-channels.db"
+    conn = _setup_db(db_path)
+    try:
+        alert_id = _seed_sqlite_alert_row(conn)
+        conn.execute(
+            "UPDATE alert_history SET delivered_channels = ? WHERE alert_id = ?",
+            (seed_channels, alert_id),
+        )
+        conn.commit()
+
+        record_delivery_success(conn, alert_id, "email")
+    finally:
+        conn.close()
+
+    with sqlite3.connect(db_path) as reader:
+        row = reader.execute(
+            "SELECT delivered_channels FROM alert_history WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+    assert row is not None
+    assert deserialize_json_array(row[0]) == expected_channels
+
+
+@pytest.mark.parametrize(
+    ("seed_errors", "expected_errors"),
+    [
+        pytest.param(
+            '{"slack":"HTTP 500"}',
+            {"slack": "HTTP 500", "email": "SMTP 550"},
+            id="valid-control",
+        ),
+        pytest.param(None, {"email": "SMTP 550"}, id="null-value"),
+        pytest.param("{not-json", {"email": "SMTP 550"}, id="malformed-json"),
+        pytest.param('["slack"]', {"email": "SMTP 550"}, id="wrong-container-array"),
+        pytest.param("42", {"email": "SMTP 550"}, id="wrong-container-scalar"),
+    ],
+)
+def test_record_delivery_error_normalizes_malformed_and_non_object_errors(
+    tmp_path, seed_errors, expected_errors
+):
+    db_path = tmp_path / "normalize-errors.db"
+    conn = _setup_db(db_path)
+    try:
+        alert_id = _seed_sqlite_alert_row(conn)
+        conn.execute(
+            "UPDATE alert_history SET delivery_errors = ? WHERE alert_id = ?",
+            (seed_errors, alert_id),
+        )
+        conn.commit()
+
+        record_delivery_error(conn, alert_id, "email", "SMTP 550")
+    finally:
+        conn.close()
+
+    with sqlite3.connect(db_path) as reader:
+        row = reader.execute(
+            "SELECT delivery_errors FROM alert_history WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+    assert row is not None
+    assert deserialize_json_object(row[0]) == expected_errors
+
+
+def test_record_delivery_success_deduplicates_repeated_channel(tmp_path):
+    db_path = tmp_path / "dedup-channel.db"
+    conn = _setup_db(db_path)
+    try:
+        alert_id = _seed_sqlite_alert_row(conn)
+        record_delivery_success(conn, alert_id, "email")
+        record_delivery_success(conn, alert_id, "email")
+        # Distinct channel control ensures non-duplicate writes still append normally.
+        record_delivery_success(conn, alert_id, "slack")
+        record_delivery_success(conn, alert_id, "email")
+    finally:
+        conn.close()
+
+    with sqlite3.connect(db_path) as reader:
+        row = reader.execute(
+            "SELECT delivered_channels FROM alert_history WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+    assert row is not None
+    assert deserialize_json_array(row[0]) == ["email", "slack"]
+
+
+def test_record_delivery_writers_raise_value_error_for_missing_alert(tmp_path):
+    db_path = tmp_path / "missing-alert.db"
+    conn = _setup_db(db_path)
+    try:
+        alert_id = _seed_sqlite_alert_row(conn)
+        missing_id = alert_id + 999
+
+        # Valid-row control succeeds for both writers.
+        record_delivery_success(conn, alert_id, "email")
+        record_delivery_error(conn, alert_id, "slack", "HTTP 502")
+
+        with pytest.raises(ValueError, match=f"Alert history row not found: {missing_id}"):
+            record_delivery_success(conn, missing_id, "email")
+
+        with pytest.raises(ValueError, match=f"Alert history row not found: {missing_id}"):
+            record_delivery_error(conn, missing_id, "slack", "HTTP 502")
+    finally:
+        conn.close()
+
+    with sqlite3.connect(db_path) as reader:
+        row = reader.execute(
+            "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+    assert row is not None
+    assert deserialize_json_array(row[0]) == ["email"]
+    assert deserialize_json_object(row[1]) == {"slack": "HTTP 502"}

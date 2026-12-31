@@ -1110,3 +1110,50 @@ def test_record_delivery_same_column_and_caller_transaction_postgres(
     pg_conn.conn.rollback()
     with psycopg_module.connect(pg_url, autocommit=True) as reader:
         assert reader.execute("SELECT COUNT(*) FROM caller_tx_probe").fetchone()[0] == 0
+
+
+def test_record_delivery_boundary_branches_postgres(pg_conn: PgAlertFixture):
+    alert_id = insert_pending_alert(pg_conn.conn, _fired_alert(pg_conn))
+
+    # Deduplication: recording the same channel twice stores it once alongside a distinct control.
+    record_delivery_success(pg_conn.conn, alert_id, "email")
+    record_delivery_success(pg_conn.conn, alert_id, "email")
+    record_delivery_success(pg_conn.conn, alert_id, "slack")
+    record_delivery_success(pg_conn.conn, alert_id, "email")
+    delivered = pg_conn.conn.execute(
+        "SELECT delivered_channels FROM alert_history WHERE alert_id = %s",
+        (alert_id,),
+    ).fetchone()[0]
+    assert delivered == ["email", "slack"]
+
+    # Valid-state control plus NULL / non-object JSONB normalization in record_delivery_error.
+    error_cases: list[tuple[str | None, dict[str, str]]] = [
+        ('{"slack": "HTTP 500"}', {"slack": "HTTP 500", "email": "SMTP 550"}),
+        (None, {"email": "SMTP 550"}),
+        ('["slack"]', {"email": "SMTP 550"}),
+        ("42", {"email": "SMTP 550"}),
+    ]
+    for seed_json, expected in error_cases:
+        if seed_json is None:
+            pg_conn.conn.execute(
+                "UPDATE alert_history SET delivery_errors = NULL WHERE alert_id = %s",
+                (alert_id,),
+            )
+        else:
+            pg_conn.conn.execute(
+                "UPDATE alert_history SET delivery_errors = %s::jsonb WHERE alert_id = %s",
+                (seed_json, alert_id),
+            )
+        record_delivery_error(pg_conn.conn, alert_id, "email", "SMTP 550")
+        stored = pg_conn.conn.execute(
+            "SELECT delivery_errors FROM alert_history WHERE alert_id = %s",
+            (alert_id,),
+        ).fetchone()[0]
+        assert stored == expected
+
+    # Missing alert_id raises ValueError for both writers while the valid row remains intact.
+    missing_id = alert_id + 999
+    with pytest.raises(ValueError, match=f"Alert history row not found: {missing_id}"):
+        record_delivery_success(pg_conn.conn, missing_id, "email")
+    with pytest.raises(ValueError, match=f"Alert history row not found: {missing_id}"):
+        record_delivery_error(pg_conn.conn, missing_id, "slack", "HTTP 502")
