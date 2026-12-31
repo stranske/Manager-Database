@@ -100,7 +100,7 @@ prerequisites in AWS and GitHub repository settings:
 | --- | --- | --- | --- |
 | `DB_SNAPSHOT_DATABASE_URL` | Repository secret | Yes | Source Postgres connection URI for live snapshots. |
 | `DB_SNAPSHOT_S3_URI` | Repository secret | Yes | Encrypted S3 destination prefix (for example, `s3://manager-db-backups/prod`). |
-| `DB_SNAPSHOT_AWS_ROLE_ARN` | Repository secret | Yes | AWS IAM role ARN assumed by GitHub Actions OIDC (`token.actions.githubusercontent.com`, audience `sts.amazonaws.com`) with `s3:PutObject` (and KMS encrypt permission if using a KMS key) on the destination prefix. |
+| `DB_SNAPSHOT_AWS_ROLE_ARN` | Repository secret | Yes | AWS IAM role ARN assumed by GitHub Actions OIDC (`token.actions.githubusercontent.com`, audience `sts.amazonaws.com`) with `s3:PutObject` on the destination prefix; when `DB_SNAPSHOT_KMS_KEY_ID` is set, also grant `kms:GenerateDataKey` and `kms:Decrypt` (required for SSE-KMS multipart uploads) on the selected KMS key and ensure its key policy permits their use. |
 | `DB_SNAPSHOT_AWS_REGION` | Repository secret or repository variable | Yes | AWS region for STS role assumption and the destination bucket (for example, `us-east-1`). |
 | `DB_SNAPSHOT_KMS_KEY_ID` | Repository secret | Optional | KMS key ID or alias; when set, uploads use `--sse aws:kms`, otherwise `--sse AES256`. |
 

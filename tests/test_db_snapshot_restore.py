@@ -353,6 +353,7 @@ def test_database_snapshot_workflow_runs_dry_run_and_conditional_live_backup():
     assert (
         live_steps.index(validate_step) < live_steps.index(aws_step) < live_steps.index(live_step)
     )
+    assert re.fullmatch(r"aws-actions/configure-aws-credentials@[0-9a-f]{40}", aws_step["uses"])
     assert aws_step["with"]["role-to-assume"] == "${{ env.DB_SNAPSHOT_AWS_ROLE_ARN }}"
     assert aws_step["with"]["aws-region"] == "${{ env.DB_SNAPSHOT_AWS_REGION }}"
     assert aws_step["with"]["mask-aws-account-id"] is True

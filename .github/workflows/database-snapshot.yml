@@ -118,7 +118,7 @@ jobs:
           [[ "$aws_version" == "aws-cli/${AWS_CLI_VERSION} "* ]]
           pg_dump --version
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ env.DB_SNAPSHOT_AWS_ROLE_ARN }}
           aws-region: ${{ env.DB_SNAPSHOT_AWS_REGION }}
