@@ -32,19 +32,49 @@ services:
     volumes:
       - miniodata:/data
 
-  etl:
-    build: ./etl
+  prefect:
+    build:
+      context: .
+      dockerfile: etl/Dockerfile
+    command: ["prefect", "server", "start", "--host", "0.0.0.0", "--port", "4200"]
+    environment:
+      PREFECT_HOME: /prefect
     volumes:
-      - ./etl:/code
-      - ./alembic:/code/alembic:ro
-      - ./alembic.ini:/code/alembic.ini:ro
-      - ./schema.sql:/code/schema.sql:ro
+      - prefectdata:/prefect
+    ports:
+      - "4200:4200"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4200/api/health', timeout=5)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  etl:
+    build:
+      context: .
+      dockerfile: etl/Dockerfile
+    command: ["python", "-m", "etl.serve_schedules"]
+    volumes:
+      - .:/app
     environment:
       <<: [*shared-db-env, *shared-minio-env]
+      PREFECT_API_URL: http://prefect:4200/api
       UK_COMPANY_NUMBERS: ${UK_COMPANY_NUMBERS:-}
+      ETL_OPT_IN_DEPLOYMENTS: ${ETL_OPT_IN_DEPLOYMENTS:-}
     depends_on:
-      - db
-      - minio
+      prefect:
+        condition: service_healthy
+      db:
+        condition: service_started
+      minio:
+        condition: service_started
 
   api:
     build:
@@ -96,3 +126,4 @@ services:
 volumes:
   pgdata:
   miniodata:
+  prefectdata:
