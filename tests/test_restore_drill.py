@@ -245,6 +245,11 @@ def _stop_docker_pgvector() -> None:
 
 
 def _resolve_pg_test_url() -> str:
+    if os.environ.get("CI") and not os.environ.get("MGRDB_PG_TEST_URL", "").strip():
+        pytest.skip(
+            "restore drill in CI requires MGRDB_PG_TEST_URL and matching PostgreSQL "
+            "client tools (see postgres-integration job in .github/workflows/ci.yml)"
+        )
     for candidate in _candidate_probe_urls():
         if _probe_live_pg_url(candidate):
             os.environ["MGRDB_PG_TEST_URL"] = candidate
