@@ -22,6 +22,7 @@ from adapters.base import (
     table_exists,
 )
 from alerts import integration as alert_integration
+from alerts.channels import build_configured_channels
 from alerts.db import (
     count_activism_event_alert_pending,
     delivery_claim_exists,
@@ -379,10 +380,18 @@ def _pending_observed_channels(
         (event_id,),
     ).fetchall()
     matches_by_rule = {match.rule.rule_id: match for match in engine.evaluate(alert_event)}
+    configured_channels = build_configured_channels()
     observed: dict[str, list[str]] = {}
     for rule_id_raw, channel in rows:
         rule_id = int(rule_id_raw)
         channel_name = str(channel)
+        if channel_name not in configured_channels:
+            conn.execute(
+                f"""DELETE FROM activism_event_alert_pending
+                     WHERE event_id = {ph} AND rule_id = {ph} AND channel = {ph}""",
+                (event_id, rule_id, channel_name),
+            )
+            continue
         match = matches_by_rule.get(rule_id)
         if match is None or channel_name not in match.channels:
             conn.execute(

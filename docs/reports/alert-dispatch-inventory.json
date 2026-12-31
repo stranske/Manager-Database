@@ -331,6 +331,16 @@
         {
           "path": "etl/activism_flow.py",
           "function": "fetch_activism_filings",
+          "calls": "_stage_activism_event_alert_pending"
+        },
+        {
+          "path": "etl/activism_flow.py",
+          "function": "fetch_activism_filings",
+          "calls": "_drain_pending_activism_event_alerts"
+        },
+        {
+          "path": "etl/activism_flow.py",
+          "function": "_drain_pending_activism_event_alerts",
           "calls": "fire_alerts_for_event"
         },
         {
@@ -358,7 +368,7 @@
       "emission_sites": [
         {
           "path": "etl/activism_flow.py",
-          "function": "fetch_activism_filings"
+          "function": "_stage_activism_event_alert_pending"
         }
       ],
       "ownership_scope": "Issue #1791 owns this inventory and returned evidence only. No production repair is assigned or authorized by this row."
@@ -575,7 +585,7 @@
     "alerts/db.py": "92df3ea25722937108fc51b98c4fb7edd59607a7fb785fb66bdca3729033989b",
     "alerts/integration.py": "a5b3518f9a1ea6ae178e4b2e7885c9814c289ba13de4f28a96f8f7980ca8e343",
     "alerts/models.py": "3e465ec0ce5b67987e921853aea4ebe132732c28ab4215b0da4b60676e04eb7a",
-    "etl/activism_flow.py": "1978a359576105410532136a082d61f479e702af177da3224e61af228b96bcc8",
+    "etl/activism_flow.py": "63a110d0f486c22c975c9a6085b1a68c56d81e4c4fefb3f2e2bd4f31666c2b40",
     "etl/conviction_flow.py": "8c9ef550288e5c8a2272377320be4472a41c700753dcf3d158c21ab4cf85d039",
     "etl/daily_diff_flow.py": "15fb73143de2d9565da355a19a97e32b688712e39245460419944ca5fd633f52",
     "etl/data_quality_flow.py": "b3cba5da3052ce06548e7694f47dbbc9078877eb5bafc46a9bcd23fcb8a5e59d",
