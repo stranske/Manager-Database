@@ -537,6 +537,84 @@ async def test_fetch_activism_filings_recovers_pending_dispatch_after_interrupt(
 
 
 @pytest.mark.asyncio
+async def test_drain_clears_pending_when_dispatcher_has_no_registered_channel(
+    monkeypatch, activism_ingest
+):
+    """Pending rows must retire when dispatch cannot claim an otherwise-eligible channel."""
+    import etl.activism_flow as activism_flow
+
+    db_path, channels, _ = activism_ingest
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    assert _pending_alert_count(db_path) == 0
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        event_id = int(
+            conn.execute(
+                "SELECT event_id FROM activism_events WHERE event_type = 'initial_stake'"
+            ).fetchone()[0]
+        )
+        detected_at = conn.execute(
+            "SELECT detected_at FROM activism_events WHERE event_id = ?", (event_id,)
+        ).fetchone()[0]
+        rule_id = int(conn.execute("SELECT rule_id FROM alert_rules LIMIT 1").fetchone()[0])
+        conn.execute("DELETE FROM activism_event_alert_pending")
+        conn.execute(
+            "INSERT INTO activism_event_alert_pending(event_id, rule_id, channel, detected_at) "
+            "VALUES (?, ?, ?, ?)",
+            (event_id, rule_id, "webhook", detected_at),
+        )
+        conn.commit()
+
+    real_fire = alert_integration.fire_alerts_for_event
+
+    async def fire_without_webhook(conn, event, channels=None, *, observed_channels=None):
+        configured = dict(alert_integration.build_configured_channels())
+        configured.pop("webhook", None)
+        return await real_fire(
+            conn,
+            event,
+            channels=channels or configured,
+            observed_channels=observed_channels,
+        )
+
+    monkeypatch.setattr(alert_integration, "fire_alerts_for_event", fire_without_webhook)
+    channels["webhook"] = type(channels["email"])("webhook")
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    assert _pending_alert_count(db_path) == 0
+
+
+@pytest.mark.asyncio
+async def test_drain_clears_orphan_pending_for_unconfigured_channel(monkeypatch, activism_ingest):
+    """Legacy pending rows for channels outside build_configured_channels must not block drain."""
+    import etl.activism_flow as activism_flow
+
+    db_path, _, _ = activism_ingest
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        event_id = int(
+            conn.execute(
+                "SELECT event_id FROM activism_events WHERE event_type = 'initial_stake'"
+            ).fetchone()[0]
+        )
+        detected_at = conn.execute(
+            "SELECT detected_at FROM activism_events WHERE event_id = ?", (event_id,)
+        ).fetchone()[0]
+        rule_id = int(conn.execute("SELECT rule_id FROM alert_rules LIMIT 1").fetchone()[0])
+        conn.execute("DELETE FROM activism_event_alert_pending")
+        conn.execute(
+            "INSERT INTO activism_event_alert_pending(event_id, rule_id, channel, detected_at) "
+            "VALUES (?, ?, ?, ?)",
+            (event_id, rule_id, "webhook", detected_at),
+        )
+        conn.commit()
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+    assert _pending_alert_count(db_path) == 0
+
+
+@pytest.mark.asyncio
 async def test_parse_13d_extracts_core_fields():
     raw = Path("tests/data/sample_13d.txt").read_text()
 
