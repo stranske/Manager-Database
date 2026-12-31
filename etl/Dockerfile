@@ -10,8 +10,10 @@ COPY pyproject.toml README.md /app/
 COPY *.py /app/
 COPY adapters adapters
 COPY alerts alerts
+COPY chains chains
 COPY utils utils
 COPY services services
+COPY tools tools
 COPY api api
 COPY etl etl
 COPY llm llm
