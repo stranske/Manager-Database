@@ -8,6 +8,8 @@ import yaml  # type: ignore[import-untyped]
 
 from scripts import db_snapshot_restore
 
+SNAPSHOT_URI = "s3://manager-db-backups/prod/manager-database-20260611T051500Z.dump"
+
 
 def test_backup_plan_masks_credentials_and_uses_encrypted_snapshot():
     plan = db_snapshot_restore.build_backup_plan(
@@ -73,6 +75,111 @@ def test_backup_requires_bucket_uri(monkeypatch):
 
     with pytest.raises(SystemExit, match="DB_SNAPSHOT_S3_URI"):
         db_snapshot_restore.main(["backup", "--dry-run"])
+
+
+def test_backup_dry_run_uses_db_url_when_snapshot_env_unset(monkeypatch, capsys):
+    calls: list[list[str]] = []
+    monkeypatch.delenv("DB_SNAPSHOT_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DB_URL", "postgresql://user:pw@db:5432/manager")
+    monkeypatch.setenv("DB_SNAPSHOT_S3_URI", "s3://manager-db-backups/prod")
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: calls.append(command))
+
+    assert db_snapshot_restore.main(["backup", "--dry-run"]) == 0
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["action"] == "backup"
+    assert output["database_url"] == "postgresql://***:***@db:5432/manager"
+    assert calls == []
+
+
+def test_restore_rejects_only_db_url_without_subprocess(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setenv("DB_URL", "postgresql://app:pw@db:5432/manager")
+    monkeypatch.delenv("DB_RESTORE_DATABASE_URL", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: calls.append(command))
+    restore_args = ["restore", "--snapshot-uri", SNAPSHOT_URI]
+
+    with pytest.raises(SystemExit, match="DB_RESTORE_DATABASE_URL is required"):
+        db_snapshot_restore.main([*restore_args, "--dry-run"])
+    assert calls == []
+
+    with pytest.raises(SystemExit, match="DB_RESTORE_DATABASE_URL is required"):
+        db_snapshot_restore.main(restore_args)
+    assert calls == []
+
+
+def test_restore_rejects_blank_restore_env_without_subprocess(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setenv("DB_RESTORE_DATABASE_URL", "   ")
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: calls.append(command))
+    restore_args = ["restore", "--snapshot-uri", SNAPSHOT_URI]
+
+    with pytest.raises(SystemExit, match="DB_RESTORE_DATABASE_URL is required"):
+        db_snapshot_restore.main([*restore_args, "--dry-run"])
+    assert calls == []
+
+    with pytest.raises(SystemExit, match="DB_RESTORE_DATABASE_URL is required"):
+        db_snapshot_restore.main(restore_args)
+    assert calls == []
+
+
+def test_explicit_restore_database_url_wins_over_db_url(monkeypatch, capsys):
+    calls: list[list[str]] = []
+    monkeypatch.setenv("DB_RESTORE_DATABASE_URL", "postgresql://restore:pw@db:5432/restore")
+    monkeypatch.setenv("DB_URL", "postgresql://app:pw@db:5432/manager")
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: calls.append(command))
+
+    assert (
+        db_snapshot_restore.main(
+            ["restore", "--snapshot-uri", SNAPSHOT_URI, "--dry-run"],
+        )
+        == 0
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["database_url"] == "postgresql://***:***@db:5432/restore"
+    assert calls == []
+
+
+def test_restore_honors_custom_database_url_env(monkeypatch, capsys):
+    calls: list[list[str]] = []
+    monkeypatch.setenv("CUSTOM_RESTORE_DATABASE_URL", "postgresql://custom:pw@db:5432/custom")
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: calls.append(command))
+
+    assert (
+        db_snapshot_restore.main(
+            [
+                "restore",
+                "--snapshot-uri",
+                SNAPSHOT_URI,
+                "--database-url-env",
+                "CUSTOM_RESTORE_DATABASE_URL",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+
+    output = json.loads(capsys.readouterr().out)
+    assert output["database_url"] == "postgresql://***:***@db:5432/custom"
+    assert calls == []
+
+
+def test_restore_requires_custom_database_url_env_when_unset(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.delenv("CUSTOM_RESTORE_DATABASE_URL", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda command, **_: calls.append(command))
+    restore_args = [
+        "restore",
+        "--snapshot-uri",
+        SNAPSHOT_URI,
+        "--database-url-env",
+        "CUSTOM_RESTORE_DATABASE_URL",
+    ]
+
+    with pytest.raises(SystemExit, match="CUSTOM_RESTORE_DATABASE_URL is required"):
+        db_snapshot_restore.main([*restore_args, "--dry-run"])
+    assert calls == []
 
 
 def test_database_snapshot_workflow_runs_dry_run_and_conditional_live_backup():
