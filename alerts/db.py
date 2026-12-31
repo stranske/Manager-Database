@@ -343,10 +343,8 @@ def ensure_activism_event_alert_pending_table(conn: Any) -> None:
             FOREIGN KEY(event_id) REFERENCES activism_events(event_id) ON DELETE CASCADE,
             FOREIGN KEY(rule_id) REFERENCES alert_rules(rule_id)
         )""")
-    conn.execute(
-        """CREATE INDEX IF NOT EXISTS idx_activism_event_alert_pending_detected
-           ON activism_event_alert_pending (detected_at)"""
-    )
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_activism_event_alert_pending_detected
+           ON activism_event_alert_pending (detected_at)""")
 
 
 def count_activism_event_alert_pending(conn: Any, *, manager_id: int | None = None) -> int:
