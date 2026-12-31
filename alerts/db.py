@@ -365,43 +365,67 @@ def claim_delivery(conn: Any, alert_id: int, channel: str) -> bool:
     return row is not None
 
 
-def _fetch_delivery_state(conn: Any, alert_id: int) -> tuple[list[str], dict[str, str]]:
-    ph = get_placeholder(conn)
-    row = conn.execute(
-        f"""SELECT delivered_channels, delivery_errors
-              FROM alert_history
-              WHERE alert_id = {ph}""",
-        (alert_id,),
-    ).fetchone()
-    if row is None:
-        raise ValueError(f"Alert history row not found: {alert_id}")
-    return deserialize_json_array(row[0]), deserialize_json_object(row[1])
-
-
 def record_delivery_success(conn: Any, alert_id: int, channel: str) -> None:
-    """Append a successfully delivered channel without duplicating prior entries."""
-    channels, errors = _fetch_delivery_state(conn, alert_id)
-    if channel not in channels:
-        channels.append(channel)
-
-    ph = get_placeholder(conn)
+    """Atomically append a successfully delivered channel without duplicating prior entries."""
     if is_sqlite(conn):
-        conn.execute(
+        row = conn.execute(
             """UPDATE alert_history
-                  SET delivered_channels = ?, delivery_errors = ?
-                WHERE alert_id = ?""",
-            (serialize_channels(conn, channels), serialize_json(errors), alert_id),
-        )
+                  SET delivered_channels = CASE
+                      WHEN EXISTS (
+                          SELECT 1
+                            FROM json_each(
+                                CASE
+                                    WHEN json_valid(delivered_channels)
+                                         AND json_type(delivered_channels) = 'array'
+                                        THEN delivered_channels
+                                    ELSE '[]'
+                                END
+                            )
+                           WHERE CAST(value AS TEXT) = ?
+                      ) THEN (
+                          CASE
+                              WHEN json_valid(delivered_channels)
+                                   AND json_type(delivered_channels) = 'array'
+                                  THEN delivered_channels
+                              ELSE '[]'
+                          END
+                      )
+                      ELSE json_insert(
+                          CASE
+                              WHEN json_valid(delivered_channels)
+                                   AND json_type(delivered_channels) = 'array'
+                                  THEN delivered_channels
+                              ELSE '[]'
+                          END,
+                          '$[#]',
+                          ?
+                      )
+                  END
+                WHERE alert_id = ?
+            RETURNING alert_id""",
+            (channel, channel, alert_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Alert history row not found: {alert_id}")
         conn.commit()
         return
 
-    conn.execute(
+    ph = get_placeholder(conn)
+    # Single-statement UPDATE acquires a row lock and evaluates against the latest committed
+    # row on both autocommit=True and caller-managed transactions without committing early.
+    row = conn.execute(
         f"""UPDATE alert_history
-              SET delivered_channels = {ph},
-                  delivery_errors = {ph}::jsonb
-            WHERE alert_id = {ph}""",
-        (channels, serialize_json(errors), alert_id),
-    )
+              SET delivered_channels = CASE
+                  WHEN {ph}::text = ANY(COALESCE(delivered_channels, ARRAY[]::text[]))
+                      THEN COALESCE(delivered_channels, ARRAY[]::text[])
+                  ELSE array_append(COALESCE(delivered_channels, ARRAY[]::text[]), {ph}::text)
+              END
+            WHERE alert_id = {ph}
+        RETURNING alert_id""",
+        (channel, channel, alert_id),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Alert history row not found: {alert_id}")
 
 
 def record_delivery_skipped(conn: Any, alert_id: int, channel: str, reason: str) -> None:
@@ -410,25 +434,44 @@ def record_delivery_skipped(conn: Any, alert_id: int, channel: str, reason: str)
 
 
 def record_delivery_error(conn: Any, alert_id: int, channel: str, error_message: str) -> None:
-    """Persist channel-specific delivery failures as a JSON object keyed by channel."""
-    channels, errors = _fetch_delivery_state(conn, alert_id)
-    errors[channel] = error_message
-
-    ph = get_placeholder(conn)
+    """Atomically persist a single channel's delivery failure in the error JSON map."""
     if is_sqlite(conn):
-        conn.execute(
+        row = conn.execute(
             """UPDATE alert_history
-                  SET delivered_channels = ?, delivery_errors = ?
-                WHERE alert_id = ?""",
-            (serialize_channels(conn, channels), serialize_json(errors), alert_id),
-        )
+                  SET delivery_errors = json_patch(
+                      CASE
+                          WHEN json_valid(delivery_errors)
+                               AND json_type(delivery_errors) = 'object'
+                              THEN delivery_errors
+                          ELSE '{}'
+                      END,
+                      json_object(?, ?)
+                  )
+                WHERE alert_id = ?
+            RETURNING alert_id""",
+            (channel, error_message, alert_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Alert history row not found: {alert_id}")
         conn.commit()
         return
 
-    conn.execute(
+    ph = get_placeholder(conn)
+    # Single-statement jsonb merge is atomic under autocommit=True and participates in an
+    # active caller transaction without committing caller domain writes early.
+    row = conn.execute(
         f"""UPDATE alert_history
-              SET delivered_channels = {ph},
-                  delivery_errors = {ph}::jsonb
-            WHERE alert_id = {ph}""",
-        (channels, serialize_json(errors), alert_id),
-    )
+              SET delivery_errors = (
+                  CASE
+                      WHEN delivery_errors IS NOT NULL
+                           AND jsonb_typeof(delivery_errors) = 'object'
+                          THEN delivery_errors
+                      ELSE '{{}}'::jsonb
+                  END
+              ) || jsonb_build_object({ph}::text, {ph}::text)
+            WHERE alert_id = {ph}
+        RETURNING alert_id""",
+        (channel, error_message, alert_id),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"Alert history row not found: {alert_id}")

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -577,3 +580,259 @@ async def test_dispatch_retry_preserves_durable_claim(tmp_path, failure):
         assert await dispatcher.dispatch_single(fired()) == first_id
         assert retry.execute("SELECT COUNT(*) FROM alert_history").fetchone() == (1,)
     assert sends == [42]
+
+
+class _InterleavingSqliteConnection(sqlite3.Connection):
+    """Pause right before UPDATE alert_history so another connection commits first."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._before_history_update = None
+
+    def arm_before_history_update(self, hook) -> None:
+        self._before_history_update = hook
+
+    def execute(self, sql, parameters=()):
+        if self._before_history_update is not None and "update alert_history" in " ".join(
+            sql.lower().split()
+        ):
+            hook = self._before_history_update
+            self._before_history_update = None
+            hook()
+        return super().execute(sql, parameters)
+
+
+def _run_interleaved_sqlite_dispatch(
+    db_path: Path,
+    *,
+    fired_factory,
+    email_result: DeliveryResult,
+    slack_result: DeliveryResult,
+    first_to_commit: str,
+) -> tuple[int, int, list[str], bool]:
+    email_claimed = threading.Event()
+    slack_claimed = threading.Event()
+    release_first_writer = threading.Event()
+    first_writer_committed = threading.Event()
+    hook_fired = threading.Event()
+    sends: list[str] = []
+    sends_lock = threading.Lock()
+
+    def trigger_first_writer() -> None:
+        hook_fired.set()
+        release_first_writer.set()
+        assert first_writer_committed.wait(timeout=5.0), "first writer did not commit in time"
+
+    def run_worker(role: str) -> int:
+        conn = sqlite3.connect(db_path, factory=_InterleavingSqliteConnection)
+        try:
+            if role == "slack":
+                assert email_claimed.wait(timeout=5.0), "email worker did not claim in time"
+
+            class _CoordinatedChannel(NotificationChannel):
+                def __init__(self, name: str, result: DeliveryResult) -> None:
+                    self.channel_name = name
+                    self._result = result
+
+                async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+                    _ = alert
+                    with sends_lock:
+                        sends.append(self.channel_name)
+                    if self.channel_name == "email":
+                        email_claimed.set()
+                        assert slack_claimed.wait(timeout=5.0), "slack worker did not claim in time"
+                    else:
+                        slack_claimed.set()
+
+                    if self.channel_name == first_to_commit:
+                        assert release_first_writer.wait(
+                            timeout=5.0
+                        ), "second writer never reached alert_history UPDATE"
+                    else:
+                        conn.arm_before_history_update(trigger_first_writer)
+                    return self._result
+
+            class _UnexpectedChannel(NotificationChannel):
+                def __init__(self, name: str) -> None:
+                    self.channel_name = name
+
+                async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+                    _ = alert
+                    raise AssertionError(
+                        f"{role} worker unexpectedly delivered {self.channel_name}"
+                    )
+
+            if role == "email":
+                channels = {
+                    "email": _CoordinatedChannel("email", email_result),
+                    "slack": _UnexpectedChannel("slack"),
+                }
+            else:
+                channels = {
+                    "email": _UnexpectedChannel("email"),
+                    "slack": _CoordinatedChannel("slack", slack_result),
+                }
+
+            dispatcher = AlertDispatcher(conn, channels)
+            return asyncio.run(dispatcher.dispatch_single(fired_factory()))
+        finally:
+            conn.close()
+            if role == "email":
+                email_claimed.set()
+            else:
+                slack_claimed.set()
+            if role == first_to_commit:
+                first_writer_committed.set()
+            else:
+                release_first_writer.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_email = pool.submit(run_worker, "email")
+        fut_slack = pool.submit(run_worker, "slack")
+        alert_id_email = fut_email.result(timeout=10.0)
+        alert_id_slack = fut_slack.result(timeout=10.0)
+
+    return alert_id_email, alert_id_slack, sends, hook_fired.is_set()
+
+
+@pytest.mark.parametrize("second_outcome", ["error", "skipped"])
+@pytest.mark.parametrize("first_to_commit", ["email", "slack"])
+def test_concurrent_two_connection_interleaving_preserves_both_outcomes(
+    tmp_path, second_outcome, first_to_commit
+):
+    from api.alerts import _channel_outcomes
+
+    db_path = tmp_path / f"interleaved-{second_outcome}-{first_to_commit}.db"
+    setup = _setup_db(db_path)
+    setup.close()
+
+    def fired() -> FiredAlert:
+        return FiredAlert(
+            rule=_build_rule(channels=["email", "slack"]),
+            event=AlertEvent(
+                event_type="new_filing",
+                manager_id=1,
+                payload={"filing_id": 77, "type": "13F-HR"},
+            ),
+            channels=["email", "slack"],
+        )
+
+    slack_result = (
+        DeliveryResult("slack", success=False, error_message="Slack timeout")
+        if second_outcome == "error"
+        else DeliveryResult("slack", success=True, skipped=True, error_message="webhook unset")
+    )
+
+    alert_id_email, alert_id_slack, sends, hook_fired = _run_interleaved_sqlite_dispatch(
+        db_path,
+        fired_factory=fired,
+        email_result=DeliveryResult("email", success=True),
+        slack_result=slack_result,
+        first_to_commit=first_to_commit,
+    )
+
+    assert hook_fired is True
+    assert alert_id_email == alert_id_slack
+    assert sorted(sends) == ["email", "slack"]
+
+    with sqlite3.connect(db_path) as reader:
+        row = reader.execute(
+            "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = ?",
+            (alert_id_email,),
+        ).fetchone()
+        assert row is not None
+        delivered = deserialize_json_array(row[0])
+        errors = deserialize_json_object(row[1])
+        claims = [
+            claim_row[0]
+            for claim_row in reader.execute(
+                "SELECT channel FROM alert_delivery_attempts "
+                "WHERE alert_id = ? ORDER BY channel",
+                (alert_id_email,),
+            ).fetchall()
+        ]
+
+    assert delivered == ["email"]
+    expected_error = "Slack timeout" if second_outcome == "error" else "skipped: webhook unset"
+    assert errors == {"slack": expected_error}
+    assert claims == ["email", "slack"]
+    assert _channel_outcomes(delivered, errors, claims) == {
+        "email": "delivered",
+        "slack": second_outcome,
+    }
+
+    class _ExplodingChannel(NotificationChannel):
+        def __init__(self, name: str) -> None:
+            self.channel_name = name
+
+        async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+            _ = alert
+            raise AssertionError(f"replay must not re-send {self.channel_name}")
+
+    with sqlite3.connect(db_path) as replay_conn:
+        replay_dispatcher = AlertDispatcher(
+            replay_conn,
+            {"email": _ExplodingChannel("email"), "slack": _ExplodingChannel("slack")},
+        )
+        assert asyncio.run(replay_dispatcher.dispatch_single(fired())) == alert_id_email
+
+
+@pytest.mark.parametrize(
+    ("case", "email_result", "slack_result", "expected_delivered", "expected_errors"),
+    [
+        pytest.param(
+            "both-success",
+            DeliveryResult("email", success=True),
+            DeliveryResult("slack", success=True),
+            {"email", "slack"},
+            {},
+            id="both-success",
+        ),
+        pytest.param(
+            "skipped-and-error",
+            DeliveryResult("email", success=True, skipped=True, error_message="SMTP unset"),
+            DeliveryResult("slack", success=False, error_message="HTTP 503"),
+            set(),
+            {"email": "skipped: SMTP unset", "slack": "HTTP 503"},
+            id="skipped-and-error",
+        ),
+    ],
+)
+def test_concurrent_same_column_interleaving_preserves_both_channels(
+    tmp_path, case, email_result, slack_result, expected_delivered, expected_errors
+):
+    db_path = tmp_path / f"same-column-{case}.db"
+    setup = _setup_db(db_path)
+    setup.close()
+
+    def fired() -> FiredAlert:
+        return FiredAlert(
+            rule=_build_rule(channels=["email", "slack"]),
+            event=AlertEvent(
+                event_type="new_filing",
+                manager_id=1,
+                payload={"filing_id": 78, "type": "13F-HR"},
+            ),
+            channels=["email", "slack"],
+        )
+
+    alert_id_email, alert_id_slack, sends, hook_fired = _run_interleaved_sqlite_dispatch(
+        db_path,
+        fired_factory=fired,
+        email_result=email_result,
+        slack_result=slack_result,
+        first_to_commit="slack",
+    )
+
+    assert hook_fired is True
+    assert alert_id_email == alert_id_slack
+    assert sorted(sends) == ["email", "slack"]
+
+    with sqlite3.connect(db_path) as reader:
+        row = reader.execute(
+            "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = ?",
+            (alert_id_email,),
+        ).fetchone()
+    assert row is not None
+    assert set(deserialize_json_array(row[0])) == expected_delivered
+    assert deserialize_json_object(row[1]) == expected_errors

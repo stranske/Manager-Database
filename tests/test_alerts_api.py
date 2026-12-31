@@ -651,6 +651,104 @@ async def test_history_reports_error_for_failed_slack_delivery(tmp_path, monkeyp
     assert alerts[0]["channel_outcomes"] == {"slack": "error"}
 
 
+@pytest.mark.parametrize("second_outcome", ["error", "skipped"])
+@pytest.mark.parametrize("first_to_commit", ["email", "slack"])
+def test_history_and_outcome_counts_after_interleaved_two_connection_dispatch(
+    tmp_path, monkeypatch, second_outcome, first_to_commit
+):
+    from datetime import UTC, datetime
+
+    from alerts.channels import DeliveryResult
+    from alerts.db import ensure_alert_tables, fetch_rule_by_id, rule_from_row
+    from alerts.models import AlertEvent, FiredAlert
+    from tests.test_alert_channels import _run_interleaved_sqlite_dispatch
+
+    db_path = tmp_path / f"interleaved-api-{second_outcome}-{first_to_commit}.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+
+    create_response = asyncio.run(
+        _request(
+            "POST",
+            "/api/alerts/rules",
+            json=_create_rule_payload(event_type="new_filing", channels=["email", "slack"]),
+        )
+    )
+    assert create_response.status_code == 201
+    rule_id = create_response.json()["rule_id"]
+
+    with sqlite3.connect(db_path) as setup:
+        setup.execute(
+            "CREATE TABLE IF NOT EXISTS managers (manager_id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+        )
+        setup.execute("INSERT OR IGNORE INTO managers(manager_id, name) VALUES (1, 'Elliott')")
+        ensure_alert_tables(setup)
+        rule_row = fetch_rule_by_id(setup, rule_id)
+        assert rule_row is not None
+        rule = rule_from_row(rule_row)
+
+    def fired() -> FiredAlert:
+        return FiredAlert(
+            rule=rule,
+            event=AlertEvent(
+                event_type="new_filing",
+                manager_id=1,
+                occurred_at=datetime(2026, 1, 1, tzinfo=UTC),
+                payload={"filing_id": 101, "type": "13F-HR"},
+            ),
+            channels=["email", "slack"],
+        )
+
+    slack_result = (
+        DeliveryResult("slack", success=False, error_message="Slack timeout")
+        if second_outcome == "error"
+        else DeliveryResult("slack", success=True, skipped=True, error_message="webhook unset")
+    )
+
+    alert_id_email, alert_id_slack, sends, hook_fired = _run_interleaved_sqlite_dispatch(
+        db_path,
+        fired_factory=fired,
+        email_result=DeliveryResult("email", success=True),
+        slack_result=slack_result,
+        first_to_commit=first_to_commit,
+    )
+    assert hook_fired is True
+    assert alert_id_email == alert_id_slack
+    assert sorted(sends) == ["email", "slack"]
+
+    history_response = asyncio.run(
+        _request("GET", "/api/alerts/history", params={"event_type": "new_filing"})
+    )
+    assert history_response.status_code == 200
+    history = history_response.json()
+    assert len(history) == 1
+    assert history[0]["alert_id"] == alert_id_email
+    assert history[0]["delivered_channels"] == ["email"]
+    assert history[0]["channel_outcomes"] == {
+        "email": "delivered",
+        "slack": second_outcome,
+    }
+
+    unknown_response = asyncio.run(
+        _request("GET", "/api/alerts/history", params={"outcome": "unknown"})
+    )
+    assert unknown_response.status_code == 200
+    assert unknown_response.json() == []
+
+    skipped_response = asyncio.run(
+        _request("GET", "/api/alerts/history", params={"outcome": "skipped"})
+    )
+    assert skipped_response.status_code == 200
+    expected_skipped_ids = [alert_id_email] if second_outcome == "skipped" else []
+    assert [row["alert_id"] for row in skipped_response.json()] == expected_skipped_ids
+
+    counts_response = asyncio.run(_request("GET", "/api/alerts/delivery-outcomes/count"))
+    assert counts_response.status_code == 200
+    assert counts_response.json() == {
+        "unknown": 0,
+        "skipped": 1 if second_outcome == "skipped" else 0,
+    }
+
+
 def test_acknowledge_all_respects_event_type_filter(tmp_path, monkeypatch):
     db_path = tmp_path / "alerts.db"
     monkeypatch.setenv("DB_PATH", str(db_path))
