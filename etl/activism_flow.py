@@ -22,7 +22,6 @@ from adapters.base import (
     table_exists,
 )
 from alerts import integration as alert_integration
-from alerts.channels import build_configured_channels
 from alerts.db import (
     count_activism_event_alert_pending,
     delivery_claim_exists,
@@ -338,6 +337,67 @@ def _activism_alert_event_from_row(row: tuple[Any, ...]) -> AlertEvent:
     )
 
 
+def _activism_event_from_events_row(row: tuple[Any, ...]) -> ActivismEvent:
+    detected_at = parse_timestamp(row[9])
+    if detected_at.tzinfo is None:
+        detected_at = detected_at.replace(tzinfo=UTC)
+    return ActivismEvent(
+        manager_id=int(row[1]),
+        filing_id=int(row[2]),
+        event_type=str(row[3]),
+        subject_company=str(row[4]),
+        subject_cusip=str(row[5]) if row[5] is not None else None,
+        ownership_pct=row[6],
+        previous_pct=row[7],
+        delta_pct=row[8],
+        threshold_crossed=row[10],
+        detected_at=detected_at,
+    )
+
+
+def _persist_new_activism_events_and_pending(
+    conn: Any, engine: AlertEngine, detected_events: list[ActivismEvent]
+) -> None:
+    """Persist activism events and pending dispatch rows in one commit."""
+
+    def _work() -> None:
+        persisted_events = insert_activism_events(conn, detected_events)
+        _stage_activism_event_alert_pending(conn, engine, persisted_events)
+
+    transaction = getattr(conn, "transaction", None)
+    if is_postgres(conn) and callable(transaction):
+        with transaction():
+            _work()
+    else:
+        _work()
+    conn.commit()
+
+
+def _backfill_missing_activism_event_alert_pending(
+    conn: Any, engine: AlertEngine, manager_id: int
+) -> None:
+    """Stage pending dispatch rows for events that committed without them."""
+    ph = get_placeholder(conn)
+    cutoff_dt = datetime.now(UTC) - ACTIVISM_ALERT_LOOKBACK
+    cutoff_param = _sqlite_detected_at(cutoff_dt) if is_sqlite(conn) else cutoff_dt.isoformat()
+    rows = conn.execute(
+        f"""SELECT event_id, manager_id, filing_id, event_type, subject_company,
+                   subject_cusip, ownership_pct, previous_pct, delta_pct, detected_at,
+                   threshold_crossed
+              FROM activism_events events
+             WHERE events.manager_id = {ph} AND events.detected_at >= {ph}
+               AND NOT EXISTS (
+                     SELECT 1 FROM activism_event_alert_pending pending
+                      WHERE pending.event_id = events.event_id
+               )""",
+        (manager_id, cutoff_param),
+    ).fetchall()
+    if not rows:
+        return
+    events = [_activism_event_from_events_row(row) for row in rows]
+    _stage_activism_event_alert_pending(conn, engine, events)
+
+
 def _stage_activism_event_alert_pending(
     conn: Any, engine: AlertEngine, events: list[ActivismEvent]
 ) -> None:
@@ -380,7 +440,7 @@ def _pending_observed_channels(
         (event_id,),
     ).fetchall()
     matches_by_rule = {match.rule.rule_id: match for match in engine.evaluate(alert_event)}
-    configured_channels = build_configured_channels()
+    configured_channels = alert_integration.build_configured_channels()
     observed: dict[str, list[str]] = {}
     for rule_id_raw, channel in rows:
         rule_id = int(rule_id_raw)
@@ -422,9 +482,20 @@ def _pending_observed_channels(
 
 
 def _retire_activism_event_alert_pending(
-    conn: Any, engine: AlertEngine, event_id: int, alert_event: AlertEvent
+    conn: Any,
+    engine: AlertEngine,
+    event_id: int,
+    alert_event: AlertEvent,
+    *,
+    observed_channels: dict[str, list[str]] | None = None,
 ) -> None:
     ph = get_placeholder(conn)
+    configured_channels = alert_integration.build_configured_channels()
+    dispatch_attempted = set()
+    if observed_channels:
+        for rule_id_key, channels in observed_channels.items():
+            for channel_name in channels:
+                dispatch_attempted.add((int(rule_id_key), channel_name))
     rows = conn.execute(
         f"""SELECT rule_id, channel FROM activism_event_alert_pending
              WHERE event_id = {ph}""",
@@ -432,6 +503,7 @@ def _retire_activism_event_alert_pending(
     ).fetchall()
     for rule_id_raw, channel in rows:
         rule_id = int(rule_id_raw)
+        channel_name = str(channel)
         rule_row = fetch_rule_by_id(conn, rule_id)
         if rule_row is None:
             conn.execute(
@@ -441,14 +513,19 @@ def _retire_activism_event_alert_pending(
             )
             continue
         rule = rule_from_row(rule_row)
-        fired = FiredAlert(rule=rule, event=alert_event, channels=[str(channel)])
-        should_retire = delivery_claim_exists(conn, fired, str(channel))
+        fired = FiredAlert(rule=rule, event=alert_event, channels=[channel_name])
+        should_retire = delivery_claim_exists(conn, fired, channel_name)
         if not should_retire:
-            still_eligible = any(
-                match.rule.rule_id == rule_id and str(channel) in match.channels
-                for match in engine.evaluate(alert_event)
-            )
-            should_retire = not still_eligible
+            if channel_name not in configured_channels:
+                should_retire = True
+            elif (rule_id, channel_name) in dispatch_attempted:
+                should_retire = True
+            else:
+                still_eligible = any(
+                    match.rule.rule_id == rule_id and channel_name in match.channels
+                    for match in engine.evaluate(alert_event)
+                )
+                should_retire = not still_eligible
         if should_retire:
             conn.execute(
                 f"""DELETE FROM activism_event_alert_pending
@@ -476,6 +553,7 @@ def _next_pending_activism_event_id(conn: Any, manager_id: int) -> int | None:
 async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tuple[int, int]:
     ensure_activism_event_alert_pending_table(conn)
     engine = AlertEngine(conn)
+    _backfill_missing_activism_event_alert_pending(conn, engine, manager_id)
     pending_before = count_activism_event_alert_pending(conn, manager_id=manager_id)
     dispatched = 0
     ph = get_placeholder(conn)
@@ -497,12 +575,16 @@ async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tu
             continue
         alert_event = _activism_alert_event_from_row(row)
         observed_channels = _pending_observed_channels(conn, engine, event_id, alert_event)
+        attempted_observed: dict[str, list[str]] | None = None
         if observed_channels:
             await alert_integration.fire_alerts_for_event(
                 conn, alert_event, observed_channels=observed_channels
             )
+            attempted_observed = observed_channels
             dispatched += 1
-        _retire_activism_event_alert_pending(conn, engine, event_id, alert_event)
+        _retire_activism_event_alert_pending(
+            conn, engine, event_id, alert_event, observed_channels=attempted_observed
+        )
     pending_after = count_activism_event_alert_pending(conn, manager_id=manager_id)
     logger.info(
         "Drained pending activism alert dispatch rows",
@@ -590,9 +672,7 @@ async def fetch_activism_filings(manager_id: int, since: str) -> list[dict[str, 
             }
             if is_new:
                 detected_events = detect_events(conn, filing_row)
-                persisted_events = insert_activism_events(conn, detected_events)
-                _stage_activism_event_alert_pending(conn, engine, persisted_events)
-                conn.commit()
+                _persist_new_activism_events_and_pending(conn, engine, detected_events)
                 await _drain_pending_activism_event_alerts(conn, manager_id)
             inserted.append(
                 {**parsed, "filing_type": form_type, "raw_key": raw_key, "filing_id": filing_id}
