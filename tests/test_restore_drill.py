@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml  # type: ignore[import-untyped]
 from sqlalchemy.engine import make_url
 
 from scripts import db_snapshot_restore
@@ -552,10 +553,21 @@ def test_safe_url_display_hides_password() -> None:
 
 def test_restore_drill_wired_into_postgres_integration_job() -> None:
     """T4: postgres-integration must install matching PG 16 clients and run this module."""
-    ci_text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    assert "Run disposable Postgres restore drill" in ci_text
-    assert "postgresql-client-16" in ci_text
-    assert "tests/test_restore_drill.py" in ci_text
+    ci_path = ROOT / ".github/workflows/ci.yml"
+    workflow = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+    job = workflow["jobs"]["postgres-integration"]
+    assert job["env"]["MGRDB_PG_TEST_URL"]
+    assert job["env"]["MGRDB_RESTORE_DRILL_STRICT_PG_CLIENT"] == "1"
+
+    step_runs = [
+        step["run"]
+        for step in job["steps"]
+        if isinstance(step, dict) and isinstance(step.get("run"), str)
+    ]
+    install_run = next(run for run in step_runs if "postgresql-client-16" in run)
+    assert "/usr/lib/postgresql/16/bin" in install_run
+    drill_run = next(run for run in step_runs if "tests/test_restore_drill.py" in run)
+    assert drill_run.strip() == "pytest -v -s tests/test_restore_drill.py"
 
 
 def test_pg_client_version_mismatch_skips_outside_ci(monkeypatch: pytest.MonkeyPatch) -> None:
