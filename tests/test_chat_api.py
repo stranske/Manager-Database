@@ -1310,3 +1310,123 @@ def test_chat_api_nl_query_scopes_manager_selection_and_filings_aggregates(tmp_p
     unfiltered_body = unfiltered.json()
     assert "Elliott" in unfiltered_body["answer"]
     assert "Other Capital" in unfiltered_body["answer"]
+
+
+def _seed_two_manager_chat_db(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE managers (id INTEGER PRIMARY KEY, name TEXT, aliases TEXT, cik TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO managers(id, name, aliases, cik) VALUES (?, ?, ?, NULL)",
+        [
+            (1, "Elliott", '["Elliott Management", "Shared Alias"]'),
+            (2, "SIR Capital", '["Shared Alias"]'),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("chain_name", ["rag_search", "nl_query"])
+@pytest.mark.parametrize(
+    "context",
+    [
+        {"manager_id": "invalid"},
+        {"manager_ids": ["invalid"]},
+    ],
+)
+def test_rag_and_nl_query_reject_invalid_manager_ids_before_chain_build(
+    tmp_path, monkeypatch, chain_name, context
+):
+    db_path = tmp_path / "invalid-manager-scope.db"
+    _seed_two_manager_chat_db(db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+
+    chain_builds: list[str] = []
+
+    def _unexpected_chain_build(name, *_args, **_kwargs):
+        chain_builds.append(name)
+        raise AssertionError("invalid manager scope must be rejected before chain construction")
+
+    monkeypatch.setattr(chat_api_module, "_build_chat_client_info", lambda: object())
+    monkeypatch.setattr(chat_api_module, "_build_chain", _unexpected_chain_build)
+
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={"chain": chain_name, "question": "Scoped question", "context": context},
+        )
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "Manager filter did not resolve to any manager IDs",
+    }
+    assert chain_builds == []
+
+
+@pytest.mark.parametrize("chain_name", ["rag_search", "nl_query"])
+def test_rag_and_nl_query_two_manager_scope_controls(tmp_path, monkeypatch, chain_name):
+    db_path = tmp_path / "two-manager-scope.db"
+    _seed_two_manager_chat_db(db_path)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+
+    seen: list[dict[str, Any] | None] = []
+
+    class RecordingChain:
+        def run(self, question, context=None):
+            seen.append(context)
+            return {"answer": "scoped answer", "sources": [{"manager_scope": context}]}
+
+        def invoke(self, payload):
+            context = payload.get("context")
+            seen.append(context)
+            return {"answer": "scoped answer", "sources": []}
+
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(client=object(), provider_label="test"),
+    )
+    monkeypatch.setattr(chat_api_module, "_build_chain", lambda name, info: RecordingChain())
+
+    def ask(context: dict[str, Any] | None, *, expect_unavailable: bool = False) -> dict[str, Any]:
+        body: dict[str, Any] = {"chain": chain_name, "question": "What changed?"}
+        if context is not None:
+            body["context"] = context
+        response = asyncio.run(_request("POST", "/api/chat", json=body))
+        assert response.status_code == 200
+        payload = response.json()
+        if expect_unavailable:
+            assert "unavailable" in payload["answer"].lower()
+            assert payload["sources"] == []
+        else:
+            assert payload["answer"] == "scoped answer"
+        return payload
+
+    seen.clear()
+    ask({"manager_ids": [1]})
+    assert seen[-1]["manager_ids"] == [1]
+
+    seen.clear()
+    ask({"manager_ids": [1, 2]})
+    assert seen[-1]["manager_ids"] == [1, 2]
+
+    seen.clear()
+    ask({"manager_name": "Elliott Management"})
+    assert seen[-1]["manager_ids"] == [1]
+
+    for ambiguous in ("Shared Alias", "Nobody Capital"):
+        seen.clear()
+        ask({"manager_name": ambiguous}, expect_unavailable=True)
+        assert seen == []
+
+    seen.clear()
+    ask(None)
+    assert seen[-1] in (None, {})
+
+    seen.clear()
+    ask({"manager_ids": []})
+    assert seen[-1] is not None
