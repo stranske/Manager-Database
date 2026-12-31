@@ -4,6 +4,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 
 from alerts.channels import (
@@ -224,6 +225,212 @@ async def test_slack_channel_posts_blocks(monkeypatch):
     assert result.success is True
     assert calls[0][0] == "https://hooks.slack.test/services/abc"
     assert "blocks" in calls[0][1]
+
+
+class _FakeSlackResponse:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+
+
+def _fired_slack(*, filing_id: int = 7) -> FiredAlert:
+    return FiredAlert(
+        rule=_build_rule(channels=["slack"]),
+        event=AlertEvent(
+            event_type="new_filing",
+            manager_id=1,
+            payload={"filing_id": filing_id, "type": "13F-HR"},
+        ),
+        channels=["slack"],
+    )
+
+
+def _install_recording_slack_client(
+    monkeypatch: pytest.MonkeyPatch,
+    handler,
+) -> tuple[AlertDispatcher, list[int]]:
+    posts: list[int] = []
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            _ = (args, kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            _ = (exc_type, exc, tb)
+
+        async def post(self, url, json):
+            _ = (url, json)
+            posts.append(1)
+            return handler(len(posts))
+
+    monkeypatch.setattr("alerts.channels.httpx.AsyncClient", FakeAsyncClient)
+    channel = SlackChannel(
+        webhook_url="https://hooks.slack.test/services/abc",
+        min_interval_seconds=0.0,
+    )
+    return channel, posts
+
+
+async def _assert_slack_replay_single_post(
+    conn: sqlite3.Connection,
+    dispatcher: AlertDispatcher,
+    posts: list[int],
+    fired: FiredAlert,
+    *,
+    expect_delivered: bool,
+) -> int:
+    from api.alerts import _channel_outcomes
+
+    alert_id = await dispatcher.dispatch_single(fired)
+    assert await dispatcher.dispatch_single(fired) == alert_id
+    assert len(posts) == 1
+    claim_count = conn.execute(
+        "SELECT COUNT(*) FROM alert_delivery_attempts WHERE alert_id = ? AND channel = 'slack'",
+        (alert_id,),
+    ).fetchone()[0]
+    assert claim_count == 1
+    row = conn.execute(
+        "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = ?",
+        (alert_id,),
+    ).fetchone()
+    delivered = deserialize_json_array(row[0])
+    errors = deserialize_json_object(row[1])
+    if expect_delivered:
+        assert delivered == ["slack"]
+        assert "slack" not in errors
+        assert _channel_outcomes(delivered, errors, ["slack"])["slack"] == "delivered"
+    else:
+        assert "slack" not in delivered
+        assert "slack" in errors
+        assert _channel_outcomes(delivered, errors, ["slack"])["slack"] == "error"
+    return alert_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param("read_timeout", id="read-timeout"),
+        pytest.param("write_timeout", id="write-timeout"),
+        pytest.param("disconnect", id="disconnect"),
+        pytest.param(500, id="http-500"),
+        pytest.param(502, id="http-502"),
+        pytest.param(503, id="http-503"),
+        pytest.param(504, id="http-504"),
+    ],
+)
+async def test_slack_ambiguous_failures_single_post_through_dispatcher(
+    tmp_path, monkeypatch, failure
+):
+    conn = _setup_db(tmp_path / "slack-single-post.db")
+
+    def handler(attempt: int):
+        if failure == "read_timeout":
+            raise httpx.ReadTimeout("read timed out", request=httpx.Request("POST", "http://test"))
+        if failure == "write_timeout":
+            raise httpx.WriteTimeout(
+                "write timed out", request=httpx.Request("POST", "http://test")
+            )
+        if failure == "disconnect":
+            raise httpx.RemoteProtocolError("connection reset by peer")
+        if isinstance(failure, int):
+            if attempt == 1:
+                return _FakeSlackResponse(failure)
+            return _FakeSlackResponse(200)
+        raise AssertionError(f"unexpected failure fixture: {failure}")
+
+    channel, posts = _install_recording_slack_client(monkeypatch, handler)
+    dispatcher = AlertDispatcher(conn, {"slack": channel})
+    try:
+        await _assert_slack_replay_single_post(
+            conn, dispatcher, posts, _fired_slack(), expect_delivered=False
+        )
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param("connection_error", id="connection-error"),
+        pytest.param(429, id="http-429"),
+    ],
+)
+async def test_slack_transport_errors_single_post_through_dispatcher(
+    tmp_path, monkeypatch, failure
+):
+    conn = _setup_db(tmp_path / "slack-transport.db")
+
+    def handler(attempt: int):
+        if failure == "connection_error":
+            raise httpx.ConnectError("connection refused")
+        if failure == 429:
+            if attempt == 1:
+                return _FakeSlackResponse(429)
+            return _FakeSlackResponse(200)
+        raise AssertionError(f"unexpected failure fixture: {failure}")
+
+    channel, posts = _install_recording_slack_client(monkeypatch, handler)
+    dispatcher = AlertDispatcher(conn, {"slack": channel})
+    try:
+        await _assert_slack_replay_single_post(
+            conn, dispatcher, posts, _fired_slack(), expect_delivered=False
+        )
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_slack_success_single_post_through_dispatcher(tmp_path, monkeypatch):
+    conn = _setup_db(tmp_path / "slack-success.db")
+    channel, posts = _install_recording_slack_client(
+        monkeypatch, lambda attempt: _FakeSlackResponse(200)
+    )
+    dispatcher = AlertDispatcher(conn, {"slack": channel})
+    try:
+        await _assert_slack_replay_single_post(
+            conn, dispatcher, posts, _fired_slack(), expect_delivered=True
+        )
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_slack_different_filing_gets_separate_attempt(tmp_path, monkeypatch):
+    conn = _setup_db(tmp_path / "slack-filings.db")
+
+    def handler(attempt: int):
+        if attempt == 1:
+            return _FakeSlackResponse(500)
+        return _FakeSlackResponse(200)
+
+    channel, posts = _install_recording_slack_client(monkeypatch, handler)
+    dispatcher = AlertDispatcher(conn, {"slack": channel})
+    try:
+        first_id = await dispatcher.dispatch_single(_fired_slack(filing_id=7))
+        second_id = await dispatcher.dispatch_single(_fired_slack(filing_id=8))
+        assert first_id != second_id
+        assert len(posts) == 2
+        assert conn.execute(
+            "SELECT COUNT(*) FROM alert_delivery_attempts WHERE channel = 'slack'"
+        ).fetchone() == (2,)
+
+        from api.alerts import _channel_outcomes
+
+        for alert_id, delivered in ((first_id, False), (second_id, True)):
+            row = conn.execute(
+                "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = ?",
+                (alert_id,),
+            ).fetchone()
+            channels = deserialize_json_array(row[0])
+            errors = deserialize_json_object(row[1])
+            outcome = _channel_outcomes(channels, errors, ["slack"])["slack"]
+            assert outcome == ("delivered" if delivered else "error")
+    finally:
+        conn.close()
 
 
 @pytest.mark.asyncio
