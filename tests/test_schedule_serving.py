@@ -415,7 +415,7 @@ def _wait_for_scheduled_news_ingestion(
     raise AssertionError("Fixture news persisted but no completed Prefect flow run was observed")
 
 
-def _start_prefect_server(prefect_home: Path, prefect_api_url: str) -> subprocess.Popen[bytes]:
+def _start_prefect_server(prefect_home: Path, prefect_api_url: str) -> subprocess.Popen[Any]:
     prefect_port = urllib.parse.urlparse(prefect_api_url).port
     if prefect_port is None:
         raise AssertionError(f"Could not parse port from Prefect API URL {prefect_api_url!r}")
