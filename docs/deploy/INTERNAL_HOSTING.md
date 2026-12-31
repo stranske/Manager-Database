@@ -17,8 +17,18 @@ The compose stack (`docker-compose.yml`) already defines every service needed:
 | ------- | --------------- | ---- | ---- |
 | `db`    | `pgvector/pgvector:pg16` | 5432 | Postgres data plane (stays internal) |
 | `minio` | object store | 9000 | Document/object storage (stays internal) |
+| `prefect` | `prefect server start` | 4200 | Local Prefect API/scheduler (`PREFECT_API_URL` for workers) |
+| `etl`   | `python -m etl.serve_schedules` | — | Default EDGAR/news Prefect schedules (`ETL_OPT_IN_DEPLOYMENTS` for opt-ins) |
 | `api`   | `uvicorn api.chat:app` | 8000 | Deterministic + chat API |
 | `ui`    | Streamlit | 8501 | Analyst browser UI |
+
+Compose reads opt-in settings from the host environment or a project `.env` file
+and forwards the interpolated values to `etl`. To use a separate `KEY=value` file,
+run `docker compose --env-file secrets.env up -d db minio prefect etl`. A Compose
+YAML override (`docker-compose.override.yml`) can also set the variables directly
+under `services.etl.environment`. `DIGEST_LOOKBACK_HOURS` defaults to `24`. For
+`daily-diff` and `data-quality`, Compose sets `TZ` from `TZ`, then `LOCAL_TZ`, then
+`UTC`.
 
 The `api` service has a healthcheck and the deterministic routes
 (`/managers`, `/health/detailed`, `/signals`, `/activism`, `/search`) carry **no
@@ -43,10 +53,13 @@ On a **fresh** Postgres `pgdata` volume, `db` automatically applies `schema.sql`
 
 ```bash
 # Fresh volume on the internal host, from the repo root:
-docker compose up -d db minio api ui
+docker compose up -d db minio prefect etl api ui
 
 # Confirm the API is healthy before exposing the UI URL:
 curl -fsS http://<internal-host>:8000/health/detailed
+
+# Confirm the scheduler image exposes the default deployments:
+docker compose run --rm --no-deps etl python -c "from etl.serve_schedules import deployments_to_serve; print([d.name for d in deployments_to_serve()])"
 ```
 
 #### Upgrading an existing PostgreSQL volume (migration 026)

@@ -147,12 +147,21 @@ Feel free to open issues or pull requests as you iterate.
    ```
    Parsed rows will be stored in `dev.db` and raw filings uploaded to the `filings` bucket in MinIO.
 
-3. Serve the scheduled EDGAR deployment when operators want the nightly Prefect path:
+3. Serve the default Prefect schedules (`edgar-nightly` at `0 4 * * *` and `news-hourly` at
+   `0 * * * *`) through the Compose stack:
    ```bash
-   prefect deployment serve etl/edgar_flow.py:edgar_deployment
+   docker compose up -d db minio prefect etl
    ```
-   Use the Python command above for a one-off manual run; use the Prefect deployment command
-   to activate the `edgar-nightly` schedule.
+   The `etl` service runs `python -m etl.serve_schedules` with `PREFECT_API_URL` pointed at
+   the local `prefect` server. Opt in to additional deployments with
+   `ETL_OPT_IN_DEPLOYMENTS` (comma-separated Prefect deployment names). Each opt-in name and
+   its prerequisites are documented in `etl/serve_schedules.py`. Compose reads settings from the
+   host environment or a project `.env` file and forwards the interpolated values to `etl`.
+   For a separate `KEY=value` file, run `docker compose --env-file secrets.env up -d db minio prefect etl`.
+   A `docker-compose.override.yml` can also set the variables directly under `services.etl.environment`.
+   Set `TZ` for the `daily-diff` and `data-quality` schedules. Compose falls back to `LOCAL_TZ`
+   and then `UTC`.
+   Use `python etl/edgar_flow.py` or `python etl/news_flow.py` for one-off manual runs.
 
    The UK Companies House adapter uses HTTP Basic auth for live filing-history
    and document requests. Set `COMPANIES_HOUSE_API_KEY` to the Companies House
@@ -164,7 +173,7 @@ Feel free to open issues or pull requests as you iterate.
    ```
    The digest reads recent `filings`, manager-linked `news_items`, and unacknowledged
    important `alert_history` rows from `DB_PATH`/`DB_URL`. Configure
-   `DIGEST_LOOKBACK_HOURS`, `DIGEST_EMAIL_TO`, and `DIGEST_EMAIL_FROM` for scheduled
+   `DIGEST_LOOKBACK_HOURS` (default `24`), `DIGEST_EMAIL_TO`, and `DIGEST_EMAIL_FROM` for scheduled
    delivery; it reuses the existing SMTP/SendGrid environment variables from alert email
    delivery.
 
