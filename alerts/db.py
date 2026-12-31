@@ -297,6 +297,24 @@ def _delivery_event_key(fired: FiredAlert) -> str:
     return hashlib.sha256(serialize_json(identity).encode()).hexdigest()
 
 
+def _ensure_alert_delivery_claim_tables(conn: Any) -> None:
+    if is_sqlite(conn):
+        ensure_alert_tables(conn)
+        _sqlite_add_column_if_missing(conn, "alert_history", "event_key", "TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_history_event_key "
+            "ON alert_history(event_key)"
+        )
+        conn.execute("""CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
+            alert_id bigint NOT NULL REFERENCES alert_history(alert_id) ON DELETE CASCADE,
+            channel text NOT NULL,
+            claimed_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (alert_id, channel)
+        )""")
+        return
+    _require_postgres_alert_claim_schema(conn)
+
+
 def _require_postgres_alert_claim_schema(conn: Any) -> None:
     """Verify PostgreSQL alert claim objects exist without running runtime DDL."""
     missing: list[str] = []
@@ -312,23 +330,58 @@ def _require_postgres_alert_claim_schema(conn: Any) -> None:
         )
 
 
+def ensure_activism_event_alert_pending_table(conn: Any) -> None:
+    """SQLite bootstrap for activism per-channel dispatch recovery rows."""
+    if not is_sqlite(conn):
+        return
+    conn.execute("""CREATE TABLE IF NOT EXISTS activism_event_alert_pending (
+            event_id INTEGER NOT NULL,
+            rule_id INTEGER NOT NULL,
+            channel TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            PRIMARY KEY (event_id, rule_id, channel),
+            FOREIGN KEY(event_id) REFERENCES activism_events(event_id) ON DELETE CASCADE,
+            FOREIGN KEY(rule_id) REFERENCES alert_rules(rule_id)
+        )""")
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_activism_event_alert_pending_detected
+           ON activism_event_alert_pending (detected_at)"""
+    )
+
+
+def count_activism_event_alert_pending(conn: Any, *, manager_id: int | None = None) -> int:
+    if manager_id is None:
+        row = conn.execute("SELECT COUNT(*) FROM activism_event_alert_pending").fetchone()
+        return int(row[0]) if row else 0
+    ph = get_placeholder(conn)
+    row = conn.execute(
+        f"""SELECT COUNT(*)
+              FROM activism_event_alert_pending pending
+              JOIN activism_events events ON events.event_id = pending.event_id
+             WHERE events.manager_id = {ph}""",
+        (manager_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def delivery_claim_exists(conn: Any, fired_alert: FiredAlert, channel: str) -> bool:
+    _ensure_alert_delivery_claim_tables(conn)
+    event_key = _delivery_event_key(fired_alert)
+    ph = get_placeholder(conn)
+    row = conn.execute(
+        f"""SELECT 1
+              FROM alert_delivery_attempts attempts
+              JOIN alert_history history ON history.alert_id = attempts.alert_id
+             WHERE history.event_key = {ph} AND attempts.channel = {ph}
+             LIMIT 1""",
+        (event_key, channel),
+    ).fetchone()
+    return row is not None
+
+
 def insert_pending_alert(conn: Any, fired_alert: FiredAlert) -> int:
     """Get or create the durable history/outbox record for a rule/event pair."""
-    if is_sqlite(conn):
-        ensure_alert_tables(conn)
-        _sqlite_add_column_if_missing(conn, "alert_history", "event_key", "TEXT")
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_history_event_key "
-            "ON alert_history(event_key)"
-        )
-        conn.execute("""CREATE TABLE IF NOT EXISTS alert_delivery_attempts (
-            alert_id bigint NOT NULL REFERENCES alert_history(alert_id) ON DELETE CASCADE,
-            channel text NOT NULL,
-            claimed_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (alert_id, channel)
-        )""")
-    else:
-        _require_postgres_alert_claim_schema(conn)
+    _ensure_alert_delivery_claim_tables(conn)
     ph = get_placeholder(conn)
     payload_placeholder = ph if is_sqlite(conn) else f"{ph}::jsonb"
     row = conn.execute(

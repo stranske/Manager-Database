@@ -555,6 +555,17 @@ CREATE TABLE IF NOT EXISTS edgar_filing_alert_intents (
 CREATE INDEX IF NOT EXISTS idx_edgar_filing_alert_intents_pending
     ON edgar_filing_alert_intents (observed_at) WHERE NOT finished;
 
+CREATE TABLE IF NOT EXISTS activism_event_alert_pending (
+    event_id bigint NOT NULL REFERENCES activism_events(event_id) ON DELETE CASCADE,
+    rule_id bigint NOT NULL REFERENCES alert_rules(rule_id),
+    channel text NOT NULL,
+    detected_at text NOT NULL,
+    PRIMARY KEY (event_id, rule_id, channel)
+);
+
+CREATE INDEX IF NOT EXISTS idx_activism_event_alert_pending_detected
+    ON activism_event_alert_pending (detected_at);
+
 CREATE TABLE IF NOT EXISTS chat_feedback (
     feedback_id bigserial PRIMARY KEY,
     response_id text NOT NULL,
