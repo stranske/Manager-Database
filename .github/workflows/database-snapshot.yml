@@ -13,15 +13,16 @@ on:
 permissions:
   contents: read
 
+env:
+  AWS_CLI_VERSION: "2.36.49"
+  AWS_CLI_SHA256: "6b51b62d232217350e72d8f2493f47d3461239d011d1d5eef960dfcd8cb07069"
+
 jobs:
-  postgres-snapshot:
+  postgres-snapshot-dry-run:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     runs-on: ubuntu-latest
-    env:
-      AWS_CLI_VERSION: "2.36.49"
-      AWS_CLI_SHA256: "6b51b62d232217350e72d8f2493f47d3461239d011d1d5eef960dfcd8cb07069"
-      DB_SNAPSHOT_DATABASE_URL: ${{ (github.event_name == 'schedule' || !inputs.dry_run) && secrets.DB_SNAPSHOT_DATABASE_URL || '' }}
-      DB_SNAPSHOT_S3_URI: ${{ (github.event_name == 'schedule' || !inputs.dry_run) && secrets.DB_SNAPSHOT_S3_URI || '' }}
-      DB_SNAPSHOT_KMS_KEY_ID: ${{ (github.event_name == 'schedule' || !inputs.dry_run) && secrets.DB_SNAPSHOT_KMS_KEY_ID || '' }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -46,16 +47,82 @@ jobs:
           [[ "$aws_version" == "aws-cli/${AWS_CLI_VERSION} "* ]]
           pg_dump --version
       - name: Verify dry-run credential isolation
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          test -z "$DB_SNAPSHOT_DATABASE_URL"
-          test -z "$DB_SNAPSHOT_S3_URI"
-          test -z "$DB_SNAPSHOT_KMS_KEY_ID"
+          test -z "${DB_SNAPSHOT_DATABASE_URL:-}"
+          test -z "${DB_SNAPSHOT_S3_URI:-}"
+          test -z "${DB_SNAPSHOT_AWS_ROLE_ARN:-}"
+          test -z "${DB_SNAPSHOT_AWS_REGION:-}"
+          test -z "${DB_SNAPSHOT_KMS_KEY_ID:-}"
+          test -z "${AWS_ACCESS_KEY_ID:-}"
+          test -z "${AWS_SECRET_ACCESS_KEY:-}"
+          test -z "${AWS_SESSION_TOKEN:-}"
+          test -z "${AWS_ROLE_ARN:-}"
+          test -z "${AWS_WEB_IDENTITY_TOKEN_FILE:-}"
       - name: Validate backup contract without production credentials
         env:
           DB_SNAPSHOT_DATABASE_URL: postgresql://snapshot:snapshot@example.invalid:5432/manager
           DB_SNAPSHOT_S3_URI: s3://manager-db-backups/dry-run
         run: python scripts/db_snapshot_restore.py backup --dry-run
+
+  postgres-snapshot:
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DB_SNAPSHOT_DATABASE_URL: ${{ secrets.DB_SNAPSHOT_DATABASE_URL }}
+      DB_SNAPSHOT_S3_URI: ${{ secrets.DB_SNAPSHOT_S3_URI }}
+      DB_SNAPSHOT_AWS_ROLE_ARN: ${{ secrets.DB_SNAPSHOT_AWS_ROLE_ARN }}
+      DB_SNAPSHOT_AWS_REGION: ${{ secrets.DB_SNAPSHOT_AWS_REGION || vars.DB_SNAPSHOT_AWS_REGION }}
+      DB_SNAPSHOT_KMS_KEY_ID: ${{ secrets.DB_SNAPSHOT_KMS_KEY_ID }}
+    steps:
+      - name: Validate live snapshot configuration
+        run: |
+          missing=()
+          for var in \
+            DB_SNAPSHOT_DATABASE_URL \
+            DB_SNAPSHOT_S3_URI \
+            DB_SNAPSHOT_AWS_ROLE_ARN \
+            DB_SNAPSHOT_AWS_REGION
+          do
+            value="$(printenv "$var" 2>/dev/null || true)"
+            if [[ -z "${value//[[:space:]]/}" ]]; then
+              missing+=("$var")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            printf 'Missing required live snapshot settings: %s\n' "${missing[*]}" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install backup clients
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client unzip
+          curl --fail --silent --show-error --location \
+            "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWS_CLI_VERSION}.zip" \
+            --output "$RUNNER_TEMP/awscliv2.zip"
+          printf '%s  %s\n' "$AWS_CLI_SHA256" "$RUNNER_TEMP/awscliv2.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/awscliv2.zip" -d "$RUNNER_TEMP/awscli-installer"
+          "$RUNNER_TEMP/awscli-installer/aws/install" \
+            --install-dir "$RUNNER_TEMP/aws-cli" --bin-dir "$RUNNER_TEMP/aws-cli-bin"
+          echo "$RUNNER_TEMP/aws-cli-bin" >> "$GITHUB_PATH"
+      - name: Verify backup client versions
+        run: |
+          aws_version="$(aws --version)"
+          printf '%s\n' "$aws_version"
+          [[ "$aws_version" == "aws-cli/${AWS_CLI_VERSION} "* ]]
+          pg_dump --version
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ env.DB_SNAPSHOT_AWS_ROLE_ARN }}
+          aws-region: ${{ env.DB_SNAPSHOT_AWS_REGION }}
+          role-session-name: manager-database-snapshot
+          mask-aws-account-id: true
       - name: Run encrypted Postgres snapshot
-        if: ${{ !inputs.dry_run && env.DB_SNAPSHOT_DATABASE_URL != '' && env.DB_SNAPSHOT_S3_URI != '' }}
         run: python scripts/db_snapshot_restore.py backup
