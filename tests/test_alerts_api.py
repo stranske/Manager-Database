@@ -595,28 +595,15 @@ async def test_history_reports_error_for_failed_slack_delivery(tmp_path, monkeyp
     assert create_response.status_code == 201
     rule_id = create_response.json()["rule_id"]
 
-    posts: list[int] = []
+    posts: list[httpx.Request] = []
+    real_async_client = httpx.AsyncClient
 
-    class FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            _ = (args, kwargs)
+    def transport_handler(request: httpx.Request) -> httpx.Response:
+        posts.append(request)
+        status_code = 503 if len(posts) == 1 else 200
+        return httpx.Response(status_code, request=request)
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            _ = (exc_type, exc, tb)
-
-        async def post(self, url, json):
-            _ = (url, json)
-            posts.append(1)
-            status_code = 503 if len(posts) == 1 else 200
-            return type("FakeSlackResponse", (), {"status_code": status_code})()
-
-    import alerts.channels as alert_channels
-
-    original_async_client = alert_channels.httpx.AsyncClient
-    alert_channels.httpx.AsyncClient = FakeAsyncClient
+    transport = httpx.MockTransport(transport_handler)
 
     conn = sqlite3.connect(db_path)
     try:
@@ -646,16 +633,21 @@ async def test_history_reports_error_for_failed_slack_delivery(tmp_path, monkeyp
                 )
             },
         )
-        await dispatcher.dispatch_single(fired)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "alerts.channels.httpx.AsyncClient",
+                lambda *args, **kwargs: real_async_client(*args, transport=transport, **kwargs),
+            )
+            await dispatcher.dispatch_single(fired)
         assert len(posts) == 1
     finally:
-        alert_channels.httpx.AsyncClient = original_async_client
         conn.close()
 
     response = await _request("GET", "/api/alerts/history", params={"event_type": "new_filing"})
     assert response.status_code == 200
     alerts = response.json()
     assert len(alerts) == 1
+    assert alerts[0]["delivered_channels"] == []
     assert alerts[0]["channel_outcomes"] == {"slack": "error"}
 
 
