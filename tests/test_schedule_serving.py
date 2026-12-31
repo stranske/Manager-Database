@@ -437,6 +437,7 @@ def _start_prefect_server(prefect_home: Path, prefect_api_url: str) -> subproces
         cwd=ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
+        text=True,
     )
 
 
