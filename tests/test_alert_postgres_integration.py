@@ -8,9 +8,12 @@ Set ``MGRDB_PG_TEST_URL`` to run these against a live Postgres database:
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import threading
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -808,3 +811,349 @@ async def test_fire_alerts_for_event_dispatches_without_ddl_on_postgres(
         assert claim_rows[0][0] == first_ids[0]
         assert claim_rows[0][1] == "streamlit"
         assert claim_rows[0][2] is not None
+
+
+class _InterleavingPgConnection:
+    """Pause right before UPDATE alert_history so a second connection commits first."""
+
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+        self._before_history_update: Any = None
+
+    def arm_before_history_update(self, hook: Any) -> None:
+        self._before_history_update = hook
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+    @property
+    def autocommit(self) -> bool:
+        return bool(self._conn.autocommit)
+
+    @autocommit.setter
+    def autocommit(self, value: bool) -> None:
+        self._conn.autocommit = value
+
+    def __enter__(self) -> _InterleavingPgConnection:
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        return self._conn.__exit__(exc_type, exc, tb)
+
+    def execute(self, query: Any, params: Any = None, *args: Any, **kwargs: Any) -> Any:
+        sql = query.decode("utf-8", errors="replace") if isinstance(query, bytes) else str(query)
+        if self._before_history_update is not None and "update alert_history" in " ".join(
+            sql.lower().split()
+        ):
+            hook = self._before_history_update
+            self._before_history_update = None
+            hook()
+        return self._conn.execute(query, params, *args, **kwargs)
+
+
+def _run_interleaved_postgres_dispatch(
+    pg_url: str,
+    psycopg_module: Any,
+    *,
+    fired_factory: Any,
+    email_result: DeliveryResult,
+    slack_result: DeliveryResult,
+    first_to_commit: str,
+) -> tuple[int, int, list[str], bool]:
+    from alerts.dispatch import AlertDispatcher
+
+    email_claimed = threading.Event()
+    slack_claimed = threading.Event()
+    release_first_writer = threading.Event()
+    first_writer_committed = threading.Event()
+    hook_fired = threading.Event()
+    sends: list[str] = []
+    sends_lock = threading.Lock()
+
+    def trigger_first_writer() -> None:
+        hook_fired.set()
+        release_first_writer.set()
+        assert first_writer_committed.wait(timeout=10.0), "first writer did not commit in time"
+
+    def run_worker(role: str) -> int:
+        raw_conn = psycopg_module.connect(pg_url, autocommit=True)
+        conn = _InterleavingPgConnection(raw_conn)
+        try:
+            assert conn.autocommit is True
+            if role == "slack":
+                assert email_claimed.wait(timeout=10.0), "email worker did not claim in time"
+
+            class _CoordinatedChannel(NotificationChannel):
+                def __init__(self, name: str, result: DeliveryResult) -> None:
+                    self.channel_name = name
+                    self._result = result
+
+                async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+                    _ = alert
+                    with sends_lock:
+                        sends.append(self.channel_name)
+                    if self.channel_name == "email":
+                        email_claimed.set()
+                        assert slack_claimed.wait(
+                            timeout=10.0
+                        ), "slack worker did not claim in time"
+                    else:
+                        slack_claimed.set()
+
+                    if self.channel_name == first_to_commit:
+                        assert release_first_writer.wait(
+                            timeout=10.0
+                        ), "second writer never reached alert_history UPDATE"
+                    else:
+                        conn.arm_before_history_update(trigger_first_writer)
+                    return self._result
+
+            class _UnexpectedChannel(NotificationChannel):
+                def __init__(self, name: str) -> None:
+                    self.channel_name = name
+
+                async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+                    _ = alert
+                    raise AssertionError(
+                        f"{role} worker unexpectedly delivered {self.channel_name}"
+                    )
+
+            if role == "email":
+                channels = {
+                    "email": _CoordinatedChannel("email", email_result),
+                    "slack": _UnexpectedChannel("slack"),
+                }
+            else:
+                channels = {
+                    "email": _UnexpectedChannel("email"),
+                    "slack": _CoordinatedChannel("slack", slack_result),
+                }
+
+            dispatcher = AlertDispatcher(conn, channels)
+            return asyncio.run(dispatcher.dispatch_single(fired_factory()))
+        finally:
+            raw_conn.close()
+            if role == "email":
+                email_claimed.set()
+            else:
+                slack_claimed.set()
+            if role == first_to_commit:
+                first_writer_committed.set()
+            else:
+                release_first_writer.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_email = pool.submit(run_worker, "email")
+        fut_slack = pool.submit(run_worker, "slack")
+        alert_id_email = fut_email.result(timeout=20.0)
+        alert_id_slack = fut_slack.result(timeout=20.0)
+
+    return alert_id_email, alert_id_slack, sends, hook_fired.is_set()
+
+
+@pytest.mark.parametrize("second_outcome", ["error", "skipped"])
+@pytest.mark.parametrize("first_to_commit", ["email", "slack"])
+def test_concurrent_two_connection_interleaving_postgres(
+    pg_conn: PgAlertFixture,
+    pg_url: str,
+    psycopg_module: Any,
+    second_outcome: str,
+    first_to_commit: str,
+):
+    from alerts.dispatch import AlertDispatcher
+    from api.alerts import _channel_outcomes
+
+    pg_conn.conn.execute(
+        "UPDATE alert_rules SET channels = %s WHERE rule_id = %s",
+        (["email", "slack"], pg_conn.rule_id),
+    )
+    pg_conn.conn.commit()
+    rule_row = fetch_rule_by_id(pg_conn.conn, pg_conn.rule_id)
+    assert rule_row is not None
+    rule = rule_from_row(rule_row)
+
+    def fired() -> FiredAlert:
+        return FiredAlert(
+            rule=rule,
+            event=build_new_filing_event(
+                filing_id=5050,
+                manager_id=pg_conn.manager_id,
+                filing_type="13F-HR",
+                filed_date="2026-04-15",
+            ),
+            channels=["email", "slack"],
+        )
+
+    slack_result = (
+        DeliveryResult("slack", success=False, error_message="Slack timeout")
+        if second_outcome == "error"
+        else DeliveryResult("slack", success=True, skipped=True, error_message="webhook unset")
+    )
+
+    alert_id_email, alert_id_slack, sends, hook_fired = _run_interleaved_postgres_dispatch(
+        pg_url,
+        psycopg_module,
+        fired_factory=fired,
+        email_result=DeliveryResult("email", success=True),
+        slack_result=slack_result,
+        first_to_commit=first_to_commit,
+    )
+
+    assert hook_fired is True
+    assert alert_id_email == alert_id_slack
+    assert sorted(sends) == ["email", "slack"]
+
+    with psycopg_module.connect(pg_url, autocommit=True) as reader:
+        row = reader.execute(
+            "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = %s",
+            (alert_id_email,),
+        ).fetchone()
+        assert row is not None
+        delivered, errors = row[0], row[1]
+        claims = [
+            claim_row[0]
+            for claim_row in reader.execute(
+                "SELECT channel FROM alert_delivery_attempts "
+                "WHERE alert_id = %s ORDER BY channel",
+                (alert_id_email,),
+            ).fetchall()
+        ]
+
+    assert delivered == ["email"]
+    expected_error = "Slack timeout" if second_outcome == "error" else "skipped: webhook unset"
+    assert errors == {"slack": expected_error}
+    assert claims == ["email", "slack"]
+    assert _channel_outcomes(delivered, errors, claims) == {
+        "email": "delivered",
+        "slack": second_outcome,
+    }
+
+    class _ExplodingChannel(NotificationChannel):
+        def __init__(self, name: str) -> None:
+            self.channel_name = name
+
+        async def deliver(self, alert: FiredAlert) -> DeliveryResult:
+            _ = alert
+            raise AssertionError(f"replay must not re-send {self.channel_name}")
+
+    with psycopg_module.connect(pg_url, autocommit=True) as replay_conn:
+        replay_dispatcher = AlertDispatcher(
+            replay_conn,
+            {"email": _ExplodingChannel("email"), "slack": _ExplodingChannel("slack")},
+        )
+        assert asyncio.run(replay_dispatcher.dispatch_single(fired())) == alert_id_email
+
+
+def test_record_delivery_same_column_and_caller_transaction_postgres(
+    pg_conn: PgAlertFixture,
+    pg_url: str,
+    psycopg_module: Any,
+):
+    pg_conn.conn.execute(
+        "UPDATE alert_rules SET channels = %s WHERE rule_id = %s",
+        (["email", "slack"], pg_conn.rule_id),
+    )
+    pg_conn.conn.commit()
+    rule_row = fetch_rule_by_id(pg_conn.conn, pg_conn.rule_id)
+    assert rule_row is not None
+    rule = rule_from_row(rule_row)
+
+    # Same-column concurrent interleaving: both channels write delivered_channels on autocommit=True.
+    def fired_both_success() -> FiredAlert:
+        return FiredAlert(
+            rule=rule,
+            event=build_new_filing_event(
+                filing_id=5051,
+                manager_id=pg_conn.manager_id,
+                filing_type="13F-HR",
+                filed_date="2026-04-15",
+            ),
+            channels=["email", "slack"],
+        )
+
+    aid1, aid2, sends, hook_fired = _run_interleaved_postgres_dispatch(
+        pg_url,
+        psycopg_module,
+        fired_factory=fired_both_success,
+        email_result=DeliveryResult("email", success=True),
+        slack_result=DeliveryResult("slack", success=True),
+        first_to_commit="slack",
+    )
+    assert hook_fired is True
+    assert aid1 == aid2
+    assert sorted(sends) == ["email", "slack"]
+    with psycopg_module.connect(pg_url, autocommit=True) as reader:
+        delivered = reader.execute(
+            "SELECT delivered_channels FROM alert_history WHERE alert_id = %s",
+            (aid1,),
+        ).fetchone()[0]
+        assert set(delivered) == {"email", "slack"}
+
+    # Non-autocommit caller domain writes must not be committed early by record_delivery_*.
+    alert_id = insert_pending_alert(pg_conn.conn, _fired_alert(pg_conn))
+    pg_conn.conn.execute("CREATE TABLE caller_tx_probe (marker text NOT NULL)")
+    pg_conn.conn.commit()
+
+    pg_conn.conn.execute("INSERT INTO caller_tx_probe (marker) VALUES (%s)", ("uncommitted",))
+    record_delivery_success(pg_conn.conn, alert_id, "email")
+    record_delivery_error(pg_conn.conn, alert_id, "slack", "HTTP 502")
+
+    with psycopg_module.connect(pg_url, autocommit=True) as reader:
+        assert reader.execute("SELECT COUNT(*) FROM caller_tx_probe").fetchone()[0] == 0
+        row = reader.execute(
+            "SELECT delivered_channels, delivery_errors FROM alert_history WHERE alert_id = %s",
+            (alert_id,),
+        ).fetchone()
+        assert row == ([], None)
+
+    pg_conn.conn.rollback()
+    with psycopg_module.connect(pg_url, autocommit=True) as reader:
+        assert reader.execute("SELECT COUNT(*) FROM caller_tx_probe").fetchone()[0] == 0
+
+
+def test_record_delivery_boundary_branches_postgres(pg_conn: PgAlertFixture):
+    alert_id = insert_pending_alert(pg_conn.conn, _fired_alert(pg_conn))
+
+    # Deduplication: recording the same channel twice stores it once alongside a distinct control.
+    record_delivery_success(pg_conn.conn, alert_id, "email")
+    record_delivery_success(pg_conn.conn, alert_id, "email")
+    record_delivery_success(pg_conn.conn, alert_id, "slack")
+    record_delivery_success(pg_conn.conn, alert_id, "email")
+    delivered = pg_conn.conn.execute(
+        "SELECT delivered_channels FROM alert_history WHERE alert_id = %s",
+        (alert_id,),
+    ).fetchone()[0]
+    assert delivered == ["email", "slack"]
+
+    # Valid-state control plus NULL / non-object JSONB normalization in record_delivery_error.
+    error_cases: list[tuple[str | None, dict[str, str]]] = [
+        ('{"slack": "HTTP 500"}', {"slack": "HTTP 500", "email": "SMTP 550"}),
+        (None, {"email": "SMTP 550"}),
+        ('["slack"]', {"email": "SMTP 550"}),
+        ("42", {"email": "SMTP 550"}),
+    ]
+    for seed_json, expected in error_cases:
+        if seed_json is None:
+            pg_conn.conn.execute(
+                "UPDATE alert_history SET delivery_errors = NULL WHERE alert_id = %s",
+                (alert_id,),
+            )
+        else:
+            pg_conn.conn.execute(
+                "UPDATE alert_history SET delivery_errors = %s::jsonb WHERE alert_id = %s",
+                (seed_json, alert_id),
+            )
+        record_delivery_error(pg_conn.conn, alert_id, "email", "SMTP 550")
+        stored = pg_conn.conn.execute(
+            "SELECT delivery_errors FROM alert_history WHERE alert_id = %s",
+            (alert_id,),
+        ).fetchone()[0]
+        assert stored == expected
+
+    # Missing alert_id raises ValueError for both writers while the valid row remains intact.
+    missing_id = alert_id + 999
+    with pytest.raises(ValueError, match=f"Alert history row not found: {missing_id}"):
+        record_delivery_success(pg_conn.conn, missing_id, "email")
+    with pytest.raises(ValueError, match=f"Alert history row not found: {missing_id}"):
+        record_delivery_error(pg_conn.conn, missing_id, "slack", "HTTP 502")
