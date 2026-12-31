@@ -488,6 +488,7 @@ async def test_fetch_activism_filings_recovers_pending_dispatch_after_interrupt(
             current = start + timedelta(hours=3)
         if recovery == "new-channel":
             conn.execute("UPDATE alert_rules SET channels = ?", ('["email","slack","webhook"]',))
+            channels["webhook"] = type(channels["email"])("webhook")
         conn.commit()
 
     restarted = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
@@ -519,6 +520,12 @@ async def test_fetch_activism_filings_recovers_pending_dispatch_after_interrupt(
         assert len(after_restart["history"]) == 3
         assert "webhook" not in attempts
         assert all(channel != "webhook" for _, channel in after_restart["claims"])
+        assert _pending_alert_count(db_path) == 0
+        webhook_attempts_before = attempts.count("webhook")
+        second = await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+        assert [row["filing_id"] for row in second] == [1]
+        assert attempts.count("webhook") == webhook_attempts_before
+        assert all(channel != "webhook" for _, channel in _read_ingest_state(db_path)["claims"])
         assert _pending_alert_count(db_path) == 0
         return
 

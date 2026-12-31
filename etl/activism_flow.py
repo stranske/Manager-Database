@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from prefect import flow, task
@@ -55,7 +55,6 @@ logger = logging.getLogger(__name__)
 ACTIVISM_FORMS = ["SC 13D", "SC 13D/A", "SC 13G", "SC 13G/A"]
 ACTIVISM_FLOW_NIGHTLY_CRON = os.getenv("ACTIVISM_FLOW_CRON", "0 4 * * *")
 ACTIVISM_FLOW_TIMEZONE = os.getenv("ACTIVISM_FLOW_TIMEZONE", os.getenv("TZ", "UTC"))
-ACTIVISM_ALERT_LOOKBACK = timedelta(days=7)
 DB_PATH = os.getenv("DB_PATH", DEFAULT_SQLITE_DB_PATH)
 
 
@@ -313,6 +312,12 @@ def _lookup_activism_event_id(conn: Any, event: ActivismEvent) -> int | None:
     return int(row[0]) if row else None
 
 
+def _nullable_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    return float(value)
+
+
 def _activism_alert_event_from_row(row: tuple[Any, ...]) -> AlertEvent:
     detected_at = parse_timestamp(row[9])
     if detected_at.tzinfo is None:
@@ -323,10 +328,10 @@ def _activism_alert_event_from_row(row: tuple[Any, ...]) -> AlertEvent:
         event_type=str(row[3]),
         subject_company=str(row[4]),
         subject_cusip=str(row[5]) if row[5] is not None else None,
-        ownership_pct=row[6],
-        previous_pct=row[7],
-        delta_pct=row[8],
-        threshold_crossed=row[10],
+        ownership_pct=_nullable_float(row[6]),
+        previous_pct=_nullable_float(row[7]),
+        delta_pct=_nullable_float(row[8]),
+        threshold_crossed=_nullable_float(row[10]),
         detected_at=detected_at,
     )
     return AlertEvent(
@@ -334,24 +339,6 @@ def _activism_alert_event_from_row(row: tuple[Any, ...]) -> AlertEvent:
         manager_id=activism_event.manager_id,
         payload=event_payload(activism_event),
         occurred_at=detected_at,
-    )
-
-
-def _activism_event_from_events_row(row: tuple[Any, ...]) -> ActivismEvent:
-    detected_at = parse_timestamp(row[9])
-    if detected_at.tzinfo is None:
-        detected_at = detected_at.replace(tzinfo=UTC)
-    return ActivismEvent(
-        manager_id=int(row[1]),
-        filing_id=int(row[2]),
-        event_type=str(row[3]),
-        subject_company=str(row[4]),
-        subject_cusip=str(row[5]) if row[5] is not None else None,
-        ownership_pct=row[6],
-        previous_pct=row[7],
-        delta_pct=row[8],
-        threshold_crossed=row[10],
-        detected_at=detected_at,
     )
 
 
@@ -371,31 +358,6 @@ def _persist_new_activism_events_and_pending(
     else:
         _work()
     conn.commit()
-
-
-def _backfill_missing_activism_event_alert_pending(
-    conn: Any, engine: AlertEngine, manager_id: int
-) -> None:
-    """Stage pending dispatch rows for events that committed without them."""
-    ph = get_placeholder(conn)
-    cutoff_dt = datetime.now(UTC) - ACTIVISM_ALERT_LOOKBACK
-    cutoff_param = _sqlite_detected_at(cutoff_dt) if is_sqlite(conn) else cutoff_dt.isoformat()
-    rows = conn.execute(
-        f"""SELECT event_id, manager_id, filing_id, event_type, subject_company,
-                   subject_cusip, ownership_pct, previous_pct, delta_pct, detected_at,
-                   threshold_crossed
-              FROM activism_events events
-             WHERE events.manager_id = {ph} AND events.detected_at >= {ph}
-               AND NOT EXISTS (
-                     SELECT 1 FROM activism_event_alert_pending pending
-                      WHERE pending.event_id = events.event_id
-               )""",
-        (manager_id, cutoff_param),
-    ).fetchall()
-    if not rows:
-        return
-    events = [_activism_event_from_events_row(row) for row in rows]
-    _stage_activism_event_alert_pending(conn, engine, events)
 
 
 def _stage_activism_event_alert_pending(
@@ -419,8 +381,11 @@ def _stage_activism_event_alert_pending(
             if sqlite_mode
             else event.detected_at.astimezone(UTC).isoformat()
         )
+        configured_channels = alert_integration.build_configured_channels()
         for fired in engine.evaluate(alert_event):
             for channel in fired.channels:
+                if channel not in configured_channels:
+                    continue
                 conn.execute(
                     f"""INSERT INTO activism_event_alert_pending(
                             event_id, rule_id, channel, detected_at
@@ -536,16 +501,14 @@ def _retire_activism_event_alert_pending(
 
 def _next_pending_activism_event_id(conn: Any, manager_id: int) -> int | None:
     ph = get_placeholder(conn)
-    cutoff_dt = datetime.now(UTC) - ACTIVISM_ALERT_LOOKBACK
-    cutoff_param = _sqlite_detected_at(cutoff_dt) if is_sqlite(conn) else cutoff_dt.isoformat()
     row = conn.execute(
         f"""SELECT pending.event_id
               FROM activism_event_alert_pending pending
               JOIN activism_events events ON events.event_id = pending.event_id
-             WHERE events.manager_id = {ph} AND pending.detected_at >= {ph}
+             WHERE events.manager_id = {ph}
              ORDER BY pending.detected_at, pending.event_id
              LIMIT 1""",
-        (manager_id, cutoff_param),
+        (manager_id,),
     ).fetchone()
     return int(row[0]) if row else None
 
@@ -553,7 +516,6 @@ def _next_pending_activism_event_id(conn: Any, manager_id: int) -> int | None:
 async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tuple[int, int]:
     ensure_activism_event_alert_pending_table(conn)
     engine = AlertEngine(conn)
-    _backfill_missing_activism_event_alert_pending(conn, engine, manager_id)
     pending_before = count_activism_event_alert_pending(conn, manager_id=manager_id)
     dispatched = 0
     ph = get_placeholder(conn)
@@ -585,6 +547,16 @@ async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tu
         _retire_activism_event_alert_pending(
             conn, engine, event_id, alert_event, observed_channels=attempted_observed
         )
+        if (
+            not observed_channels
+            and conn.execute(
+                f"SELECT 1 FROM activism_event_alert_pending WHERE event_id = {ph} LIMIT 1",
+                (event_id,),
+            ).fetchone()
+        ):
+            conn.execute(
+                f"DELETE FROM activism_event_alert_pending WHERE event_id = {ph}", (event_id,)
+            )
     pending_after = count_activism_event_alert_pending(conn, manager_id=manager_id)
     logger.info(
         "Drained pending activism alert dispatch rows",
@@ -595,6 +567,8 @@ async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tu
             "events_dispatched": dispatched,
         },
     )
+    if is_sqlite(conn):
+        conn.commit()
     return pending_before, dispatched
 
 
@@ -615,6 +589,7 @@ async def fetch_activism_filings(manager_id: int, since: str) -> list[dict[str, 
         return []
 
     manager_name, cik = manager_row
+    await _drain_pending_activism_event_alerts(conn, manager_id)
     try:
         filings = await edgar.list_new_filings(
             cik,
@@ -625,8 +600,6 @@ async def fetch_activism_filings(manager_id: int, since: str) -> list[dict[str, 
     except UserWarning:
         conn.close()
         return []
-
-    await _drain_pending_activism_event_alerts(conn, manager_id)
 
     inserted: list[dict[str, object]] = []
     for filing in filings:
