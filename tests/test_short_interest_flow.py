@@ -198,17 +198,23 @@ def test_matching_cusip_identifies_a_row_with_no_source_symbol():
 
 
 @pytest.mark.parametrize(
-    ("shares_short", "float_metrics", "expected_pct"),
+    ("shares_short", "optional_metrics", "expected_pct"),
     [
         pytest.param(0.0, {}, None, id="zero-shares-missing-float"),
         pytest.param(0.0, {"float_shares": 0.0}, None, id="zero-float"),
         pytest.param(0.0, {"float_shares": 1000.0}, 0.0, id="zero-percent"),
         pytest.param(125.0, {}, None, id="positive-shares-missing-float"),
         pytest.param(125.0, {"float_shares": 1000.0}, 12.5, id="calculated-percent"),
+        pytest.param(
+            125.0,
+            {"float_shares": 1000.0, "short_interest_pct": 0.0},
+            0.0,
+            id="explicit-zero-percent",
+        ),
     ],
 )
 def test_offline_short_interest_command_through_signals_api(
-    tmp_path, monkeypatch, shares_short, float_metrics, expected_pct
+    tmp_path, monkeypatch, shares_short, optional_metrics, expected_pct
 ):
     db_path = tmp_path / "signals.db"
     with closing(_conn(db_path)) as conn:
@@ -245,7 +251,7 @@ def test_offline_short_interest_command_through_signals_api(
                     "ticker": "MSFT",
                     "report_date": "2026-07-14",
                     "short_interest": shares_short,
-                    **float_metrics,
+                    **optional_metrics,
                 },
                 {
                     "ticker": "MSFT",
@@ -340,7 +346,7 @@ def test_offline_short_interest_command_through_signals_api(
                 "594918104",
                 "2026-07-14",
                 shares_short,
-                float_metrics.get("float_shares"),
+                optional_metrics.get("float_shares"),
                 expected_pct,
             ),
         ]
