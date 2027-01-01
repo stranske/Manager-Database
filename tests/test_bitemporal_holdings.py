@@ -896,17 +896,13 @@ def test_reverse_order_ingestion_preserves_authority(tmp_path):
 
 
 def _postgres_disposable_conn():
-    """Fresh public schema on the disposable Postgres test database."""
+    """Connection context for a newly created Postgres test database."""
     url = os.environ.get("MGRDB_PG_TEST_URL")
     if not url:
         pytest.skip("MGRDB_PG_TEST_URL not set")
-    psycopg = pytest.importorskip("psycopg")
-    from tests.test_chain_postgres_integration import _apply_schema_sql, _reset_public_schema
+    from tests.test_chain_postgres_integration import _isolated_postgres_conn
 
-    conn = psycopg.connect(url, autocommit=False)
-    _reset_public_schema(conn)
-    _apply_schema_sql(conn)
-    return conn
+    return _isolated_postgres_conn(url)
 
 
 @pytest.mark.skipif(
@@ -915,8 +911,7 @@ def _postgres_disposable_conn():
 )
 def test_holdings_as_of_instant_precision_postgres():
     """#1994: subsecond and equivalent-instant parity on Postgres (disposable DB)."""
-    conn = _postgres_disposable_conn()
-    try:
+    with _postgres_disposable_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
@@ -942,8 +937,6 @@ def test_holdings_as_of_instant_precision_postgres():
         conn.commit()
         _assert_holdings_as_of_subsecond_knowledge_cutoff(conn, manager_id=manager_id)
         _assert_equivalent_instant_forms_agree(conn, manager_id=manager_id, filing_id=60)
-    finally:
-        conn.close()
 
 
 @pytest.mark.skipif(
@@ -951,14 +944,7 @@ def test_holdings_as_of_instant_precision_postgres():
     reason="MGRDB_PG_TEST_URL not set",
 )
 def test_original_replay_after_amendment_postgres():
-    from tests.test_chain_postgres_integration import _apply_schema_sql, _reset_public_schema
-
-    psycopg = pytest.importorskip("psycopg")
-
-    with psycopg.connect(os.environ["MGRDB_PG_TEST_URL"], autocommit=False) as conn:
-        _reset_public_schema(conn)
-        _apply_schema_sql(conn)
-
+    with _postgres_disposable_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO managers(name, cik) VALUES (%s, %s) RETURNING manager_id",
