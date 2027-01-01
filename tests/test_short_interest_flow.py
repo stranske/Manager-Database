@@ -212,9 +212,11 @@ def test_offline_short_interest_command_through_signals_api(
         conn.executescript("""
             INSERT INTO filings VALUES (20, 2, '2026-07-01');
             INSERT INTO holdings VALUES (10, '594918104', 'MSFT', NULL, '2026-07-01T00:00:00Z');
+            INSERT INTO holdings VALUES (10, '67066G104', 'NVDA', NULL, '2026-07-01T00:00:00Z');
             INSERT INTO holdings VALUES (10, '88160R101', 'TSLA', NULL, '2026-08-01T00:00:00Z');
             INSERT INTO holdings VALUES (20, '02079K305', 'GOOGL', NULL, '2026-07-01T00:00:00Z');
             INSERT INTO conviction_scores VALUES (2, 1, 10, '594918104', 3.0, 'Microsoft Corp.', 150.0, 0.03);
+            INSERT INTO conviction_scores VALUES (3, 1, 10, '67066G104', 2.0, 'NVIDIA Corp.', 100.0, 0.02);
             """)
     monkeypatch.delenv("DB_URL", raising=False)
     monkeypatch.setenv("DB_PATH", str(db_path))
@@ -252,6 +254,7 @@ def test_offline_short_interest_command_through_signals_api(
                     "report_date": "2026-07-15",
                     "short_interest_pct": 30,
                 },
+                {"ticker": "NVDA", "report_date": "2026-07-15", "float_shares": 1000},
                 {"ticker": "TSLA", "report_date": "2026-07-15", "short_interest_pct": 1},
                 {"ticker": "GOOGL", "report_date": "2026-07-15", "short_interest_pct": 1},
             ]
@@ -280,14 +283,14 @@ def test_offline_short_interest_command_through_signals_api(
             return response.json()
 
     before = asyncio.run(read_signals())
-    assert [row["short_interest_report_date"] for row in before] == [None, None]
+    assert [row["short_interest_report_date"] for row in before] == [None, None, None]
     first = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
     assert json.loads(first.stdout) == {
         "inserted": 4,
-        "rejected": 3,
-        "unmatched_issuers": [],
+        "rejected": 4,
+        "unmatched_issuers": ["NVDA"],
         "errors": [],
-        "issuer_count": 2,
+        "issuer_count": 3,
     }
     after = asyncio.run(read_signals())
     assert after == [
@@ -306,6 +309,14 @@ def test_offline_short_interest_command_through_signals_api(
             "short_interest_pct": expected_pct,
             "short_interest_report_date": "2026-07-14",
             "short_interest_source": "finra",
+        },
+        {
+            **before[2],
+            "name_of_issuer": "NVIDIA Corp.",
+            "cusip": "67066G104",
+            "short_interest_pct": None,
+            "short_interest_report_date": None,
+            "short_interest_source": None,
         },
     ]
 
