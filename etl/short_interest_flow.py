@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 DDL_SQLITE = """
 CREATE TABLE IF NOT EXISTS short_interest (
-    metric_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    metric_id INTEGER PRIMARY KEY,
     ticker TEXT NOT NULL,
     cusip TEXT,
     short_interest REAL,
