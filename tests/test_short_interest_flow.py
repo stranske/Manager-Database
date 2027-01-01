@@ -150,18 +150,23 @@ def test_mixed_payload_only_stores_verified_issuer():
             return []
         if ticker == "GOOGL":
             raise RuntimeError("rate limited")
-        metrics = {"shortInterest": 0, "shortInterestPct": 0, "settlementDate": "2026-07-15"}
         return [
-            {**metrics, "symbol": " aapl "},
-            {**metrics, "symbol": "MSFT"},
-            metrics,
-            {**metrics, "symbol": "AAPL", "cusipNumber": "999999999"},
+            {"symbol": " aapl ", "shortInterest": 0, "shortInterestPct": 0, "date": "2026-07-15"},
+            {"symbol": "MSFT", "shortInterestPct": 9, "date": "2026-06-30"},
+            {"shortInterestPct": 10, "date": "2026-06-15"},
+            {
+                "symbol": "AAPL",
+                "cusipNumber": "999999999",
+                "shortInterestPct": 11,
+                "date": "2026-05-29",
+            },
         ]
 
     result = short_interest_flow.ingest_short_interest_for_manager(conn, 1, fetcher=fetch)
     assert conn.execute(
-        "SELECT ticker, cusip, short_interest, float_shares, short_interest_pct FROM short_interest"
-    ).fetchall() == [("AAPL", "037833100", 0.0, None, 0.0)]
+        "SELECT ticker, cusip, report_date, short_interest, float_shares, short_interest_pct "
+        "FROM short_interest ORDER BY report_date DESC"
+    ).fetchall() == [("AAPL", "037833100", "2026-07-15", 0.0, None, 0.0)]
     assert result["inserted"] == 1
     assert result["rejected"] == 3
     assert result["unmatched_issuers"] == ["MSFT"]
@@ -203,8 +208,14 @@ def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatc
     fixture.write_text(
         json.dumps(
             [
-                {"ticker": "AAPL", "report_date": "2026-07-15", "short_interest_pct": 2.5},
-                {"ticker": "MSFT", "report_date": "2026-07-15", "short_interest": 0},
+                {
+                    "ticker": "AAPL",
+                    "cusip": "037833100",
+                    "report_date": "2026-07-10",
+                    "short_interest_pct": 2.5,
+                    "source": "local-fixture",
+                },
+                {"ticker": "MSFT", "report_date": "2026-07-14", "short_interest": 0},
                 {"ticker": "TSLA", "report_date": "2026-07-15", "short_interest_pct": 1},
                 {"ticker": "GOOGL", "report_date": "2026-07-15", "short_interest_pct": 1},
             ]
@@ -233,6 +244,7 @@ def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatc
             return response.json()
 
     before = asyncio.run(read_signals())
+    assert [row["short_interest_report_date"] for row in before] == [None, None]
     first = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
     assert json.loads(first.stdout) == {
         "inserted": 2,
@@ -241,27 +253,29 @@ def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatc
         "errors": [],
         "issuer_count": 2,
     }
-    assert asyncio.run(read_signals()) == [
+    after = asyncio.run(read_signals())
+    assert after == [
         {
             **before[0],
             "name_of_issuer": "Apple Inc.",
             "cusip": "037833100",
             "short_interest_pct": 2.5,
-            "short_interest_report_date": "2026-07-15",
-            "short_interest_source": "finra",
+            "short_interest_report_date": "2026-07-10",
+            "short_interest_source": "local-fixture",
         },
         {
             **before[1],
             "name_of_issuer": "Microsoft Corp.",
             "cusip": "594918104",
             "short_interest_pct": None,
-            "short_interest_report_date": "2026-07-15",
+            "short_interest_report_date": "2026-07-14",
             "short_interest_source": "finra",
         },
     ]
 
     second = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
     assert json.loads(second.stdout)["inserted"] == 0
+    assert asyncio.run(read_signals()) == after
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
             "SELECT ticker, short_interest, float_shares FROM short_interest ORDER BY ticker"
