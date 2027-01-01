@@ -786,7 +786,8 @@ def latest_filing_db(tmp_path, monkeypatch):
             (2, 11, 'Latest Issuer', 250, NULL);
         """)
     conn.close()
-    monkeypatch.setattr(chat_api_module, "connect_db", lambda: sqlite3.connect(db_path))
+    monkeypatch.delenv("DB_URL", raising=False)
+    monkeypatch.setenv("DB_PATH", str(db_path))
     monkeypatch.setattr(
         chat_api_module,
         "_build_chat_client_info",
@@ -844,6 +845,31 @@ def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options, l
             "description": "Filed 2026-05-10",
         }
     ]
+
+
+def test_chat_latest_13f_prefers_newer_reporting_period_over_later_filed_date(latest_filing_db):
+    conn = sqlite3.connect(latest_filing_db)
+    conn.execute("UPDATE filings SET filed_date = '2026-05-11' WHERE filing_id = 16")
+    conn.commit()
+    conn.close()
+
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "context": {"manager_ids": [1]},
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    assert "Latest Issuer" in body["answer"]
+    assert body["sources"][0]["filing_id"] == 11
+    assert body["sources"][0]["filed_date"] == "2026-05-10"
 
 
 @pytest.mark.parametrize(
