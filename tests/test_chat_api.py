@@ -760,9 +760,26 @@ def test_auto_non_latest_filing_summary_without_filing_id_falls_back_to_rag_sear
 
 
 @pytest.fixture
-def latest_filing_db(tmp_path, monkeypatch):
+def filing_summary_prompts(monkeypatch):
+    from langchain_core.prompt_values import ChatPromptValue
     from langchain_core.runnables import RunnableLambda
 
+    prompts: list[str] = []
+
+    def summarize(prompt: ChatPromptValue) -> str:
+        prompts.append(prompt.to_string())
+        return '{"filing_date":"2000-01-01"}'
+
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(client=RunnableLambda(summarize), provider_label="test"),
+    )
+    return prompts
+
+
+@pytest.fixture
+def latest_filing_db(tmp_path, monkeypatch, filing_summary_prompts):
     db_path = tmp_path / "latest-filing.db"
     conn = sqlite3.connect(db_path)
     conn.executescript("""
@@ -788,14 +805,6 @@ def latest_filing_db(tmp_path, monkeypatch):
     conn.close()
     monkeypatch.delenv("DB_URL", raising=False)
     monkeypatch.setenv("DB_PATH", str(db_path))
-    monkeypatch.setattr(
-        chat_api_module,
-        "_build_chat_client_info",
-        lambda: SimpleNamespace(
-            client=RunnableLambda(lambda _: '{"filing_date":"2000-01-01"}'),
-            provider_label="test",
-        ),
-    )
     return db_path
 
 
@@ -825,7 +834,9 @@ def latest_filing_db(tmp_path, monkeypatch):
         ),
     ],
 )
-def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options, legacy_schema_sql):
+def test_chat_summarizes_latest_of_two_13fs(
+    latest_filing_db, filing_summary_prompts, request_options, legacy_schema_sql
+):
     if legacy_schema_sql is not None:
         conn = sqlite3.connect(latest_filing_db)
         conn.execute(legacy_schema_sql)
@@ -845,6 +856,10 @@ def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options, l
     assert response.status_code == 200
     body = response.json()
     assert body["chain_used"] == "filing_summary"
+    (prompt,) = filing_summary_prompts
+    assert "Filing date: 2026-05-10" in prompt
+    assert "Latest Issuer" in prompt
+    assert "Earlier Issuer" not in prompt
     assert body["answer"].splitlines()[0] == "Elliott filing summary (2026-05-10)"
     assert "Top positions: Latest Issuer" in body["answer"]
     assert body["sources"] == [
