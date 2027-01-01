@@ -799,21 +799,27 @@ def latest_filing_db(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("chain", "context"),
+    "request_options",
     [
-        ("auto", {"manager_name": "Elliott"}),
-        ("filing_summary", {"manager_ids": [1]}),
+        pytest.param({"context": {"manager_ids": [1]}}, id="default-routing"),
+        pytest.param(
+            {"chain": "auto", "context": {"manager_name": "Elliott"}},
+            id="research-quick-action",
+        ),
+        pytest.param(
+            {"chain": "filing_summary", "context": {"manager_ids": [1]}},
+            id="explicit-filing-summary",
+        ),
     ],
 )
-def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, chain, context):
+def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options):
     response = asyncio.run(
         _request(
             "POST",
             "/api/chat",
             json={
                 "question": "Summarize the most recent 13F filing",
-                "chain": chain,
-                "context": context,
+                **request_options,
             },
         )
     )
