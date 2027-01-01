@@ -158,21 +158,52 @@ not infer insider sentiment from raw transaction codes that were not normalized.
 
 ## Short-Interest And Options Staging
 
-Short-interest and options are important but should stay staged until data
-source decisions are made.
+Short-interest supports local ingestion and display. Options remain staged until
+data source decisions are made.
 
 ### Short Interest
 
-Required owner/data decisions:
+Run the offline importer against the database used by the signals API. Set
+`DB_PATH` for local SQLite or use the existing `DB_URL` configuration for
+Postgres.
 
-- source: FINRA, exchange feeds, paid vendor, or uploaded file;
-- cadence: twice-monthly official settlement data versus more frequent vendor
-  estimates;
-- identifier normalization path;
-- whether the signal is display-only or feeds conviction.
+```bash
+python -m etl.short_interest_flow --manager-id 1 --as-of 2026-07-15 --file short-interest.json
+```
 
-Future table sketch: `short_interest_observations` keyed by security identifier,
-settlement date, shares short, days to cover, float percentage, and source.
+The `--as-of` date selects visible holdings for the manager. Each observation
+carries its own report date. The file is a UTF-8 JSON array of observations.
+
+```json
+[
+  {
+    "ticker": "AAPL",
+    "cusip": "037833100",
+    "report_date": "2026-07-15",
+    "short_interest_pct": 2.5,
+    "source": "local-fixture"
+  }
+]
+```
+
+Each row needs a matching `ticker` or `cusip`, a `report_date` in `YYYY-MM-DD`
+format, and either `short_interest` (shares short) or `short_interest_pct`
+(percentage points). Keep CUSIPs as strings to preserve leading zeros. A
+conflicting ticker or CUSIP rejects the row. Provide `float_shares` alongside
+shares short to calculate the percentage when float is positive. Omitted metrics
+remain null unless the percentage can be calculated. Zero remains a valid value.
+Set `source` to identify the input. Its default is `finra`.
+
+The command prints a JSON summary with `issuer_count`, `inserted`, `rejected`,
+`unmatched_issuers`, and `errors`. `inserted` counts new observations. Importing
+the same ticker, report date, and source again updates the existing observation.
+`rejected` counts rows that lack usable data or fail to match a held issuer.
+`unmatched_issuers` lists holdings with no accepted observations. The `errors`
+list reports fetch failures for callers using a feed, and stays empty for file
+imports. The signals API exposes the observation date, percentage and source as
+display context without changing conviction scores.
+
+The production provider and refresh cadence remain owner decisions.
 
 ### Options
 

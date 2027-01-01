@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from adapters.short_interest import (
     DEFAULT_FINRA_SHORT_INTEREST_URL,
@@ -12,20 +20,21 @@ from adapters.short_interest import (
     normalize_short_interest_row,
     short_interest_url,
 )
+from api.signals import router
 from etl import short_interest_flow
 
 
-def _conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(":memory:")
+def _conn(path: str | Path = ":memory:") -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
     conn.executescript("""
         CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT);
         CREATE TABLE filings (filing_id INTEGER PRIMARY KEY, manager_id INTEGER, filed_date TEXT);
-        CREATE TABLE holdings (filing_id INTEGER, cusip TEXT, resolved_ticker TEXT, superseded_at TEXT);
-        CREATE TABLE conviction_scores (score_id INTEGER PRIMARY KEY, manager_id INTEGER, filing_id INTEGER, cusip TEXT, conviction_pct REAL);
+        CREATE TABLE holdings (filing_id INTEGER, cusip TEXT, resolved_ticker TEXT, superseded_at TEXT, knowledge_time TEXT);
+        CREATE TABLE conviction_scores (score_id INTEGER PRIMARY KEY, manager_id INTEGER, filing_id INTEGER, cusip TEXT, conviction_pct REAL, name_of_issuer TEXT, value_usd REAL, portfolio_weight REAL);
         INSERT INTO managers VALUES (1, 'Alpha');
         INSERT INTO filings VALUES (10, 1, '2026-07-01');
-        INSERT INTO holdings VALUES (10, '037833100', 'AAPL', NULL);
-        INSERT INTO conviction_scores VALUES (1, 1, 10, '037833100', 5.0);
+        INSERT INTO holdings VALUES (10, '037833100', 'AAPL', NULL, '2026-07-01T00:00:00Z');
+        INSERT INTO conviction_scores VALUES (1, 1, 10, '037833100', 5.0, 'Apple Inc.', 250.0, 0.05);
         """)
     return conn
 
@@ -49,7 +58,13 @@ def _fetch_error(_: str):
 def test_ingest_stubbed_short_interest_and_annotation():
     conn = _conn()
     result = short_interest_flow.ingest_short_interest_for_manager(conn, 1, fetcher=_fetch_ok)
-    assert result == {"inserted": 1, "errors": [], "issuer_count": 1}
+    assert result == {
+        "inserted": 1,
+        "rejected": 0,
+        "unmatched_issuers": [],
+        "errors": [],
+        "issuer_count": 1,
+    }
     annotation = short_interest_flow.short_interest_annotation(conn, "AAPL", cusip="037833100")
     assert annotation is not None
     assert annotation["short_interest_pct"] == pytest.approx(25.0)
@@ -63,6 +78,8 @@ def test_fetch_failure_preserves_conviction_rows_and_returns_no_annotation():
     after = conn.execute("SELECT COUNT(*) FROM conviction_scores").fetchone()[0]
     assert before == after == 1
     assert result["inserted"] == 0 and result["errors"]
+    assert result["rejected"] == 0
+    assert result["unmatched_issuers"] == []
     assert short_interest_flow.short_interest_annotation(conn, "AAPL") is None
 
 
@@ -89,6 +106,8 @@ def test_repeated_ingest_upserts_one_row_with_latest_values():
 
     result = short_interest_flow.ingest_short_interest_for_manager(conn, 1, fetcher=_fetch_updated)
     assert result["errors"] == []
+    assert result["inserted"] == 0
+    assert result["unmatched_issuers"] == []
     rows = conn.execute(
         "SELECT short_interest, short_interest_pct FROM short_interest "
         "WHERE ticker = 'AAPL' AND report_date = '2026-07-15' AND source = 'finra'"
@@ -118,6 +137,135 @@ def test_normalization_keeps_zero_values_and_rejects_unusable_dates():
         )
         is None
     )
+
+
+def test_mixed_payload_only_stores_verified_issuer():
+    conn = _conn()
+    conn.execute("INSERT INTO holdings VALUES (10, '594918104', 'MSFT', NULL, NULL)")
+    conn.execute("INSERT INTO holdings VALUES (10, '02079K305', 'GOOGL', NULL, NULL)")
+    before = conn.execute("SELECT * FROM conviction_scores").fetchall()
+
+    def fetch(ticker: str):
+        if ticker == "MSFT":
+            return []
+        if ticker == "GOOGL":
+            raise RuntimeError("rate limited")
+        metrics = {"shortInterest": 0, "shortInterestPct": 0, "settlementDate": "2026-07-15"}
+        return [
+            {**metrics, "symbol": " aapl "},
+            {**metrics, "symbol": "MSFT"},
+            metrics,
+            {**metrics, "symbol": "AAPL", "cusipNumber": "999999999"},
+        ]
+
+    result = short_interest_flow.ingest_short_interest_for_manager(conn, 1, fetcher=fetch)
+    assert conn.execute(
+        "SELECT ticker, cusip, short_interest, float_shares, short_interest_pct FROM short_interest"
+    ).fetchall() == [("AAPL", "037833100", 0.0, None, 0.0)]
+    assert result["inserted"] == 1
+    assert result["rejected"] == 3
+    assert result["unmatched_issuers"] == ["MSFT"]
+    assert len(result["errors"]) == 1
+    assert result["errors"][0].startswith("GOOGL:")
+    assert "rate limited" in result["errors"][0]
+    assert conn.execute("SELECT * FROM conviction_scores").fetchall() == before
+
+
+def test_matching_cusip_identifies_a_row_with_no_source_symbol():
+    conn = _conn()
+    result = short_interest_flow.ingest_short_interest_for_manager(
+        conn,
+        1,
+        fetcher=lambda _: [
+            {"cusipNumber": "037833100", "shortInterest": 250, "settlementDate": "2026-07-15"},
+            {"cusip": "037833100", "ticker": "MSFT", "shortInterestPct": 40, "date": "2026-07-31"},
+        ],
+    )
+    assert result["inserted"] == result["rejected"] == 1
+    assert conn.execute("SELECT ticker, cusip, report_date FROM short_interest").fetchall() == [
+        ("AAPL", "037833100", "2026-07-15")
+    ]
+
+
+def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatch):
+    db_path = tmp_path / "signals.db"
+    with closing(_conn(db_path)) as conn:
+        conn.executescript("""
+            INSERT INTO filings VALUES (20, 2, '2026-07-01');
+            INSERT INTO holdings VALUES (10, '594918104', 'MSFT', NULL, '2026-07-01T00:00:00Z');
+            INSERT INTO holdings VALUES (10, '88160R101', 'TSLA', NULL, '2026-08-01T00:00:00Z');
+            INSERT INTO holdings VALUES (20, '02079K305', 'GOOGL', NULL, '2026-07-01T00:00:00Z');
+            INSERT INTO conviction_scores VALUES (2, 1, 10, '594918104', 3.0, 'Microsoft Corp.', 150.0, 0.03);
+            """)
+    monkeypatch.delenv("DB_URL", raising=False)
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    fixture = tmp_path / "short-interest.json"
+    fixture.write_text(
+        json.dumps(
+            [
+                {"ticker": "AAPL", "report_date": "2026-07-15", "short_interest_pct": 2.5},
+                {"ticker": "MSFT", "report_date": "2026-07-15", "short_interest": 0},
+                {"ticker": "TSLA", "report_date": "2026-07-15", "short_interest_pct": 1},
+                {"ticker": "GOOGL", "report_date": "2026-07-15", "short_interest_pct": 1},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    command = [
+        sys.executable,
+        "-m",
+        "etl.short_interest_flow",
+        "--manager-id",
+        "1",
+        "--as-of",
+        "2026-07-15",
+        "--file",
+        str(fixture),
+    ]
+    app = FastAPI()
+    app.include_router(router)
+
+    async def read_signals():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get("/api/signals/conviction/1", params={"filing_id": 10})
+            assert response.status_code == 200
+            return response.json()
+
+    before = asyncio.run(read_signals())
+    first = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
+    assert json.loads(first.stdout) == {
+        "inserted": 2,
+        "rejected": 2,
+        "unmatched_issuers": [],
+        "errors": [],
+        "issuer_count": 2,
+    }
+    assert asyncio.run(read_signals()) == [
+        {
+            **before[0],
+            "name_of_issuer": "Apple Inc.",
+            "cusip": "037833100",
+            "short_interest_pct": 2.5,
+            "short_interest_report_date": "2026-07-15",
+            "short_interest_source": "finra",
+        },
+        {
+            **before[1],
+            "name_of_issuer": "Microsoft Corp.",
+            "cusip": "594918104",
+            "short_interest_pct": None,
+            "short_interest_report_date": "2026-07-15",
+            "short_interest_source": "finra",
+        },
+    ]
+
+    second = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
+    assert json.loads(second.stdout)["inserted"] == 0
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute(
+            "SELECT ticker, short_interest, float_shares FROM short_interest ORDER BY ticker"
+        ).fetchall() == [("AAPL", None, None), ("MSFT", 0.0, None)]
 
 
 def test_blank_feed_url_override_falls_back_to_the_default(monkeypatch):
