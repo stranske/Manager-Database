@@ -71,14 +71,10 @@ def _calendar_date(text: str) -> str | None:
 
 
 def normalize_short_interest_row(
-    raw: Mapping[str, Any], *, default_ticker: str | None = None
+    raw: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    """Normalize one FINRA/exchange row into the stable short-interest contract."""
-    ticker = _text(
-        raw.get("ticker") or raw.get("symbol") or raw.get("issueSymbol") or default_ticker
-    )
-    if ticker is None:
-        return None
+    """Normalize one observation, preserving which identifiers the source supplied."""
+    ticker = _text(raw.get("ticker")) or _text(raw.get("symbol")) or _text(raw.get("issueSymbol"))
     report_date = _date_value(_first_present(raw, "report_date", "settlementDate", "date"))
     if report_date is None:
         return None
@@ -101,8 +97,8 @@ def normalize_short_interest_row(
     if short_interest is None and short_interest_pct is None:
         return None
     return {
-        "ticker": ticker.upper(),
-        "cusip": _text(raw.get("cusip") or raw.get("cusipNumber")),
+        "ticker": ticker.upper() if ticker else None,
+        "cusip": _text(raw.get("cusip")) or _text(raw.get("cusipNumber")),
         "short_interest": short_interest,
         "float_shares": float_shares,
         "short_interest_pct": short_interest_pct,
@@ -112,13 +108,10 @@ def normalize_short_interest_row(
 
 
 def normalize_short_interest_rows(
-    rows: Iterable[Mapping[str, Any]], *, default_ticker: str | None = None
+    rows: Iterable[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     return [
-        normalized
-        for raw in rows
-        if (normalized := normalize_short_interest_row(raw, default_ticker=default_ticker))
-        is not None
+        normalized for raw in rows if (normalized := normalize_short_interest_row(raw)) is not None
     ]
 
 
@@ -158,17 +151,25 @@ def _default_fetcher(ticker: str) -> list[Mapping[str, Any]]:
 Fetcher = Callable[[str], Iterable[Mapping[str, Any]]]
 
 
+def fetch_short_interest_payload(
+    ticker: str,
+    *,
+    fetcher: Fetcher | None = None,
+) -> list[Mapping[str, Any]]:
+    """Fetch source rows so ingestion can account for rejected observations."""
+    active = fetcher or _default_fetcher
+    try:
+        return list(active(ticker))
+    except ShortInterestFetchError:
+        raise
+    except Exception as exc:
+        raise ShortInterestFetchError(f"short-interest fetch failed for {ticker}: {exc}") from exc
+
+
 def fetch_short_interest(
     ticker: str,
     *,
     fetcher: Fetcher | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch and normalize records for a ticker; stubs keep tests/network policy deterministic."""
-    active = fetcher or _default_fetcher
-    try:
-        rows = active(ticker)
-    except ShortInterestFetchError:
-        raise
-    except Exception as exc:
-        raise ShortInterestFetchError(f"short-interest fetch failed for {ticker}: {exc}") from exc
-    return normalize_short_interest_rows(rows, default_ticker=ticker)
+    """Fetch and normalize observations without assigning the requested ticker."""
+    return normalize_short_interest_rows(fetch_short_interest_payload(ticker, fetcher=fetcher))
