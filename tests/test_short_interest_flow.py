@@ -223,7 +223,6 @@ def test_offline_short_interest_command_through_signals_api(
         json.dumps(
             [
                 {
-                    "ticker": "AAPL",
                     "cusip": "037833100",
                     "report_date": "2026-07-10",
                     "short_interest_pct": 2.5,
@@ -241,6 +240,12 @@ def test_offline_short_interest_command_through_signals_api(
                     "report_date": "2026-07-14",
                     "short_interest": 0,
                     **float_metrics,
+                },
+                {
+                    "ticker": "AAPL",
+                    "cusip": "594918104",
+                    "report_date": "2026-07-15",
+                    "short_interest_pct": 30,
                 },
                 {"ticker": "TSLA", "report_date": "2026-07-15", "short_interest_pct": 1},
                 {"ticker": "GOOGL", "report_date": "2026-07-15", "short_interest_pct": 1},
@@ -274,7 +279,7 @@ def test_offline_short_interest_command_through_signals_api(
     first = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
     assert json.loads(first.stdout) == {
         "inserted": 3,
-        "rejected": 2,
+        "rejected": 3,
         "unmatched_issuers": [],
         "errors": [],
         "issuer_count": 2,
@@ -304,12 +309,12 @@ def test_offline_short_interest_command_through_signals_api(
     assert asyncio.run(read_signals()) == after
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
-            "SELECT ticker, report_date, short_interest, float_shares "
+            "SELECT ticker, cusip, report_date, short_interest, float_shares "
             "FROM short_interest ORDER BY ticker, report_date"
         ).fetchall() == [
-            ("AAPL", "2026-07-03", None, None),
-            ("AAPL", "2026-07-10", None, None),
-            ("MSFT", "2026-07-14", 0.0, expected_float),
+            ("AAPL", "037833100", "2026-07-03", None, None),
+            ("AAPL", "037833100", "2026-07-10", None, None),
+            ("MSFT", "594918104", "2026-07-14", 0.0, expected_float),
         ]
 
 
