@@ -12,8 +12,13 @@ from fastapi import HTTPException
 from api import chat
 
 
-def test_resolve_chain_name_auto_filing_requires_context_filing_id():
+def test_resolve_chain_name_auto_filing_allows_latest_without_context_filing_id():
     assert chat._resolve_chain_name("auto", "summarize the 13F filing", {}) == "rag_search"
+    assert chat._resolve_chain_name("auto", "summarize the latest 13D filing", {}) == "rag_search"
+    assert (
+        chat._resolve_chain_name("auto", "Summarize the most recent 13F filing", {})
+        == "filing_summary"
+    )
     assert (
         chat._resolve_chain_name("auto", "summarize the 13F filing", {"filing_id": 9})
         == "filing_summary"
@@ -355,7 +360,14 @@ async def test_run_chain_filing_summary_formats_structured_payload(monkeypatch):
     )
     assert "Northstar" in answer
     assert "Added Alpha" in answer
-    assert sources == []
+    assert sources == [
+        {
+            "type": "filing",
+            "filing_id": 77,
+            "filed_date": "2024-03-31",
+            "description": "Filed 2024-03-31",
+        }
+    ]
     assert sql is None
     assert trace is None
 

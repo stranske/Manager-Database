@@ -718,7 +718,7 @@ def test_holdings_analysis_preserves_valid_and_absent_scope(
     assert seen == expected_filters
 
 
-def test_auto_filing_summary_without_filing_id_falls_back_to_rag_search(monkeypatch):
+def test_auto_non_latest_filing_summary_without_filing_id_falls_back_to_rag_search(monkeypatch):
     seen: dict[str, Any] = {}
 
     class FakeConn:
@@ -749,15 +749,176 @@ def test_auto_filing_summary_without_filing_id_falls_back_to_rag_search(monkeypa
         lambda: SimpleNamespace(client=object(), provider_label="openai/test"),
     )
 
-    response = asyncio.run(
-        _request("POST", "/api/chat", json={"question": "Summarize latest filing", "chain": "auto"})
-    )
+    question = "Summarize the 13F filing"
+    response = asyncio.run(_request("POST", "/api/chat", json={"question": question}))
 
     assert response.status_code == 200
     assert response.json()["chain_used"] == "rag_search"
     assert response.json()["answer"] == "rag fallback"
-    assert seen["question"] == "Summarize latest filing"
+    assert seen["question"] == question
     assert seen["context"] is None
+
+
+@pytest.fixture
+def latest_filing_db(tmp_path, monkeypatch):
+    from langchain_core.runnables import RunnableLambda
+
+    db_path = tmp_path / "latest-filing.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE managers (manager_id INTEGER PRIMARY KEY, name TEXT, aliases TEXT);
+        CREATE TABLE filings (
+            filing_id INTEGER PRIMARY KEY, manager_id INTEGER,
+            type TEXT, period_end TEXT, filed_date TEXT
+        );
+        CREATE TABLE holdings (
+            holding_id INTEGER PRIMARY KEY, filing_id INTEGER,
+            name_of_issuer TEXT, value_usd REAL, superseded_at TEXT
+        );
+        INSERT INTO managers VALUES (1, 'Elliott', '[]'), (2, 'Other Capital', '[]');
+        INSERT INTO filings VALUES
+            (10, 1, '13F-HR', '2025-12-31', '2026-02-10'),
+            (11, 1, '13F-HR', '2026-03-31', '2026-05-10'),
+            (12, 2, '13F-HR', '2026-06-30', '2026-08-10'),
+            (13, 1, 'SC 13D', '2026-08-01', '2026-08-12');
+        INSERT INTO holdings VALUES
+            (1, 10, 'Earlier Issuer', 150, NULL),
+            (2, 11, 'Latest Issuer', 250, NULL);
+        """)
+    conn.close()
+    monkeypatch.setattr(chat_api_module, "connect_db", lambda: sqlite3.connect(db_path))
+    monkeypatch.setattr(
+        chat_api_module,
+        "_build_chat_client_info",
+        lambda: SimpleNamespace(
+            client=RunnableLambda(lambda _: '{"filing_date":"2000-01-01"}'),
+            provider_label="test",
+        ),
+    )
+    return db_path
+
+
+@pytest.mark.parametrize(
+    ("chain", "context"),
+    [
+        ("auto", {"manager_name": "Elliott"}),
+        ("filing_summary", {"manager_ids": [1]}),
+    ],
+)
+def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, chain, context):
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "chain": chain,
+                "context": context,
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    assert "Latest Issuer" in body["answer"]
+    assert body["sources"] == [
+        {
+            "type": "filing",
+            "filing_id": 11,
+            "filed_date": "2026-05-10",
+            "description": "Filed 2026-05-10",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("date_range", "expected_id"),
+    [
+        ({"start": "2026-02-10", "end": "2026-02-10"}, 10),
+        ({"start": "2026-06-01", "end": "2026-08-31"}, None),
+    ],
+)
+def test_chat_latest_13f_respects_filed_date_range(latest_filing_db, date_range, expected_id):
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize latest filing",
+                "context": {"manager_ids": [1], "date_range": date_range},
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    if expected_id is None:
+        assert "No 13F filing found" in body["answer"]
+        assert body["sources"] == []
+    else:
+        assert body["sources"][0]["filing_id"] == expected_id
+        assert "Earlier Issuer" in body["answer"]
+
+
+@pytest.mark.parametrize("date_range", [None, {"start": "2026-05-09", "end": "2026-05-09"}])
+def test_chat_latest_13f_prefers_authoritative_amendment(latest_filing_db, date_range):
+    conn = sqlite3.connect(latest_filing_db)
+    conn.executescript("""
+        INSERT INTO filings VALUES
+            (9, 1, '13F-HR/A', '2026-03-31', '2026-05-10'),
+            (14, 1, '13F-HR/A', '2026-03-31', '2026-05-09'),
+            (15, 1, '13F-HR/A', '2025-12-31', '2026-05-11');
+        UPDATE holdings SET superseded_at = '2026-05-10' WHERE filing_id = 11;
+        INSERT INTO holdings VALUES
+            (3, 9, 'Restated Issuer', 200, NULL),
+            (4, 14, 'Superseded Issuer', 210, '2026-05-10'),
+            (5, 15, 'Prior Period Restated Issuer', 220, NULL);
+        """)
+    conn.close()
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "context": {"manager_ids": [1], "date_range": date_range},
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    if date_range is None:
+        assert "Top positions: Restated Issuer" in body["answer"]
+        assert body["sources"][0]["filing_id"] == 9
+        assert body["sources"][0]["filed_date"] == "2026-05-10"
+    else:
+        assert "No 13F filing found" in body["answer"]
+        assert body["sources"] == []
+
+
+@pytest.mark.parametrize("context", [None, {"manager_ids": [1, 2]}])
+def test_chat_latest_13f_asks_for_one_manager(latest_filing_db, monkeypatch, context):
+    def unexpected_chain(*_args):
+        pytest.fail("Manager selection should be requested before any chain runs")
+
+    monkeypatch.setattr(chat_api_module, "_build_chain", unexpected_chain)
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={"question": "Summarize the most recent 13F filing", "context": context},
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    assert "Select one manager" in body["answer"]
+    assert body["sources"] == []
 
 
 def test_fallback_filing_summary_chain_matches_real_signature():
