@@ -799,20 +799,28 @@ def latest_filing_db(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "request_options",
+    ("request_options", "legacy_schema"),
     [
-        pytest.param({"context": {"manager_ids": [1]}}, id="default-routing"),
+        pytest.param({"context": {"manager_ids": [1]}}, False, id="default-routing"),
         pytest.param(
             {"chain": "auto", "context": {"manager_name": "Elliott"}},
+            False,
             id="research-quick-action",
         ),
         pytest.param(
             {"chain": "filing_summary", "context": {"manager_ids": [1]}},
+            False,
             id="explicit-filing-summary",
         ),
+        pytest.param({"context": {"manager_ids": [1]}}, True, id="no-period-end-column"),
     ],
 )
-def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options):
+def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options, legacy_schema):
+    if legacy_schema:
+        conn = sqlite3.connect(latest_filing_db)
+        conn.execute("ALTER TABLE filings DROP COLUMN period_end")
+        conn.close()
+
     response = asyncio.run(
         _request(
             "POST",

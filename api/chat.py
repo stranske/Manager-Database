@@ -614,12 +614,14 @@ def _lookup_latest_13f(
     conn: Any, manager_id: int, date_range: tuple[date, date] | None
 ) -> tuple[int, str | None] | None:
     """Select the latest reporting period whose authoritative 13F is in scope."""
-    if not table_exists(conn, "filings"):
+    columns = get_table_columns(conn, "filings")
+    if not columns:
         return None
 
+    period = "COALESCE(period_end, filed_date)" if "period_end" in columns else "filed_date"
     ph = get_placeholder(conn)
     rows = conn.execute(
-        "SELECT filing_id, filed_date, type, COALESCE(period_end, filed_date) "
+        f"SELECT filing_id, filed_date, type, {period} "
         f"FROM filings WHERE manager_id = {ph} "
         "AND UPPER(TRIM(type)) IN ('13F', '13F/A', '13F-HR', '13F-HR/A', '13-F')",
         (manager_id,),
