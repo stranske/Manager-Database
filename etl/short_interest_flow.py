@@ -226,12 +226,15 @@ def short_interest_annotation(
         "SELECT short_interest, float_shares, short_interest_pct, report_date, source "
         "FROM short_interest WHERE {clause} ORDER BY report_date DESC, metric_id DESC LIMIT 1"
     )
-    # CUSIP is the issuer identity; a ticker can be reassigned to another issuer.
+    # A ticker can be reassigned, so a known CUSIP limits fallback to legacy rows.
     lookups: list[tuple[str, Any]] = []
     if cusip:
         lookups.append((f"cusip = {ph}", cusip))
     if ticker:
-        lookups.append((f"UPPER(ticker) = UPPER({ph})", ticker))
+        ticker_clause = f"UPPER(ticker) = UPPER({ph})"
+        if cusip:
+            ticker_clause += " AND (cusip IS NULL OR TRIM(cusip) = '')"
+        lookups.append((ticker_clause, ticker))
     row = None
     for clause, param in lookups:
         row = conn.execute(sql.format(clause=clause), (param,)).fetchone()

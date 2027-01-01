@@ -390,6 +390,31 @@ def test_annotation_prefers_cusip_over_a_reassigned_ticker():
     assert annotation is not None
     assert annotation["short_interest_pct"] == pytest.approx(25.0)
     assert annotation["short_interest_report_date"] == "2026-07-15"
+    assert short_interest_flow.short_interest_annotation(conn, "AAPL", cusip="123456789") is None
+
+
+def test_annotation_falls_back_to_ticker_for_legacy_rows_without_cusip():
+    conn = _conn()
+    short_interest_flow.upsert_short_interest(
+        conn,
+        [
+            {"ticker": "AAPL", "short_interest_pct": 25.0, "report_date": "2026-07-15"},
+            {
+                "ticker": "AAPL",
+                "cusip": "999999999",
+                "short_interest_pct": 90.0,
+                "report_date": "2026-07-31",
+            },
+        ],
+    )
+
+    annotation = short_interest_flow.short_interest_annotation(conn, "aapl", cusip="037833100")
+    assert annotation is not None
+    assert annotation["short_interest_pct"] == 25.0
+
+    ticker_only = short_interest_flow.short_interest_annotation(conn, "AAPL")
+    assert ticker_only is not None
+    assert ticker_only["short_interest_pct"] == 90.0
 
 
 def test_annotation_does_not_initialize_schema():
