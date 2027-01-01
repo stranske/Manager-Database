@@ -1,6 +1,7 @@
 """Postgres-backed integration tests for chain query paths.
 
-Set ``MGRDB_PG_TEST_URL`` to run these against a live Postgres database:
+Set ``MGRDB_PG_TEST_URL`` to opt in. The server must have pgvector available, and
+the role must be able to create databases and install the schema's extensions.
 
     MGRDB_PG_TEST_URL=postgresql://postgres:postgres@localhost:5432/postgres \
         pytest tests/test_chain_postgres_integration.py -v
@@ -11,9 +12,11 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from langchain_core.runnables import RunnableLambda
@@ -54,11 +57,6 @@ class FakeLLM:
 
 
 @pytest.fixture(scope="module")
-def psycopg_module():
-    return pytest.importorskip("psycopg")
-
-
-@pytest.fixture(scope="module")
 def pg_url() -> str:
     url = os.environ.get("MGRDB_PG_TEST_URL")
     if not url:
@@ -67,10 +65,8 @@ def pg_url() -> str:
 
 
 @pytest.fixture(scope="module")
-def pg_conn(pg_url: str, psycopg_module) -> Generator[PgFixture]:
-    with psycopg_module.connect(pg_url, autocommit=False) as conn:
-        _reset_public_schema(conn)
-        _apply_schema_sql(conn)
+def pg_conn(pg_url: str) -> Generator[PgFixture]:
+    with _isolated_postgres_conn(pg_url) as conn:
         seed = _seed_chain_fixtures(conn)
         yield PgFixture(conn=conn, seed=seed)
 
@@ -126,12 +122,23 @@ def _split_sql_statements(sql: str) -> list[str]:
     return stmts
 
 
-def _reset_public_schema(conn: Any) -> None:
-    with conn.cursor() as cur:
-        cur.execute("DROP SCHEMA IF EXISTS public CASCADE")
-        cur.execute("CREATE SCHEMA public")
-        cur.execute("GRANT ALL ON SCHEMA public TO public")
-    conn.commit()
+@contextmanager
+def _isolated_postgres_conn(pg_url: str) -> Generator[Any]:
+    """Create and clean up a test database on the configured server."""
+    psycopg = pytest.importorskip("psycopg")
+    from psycopg import sql
+
+    database = f"mgrdb_integration_{uuid4().hex}"
+    identifier = sql.Identifier(database)
+    with psycopg.connect(pg_url, autocommit=True) as maintenance:
+        maintenance.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(identifier))
+        try:
+            with psycopg.connect(pg_url, dbname=database, autocommit=False) as conn:
+                conn.execute("SET search_path TO public")
+                _apply_schema_sql(conn)
+                yield conn
+        finally:
+            maintenance.execute(sql.SQL("DROP DATABASE {}").format(identifier))
 
 
 def _apply_schema_sql(conn: Any) -> None:
@@ -222,6 +229,24 @@ def _seed_chain_fixtures(conn: Any) -> dict[str, int]:
         )
     conn.commit()
     return {"manager_id": manager_id, "filing_id": filing_id}
+
+
+def test_isolated_postgres_conn_cleans_up_after_failure(pg_url: str) -> None:
+    psycopg = pytest.importorskip("psycopg")
+    with psycopg.connect(pg_url, autocommit=True) as maintenance:
+        with pytest.raises(RuntimeError, match="forced test failure"):
+            with _isolated_postgres_conn(pg_url) as conn:
+                database = conn.info.dbname
+                assert database != maintenance.info.dbname
+                assert conn.execute("SELECT count(*) FROM managers").fetchone() == (0,)
+                raise RuntimeError("forced test failure")
+
+        assert (
+            maintenance.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (database,)
+            ).fetchone()
+            is None
+        )
 
 
 def test_rag_search_postgres(pg_conn: PgFixture) -> None:

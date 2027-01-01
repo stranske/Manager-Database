@@ -59,15 +59,22 @@ ISSUE_2042_TIME_VISIBILITY_K_EXPRESSION = (
 )
 
 
-def _run_issue_2042_acceptance_pytest(extra_args: list[str]) -> None:
-    cmd = [sys.executable, "-m", "pytest", *extra_args]
-    result = subprocess.run(
-        cmd,
+def _run_issue_2042_pytest(extra_args: list[str]) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    # These gates select their own tests and only exercise SQLite.
+    env.pop("MGRDB_PG_TEST_URL", None)
+    env.pop("PYTEST_ADDOPTS", None)
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", *extra_args],
         cwd=REPO_ROOT,
-        env=os.environ.copy(),
+        env=env,
         capture_output=True,
         text=True,
     )
+
+
+def _run_issue_2042_acceptance_pytest(extra_args: list[str]) -> None:
+    result = _run_issue_2042_pytest(extra_args)
     tail = (result.stdout + result.stderr)[-12000:]
     assert result.returncode == 0, f"pytest failed (exit {result.returncode}):\n{tail}"
 
@@ -167,6 +174,18 @@ def test_issue_2042_acceptance_literal_checklist_pytest_command_exits_zero():
     )
 
 
+def test_issue_2042_sqlite_wrapper_omits_postgres_url(monkeypatch):
+    monkeypatch.setenv("MGRDB_PG_TEST_URL", "unused-postgres-test-url")
+
+    def run_without_postgres(cmd, *, env, **kwargs):
+        forwards_postgres_url = "MGRDB_PG_TEST_URL" in env
+        assert not forwards_postgres_url
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run_without_postgres)
+    test_issue_2042_acceptance_issue_suite_command_exits_zero()
+
+
 def test_issue_2042_additional_pr_tasks_checklist_gate_bundle_exits_zero():
     """Subprocess gate for every unchecked *Additional PR tasks* checklist item."""
     _run_issue_2042_acceptance_pytest(
@@ -220,11 +239,8 @@ def test_issue_2042_julianday_regresses_adjacent_microsecond_authority_test(monk
 def test_issue_2042_subprocess_julianday_plugin_fails_named_adjacent_microsecond_test():
     """Subprocess deliberate break: named adjacent-microsecond test fails under julianday."""
     target = f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}"
-    result = subprocess.run(
+    result = _run_issue_2042_pytest(
         [
-            sys.executable,
-            "-m",
-            "pytest",
             "-q",
             target,
             "-p",
@@ -233,14 +249,12 @@ def test_issue_2042_subprocess_julianday_plugin_fails_named_adjacent_microsecond
             "not slow",
             "--tb",
             "line",
-        ],
-        cwd=REPO_ROOT,
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
+        ]
     )
     combined = result.stdout + result.stderr
-    assert result.returncode != 0, f"expected failure under julianday plugin:\n{combined[-4000:]}"
+    assert (
+        result.returncode == pytest.ExitCode.TESTS_FAILED
+    ), f"expected test failure under julianday plugin:\n{combined[-4000:]}"
     assert ISSUE_2042_ADJACENT_MICROSECOND_TEST in combined
     assert "delta_type" in combined and "EXIT" in combined
 
@@ -248,20 +262,9 @@ def test_issue_2042_subprocess_julianday_plugin_fails_named_adjacent_microsecond
 def test_issue_2042_subprocess_restored_comparator_passes_named_adjacent_microsecond_test():
     """After restoring the comparator, the named adjacent-microsecond test passes."""
     target = f"tests/test_diff_holdings.py::{ISSUE_2042_ADJACENT_MICROSECOND_TEST}"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            target,
-            "-m",
-            "not slow",
-        ],
-        cwd=REPO_ROOT,
-        env=os.environ.copy(),
-        capture_output=True,
-        text=True,
-    )
-    tail = (result.stdout + result.stderr)[-8000:]
-    assert result.returncode == 0, f"expected pass with shared comparator:\n{tail}"
+    _run_issue_2042_acceptance_pytest(["-q", target, "-m", "not slow"])
+
+
+def test_issue_2042_child_ignores_outer_pytest_selection(monkeypatch):
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k subprocess_restored_comparator")
+    test_issue_2042_subprocess_restored_comparator_passes_named_adjacent_microsecond_test()

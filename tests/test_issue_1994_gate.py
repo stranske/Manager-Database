@@ -347,10 +347,7 @@ def test_issue_1994_acceptance_deliberate_truncation_break_exits_zero():
     reason="MGRDB_PG_TEST_URL not set",
 )
 def test_issue_1994_disposable_postgres_schema_bootstraps():
-    """Acceptance Postgres cases require pgvector and a reset public schema."""
-    conn = bitemporal_tests._postgres_disposable_conn()
-    try:
+    """Acceptance Postgres cases bootstrap the schema in a fresh database."""
+    with bitemporal_tests._postgres_disposable_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM managers LIMIT 0")
-    finally:
-        conn.close()
