@@ -59,6 +59,7 @@ jobs:
           --health-retries 5
     env:
       MGRDB_PG_TEST_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      MGRDB_RESTORE_DRILL_STRICT_PG_CLIENT: "1"
       DOCUMENT_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v7
@@ -75,6 +76,22 @@ jobs:
         run: pytest tests/test_document_managers_migration.py -k document_association -v
       - name: Run backtest acceptance against PostgreSQL
         run: python -m pytest -q tests/test_backtest_flow.py tests/test_schema_postgres_bootstrap.py
+      - name: Install PostgreSQL 16 client tools for restore drill
+        run: |
+          sudo apt-get install -y curl ca-certificates
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          apt-cache policy postgresql-client-16
+          sudo apt-get install -y postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          pg_dump --version
+          pg_restore --version
+      - name: Run disposable Postgres restore drill
+        run: pytest -v -s tests/test_restore_drill.py
 
   prefect-schedule-serving:
     name: Prefect schedule serving smoke
