@@ -230,6 +230,13 @@ def test_offline_short_interest_command_through_signals_api(
                     "source": "local-fixture",
                 },
                 {
+                    "ticker": "AAPL",
+                    "cusip": "037833100",
+                    "report_date": "2026-07-03",
+                    "short_interest_pct": 1.5,
+                    "source": "local-fixture",
+                },
+                {
                     "ticker": "MSFT",
                     "report_date": "2026-07-14",
                     "short_interest": 0,
@@ -266,7 +273,7 @@ def test_offline_short_interest_command_through_signals_api(
     assert [row["short_interest_report_date"] for row in before] == [None, None]
     first = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
     assert json.loads(first.stdout) == {
-        "inserted": 2,
+        "inserted": 3,
         "rejected": 2,
         "unmatched_issuers": [],
         "errors": [],
@@ -297,8 +304,13 @@ def test_offline_short_interest_command_through_signals_api(
     assert asyncio.run(read_signals()) == after
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
-            "SELECT ticker, short_interest, float_shares FROM short_interest ORDER BY ticker"
-        ).fetchall() == [("AAPL", None, None), ("MSFT", 0.0, expected_float)]
+            "SELECT ticker, report_date, short_interest, float_shares "
+            "FROM short_interest ORDER BY ticker, report_date"
+        ).fetchall() == [
+            ("AAPL", "2026-07-03", None, None),
+            ("AAPL", "2026-07-10", None, None),
+            ("MSFT", "2026-07-14", 0.0, expected_float),
+        ]
 
 
 def test_blank_feed_url_override_falls_back_to_the_default(monkeypatch):
