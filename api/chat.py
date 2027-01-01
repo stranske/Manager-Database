@@ -888,15 +888,21 @@ def _extract_chain_payload(result: Any) -> tuple[str, list[dict[str, Any]], str 
 
 
 def _format_filing_summary_payload(
-    result: Any, *, filing_id: int | None = None, filed_date: str | None = None
+    result: Any,
+    *,
+    filing_id: int | None = None,
+    resolved_filing: tuple[int, str | None] | None = None,
 ) -> dict[str, Any]:
     payload = result.model_dump() if hasattr(result, "model_dump") else dict(result)
     manager_name = str(payload.get("manager_name") or "Unknown manager")
-    filing_date = str(filed_date or payload.get("filing_date") or "n/a")
+    raw_filing_date = (
+        resolved_filing[1] if resolved_filing is not None else payload.get("filing_date")
+    )
+    filing_date = str(raw_filing_date) if raw_filing_date else None
     total_positions = payload.get("total_positions")
     total_aum_estimate = payload.get("total_aum_estimate") or "n/a"
     lines = [
-        f"{manager_name} filing summary ({filing_date})",
+        f"{manager_name} filing summary ({filing_date or 'n/a'})",
         f"Total positions: {total_positions}",
         f"Estimated AUM: {total_aum_estimate}",
     ]
@@ -928,7 +934,9 @@ def _format_filing_summary_payload(
                 "type": "filing",
                 "filing_id": filing_id,
                 "filed_date": filing_date,
-                "description": f"Filed {filing_date}",
+                "description": (
+                    f"Filed {filing_date}" if filing_date else "Filing date unavailable"
+                ),
             }
         )
     return {"answer": "\n".join(lines), "sources": sources, "sql": None, "trace_url": None}
@@ -1060,7 +1068,7 @@ async def _run_chain(
     chain_name: str, question: str, context: dict[str, Any] | None, client_info: Any
 ):
     """Execute a chain and return normalized payload."""
-    filed_date = None
+    resolved_filing = None
     conn = connect_db()
     try:
         normalized_context = _normalize_chain_context(context, conn)
@@ -1069,15 +1077,15 @@ async def _run_chain(
             if len(manager_ids) != 1:
                 return ("Select one manager to summarize its latest 13F filing.", [], None, None)
             date_range = _validated_date_range(normalized_context.get("date_range"))
-            filing = _lookup_latest_13f(conn, manager_ids[0], date_range)
-            if filing is None:
+            resolved_filing = _lookup_latest_13f(conn, manager_ids[0], date_range)
+            if resolved_filing is None:
                 return (
                     "No 13F filing found for the selected manager and date range.",
                     [],
                     None,
                     None,
                 )
-            normalized_context["filing_id"], filed_date = filing
+            normalized_context["filing_id"] = resolved_filing[0]
     finally:
         conn.close()
 
@@ -1130,7 +1138,7 @@ async def _run_chain(
                     detail="filing_summary requires context.filing_id",
                 ) from exc
             result = _format_filing_summary_payload(
-                result, filing_id=filing_id, filed_date=filed_date
+                result, filing_id=filing_id, resolved_filing=resolved_filing
             )
         elif chain_name == "holdings_analysis":
             result = chain.run(

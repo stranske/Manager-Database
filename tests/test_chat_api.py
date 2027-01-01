@@ -777,12 +777,12 @@ def latest_filing_db(tmp_path, monkeypatch):
         );
         INSERT INTO managers VALUES (1, 'Elliott', '[]'), (2, 'Other Capital', '[]');
         INSERT INTO filings VALUES
-            (10, 1, '13F-HR', '2025-12-31', '2026-02-10'),
+            (16, 1, '13F-HR', '2025-12-31', '2026-02-10'),
             (11, 1, '13F-HR', '2026-03-31', '2026-05-10'),
             (12, 2, '13F-HR', '2026-06-30', '2026-08-10'),
             (13, 1, 'SC 13D', '2026-08-01', '2026-08-12');
         INSERT INTO holdings VALUES
-            (1, 10, 'Earlier Issuer', 150, NULL),
+            (1, 16, 'Earlier Issuer', 150, NULL),
             (2, 11, 'Latest Issuer', 250, NULL);
         """)
     conn.close()
@@ -841,7 +841,7 @@ def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options):
 @pytest.mark.parametrize(
     ("date_range", "expected_id"),
     [
-        ({"start": "2026-02-10", "end": "2026-02-10"}, 10),
+        ({"start": "2026-02-10", "end": "2026-02-10"}, 16),
         ({"start": "2026-06-01", "end": "2026-08-31"}, None),
     ],
 )
@@ -866,6 +866,37 @@ def test_chat_latest_13f_respects_filed_date_range(latest_filing_db, date_range,
     else:
         assert body["sources"][0]["filing_id"] == expected_id
         assert "Earlier Issuer" in body["answer"]
+
+
+def test_chat_latest_13f_source_preserves_missing_filed_date(latest_filing_db):
+    conn = sqlite3.connect(latest_filing_db)
+    conn.execute("UPDATE filings SET filed_date = NULL WHERE filing_id = 11")
+    conn.commit()
+    conn.close()
+
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "context": {"manager_ids": [1]},
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    assert "Latest Issuer" in body["answer"]
+    assert body["sources"] == [
+        {
+            "type": "filing",
+            "filing_id": 11,
+            "filed_date": None,
+            "description": "Filing date unavailable",
+        }
+    ]
 
 
 @pytest.mark.parametrize("date_range", [None, {"start": "2026-05-09", "end": "2026-05-09"}])
