@@ -515,7 +515,7 @@ referencing==0.37.0
     #   manager-database (pyproject.toml)
     #   jsonschema
     #   jsonschema-specifications
-regex==2026.12.23
+regex==2026.12.25
     # via
     #   dateparser
     #   tiktoken
