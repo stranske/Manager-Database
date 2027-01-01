@@ -893,10 +893,16 @@ def test_chat_latest_13f_honors_explicit_filing_id(latest_filing_db, filing_summ
     assert body["sources"][0]["filing_id"] == 16
 
 
-def test_chat_latest_13f_prefers_newer_reporting_period_over_later_filed_date(latest_filing_db):
-    conn = sqlite3.connect(latest_filing_db)
-    conn.execute("UPDATE filings SET filed_date = '2026-05-11' WHERE filing_id = 16")
-    conn.commit()
+@pytest.mark.parametrize(
+    "older_filed_date",
+    [
+        pytest.param("2026-05-10", id="same-filed-date"),
+        pytest.param("2026-05-11", id="older-period-filed-later"),
+    ],
+)
+def test_chat_latest_13f_prefers_newer_reporting_period(latest_filing_db, older_filed_date):
+    with sqlite3.connect(latest_filing_db) as conn:
+        conn.execute("UPDATE filings SET filed_date = ? WHERE filing_id = 16", (older_filed_date,))
     conn.close()
 
     response = asyncio.run(
@@ -905,7 +911,10 @@ def test_chat_latest_13f_prefers_newer_reporting_period_over_later_filed_date(la
             "/api/chat",
             json={
                 "question": "Summarize the most recent 13F filing",
-                "context": {"manager_ids": [1]},
+                "context": {
+                    "manager_ids": [1],
+                    "date_range": {"start": "2026-05-10", "end": "2026-05-11"},
+                },
             },
         )
     )
