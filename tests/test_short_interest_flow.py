@@ -142,14 +142,18 @@ def test_normalization_keeps_zero_values_and_rejects_unusable_dates():
 def test_mixed_payload_only_stores_verified_issuer():
     conn = _conn()
     conn.execute("INSERT INTO holdings VALUES (10, '594918104', 'MSFT', NULL, NULL)")
+    conn.execute("INSERT INTO holdings VALUES (10, '67066G104', 'NVDA', NULL, NULL)")
     conn.execute("INSERT INTO holdings VALUES (10, '02079K305', 'GOOGL', NULL, NULL)")
     before = conn.execute("SELECT * FROM conviction_scores").fetchall()
 
     def fetch(ticker: str):
         if ticker == "MSFT":
             return []
+        if ticker == "NVDA":
+            return [{"symbol": "AAPL", "shortInterestPct": 12, "date": "2026-07-31"}]
         if ticker == "GOOGL":
             raise RuntimeError("rate limited")
+        assert ticker == "AAPL"
         return [
             {"symbol": " aapl ", "shortInterest": 0, "shortInterestPct": 0, "date": "2026-07-15"},
             {"symbol": "MSFT", "shortInterestPct": 9, "date": "2026-06-30"},
@@ -162,18 +166,19 @@ def test_mixed_payload_only_stores_verified_issuer():
             },
         ]
 
-    result = short_interest_flow.ingest_short_interest_for_manager(conn, 1, fetcher=fetch)
-    assert conn.execute(
-        "SELECT ticker, cusip, report_date, short_interest, float_shares, short_interest_pct "
-        "FROM short_interest ORDER BY report_date DESC"
-    ).fetchall() == [("AAPL", "037833100", "2026-07-15", 0.0, None, 0.0)]
-    assert result["inserted"] == 1
-    assert result["rejected"] == 3
-    assert result["unmatched_issuers"] == ["MSFT"]
-    assert len(result["errors"]) == 1
-    assert result["errors"][0].startswith("GOOGL:")
-    assert "rate limited" in result["errors"][0]
-    assert conn.execute("SELECT * FROM conviction_scores").fetchall() == before
+    for expected_inserted in (1, 0):
+        result = short_interest_flow.ingest_short_interest_for_manager(conn, 1, fetcher=fetch)
+        assert conn.execute(
+            "SELECT ticker, cusip, report_date, short_interest, float_shares, short_interest_pct "
+            "FROM short_interest ORDER BY report_date DESC"
+        ).fetchall() == [("AAPL", "037833100", "2026-07-15", 0.0, None, 0.0)]
+        assert result["inserted"] == expected_inserted
+        assert result["rejected"] == 4
+        assert sorted(result["unmatched_issuers"]) == ["MSFT", "NVDA"]
+        assert len(result["errors"]) == 1
+        assert result["errors"][0].startswith("GOOGL:")
+        assert "rate limited" in result["errors"][0]
+        assert conn.execute("SELECT * FROM conviction_scores").fetchall() == before
 
 
 def test_matching_cusip_identifies_a_row_with_no_source_symbol():
