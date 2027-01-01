@@ -242,6 +242,11 @@ def test_offline_short_interest_command_through_signals_api(
                     **float_metrics,
                 },
                 {
+                    "ticker": "MSFT",
+                    "report_date": "2026-07-03",
+                    "short_interest_pct": 8.0,
+                },
+                {
                     "ticker": "AAPL",
                     "cusip": "594918104",
                     "report_date": "2026-07-15",
@@ -278,7 +283,7 @@ def test_offline_short_interest_command_through_signals_api(
     assert [row["short_interest_report_date"] for row in before] == [None, None]
     first = subprocess.run(command, capture_output=True, text=True, check=True, timeout=15)
     assert json.loads(first.stdout) == {
-        "inserted": 3,
+        "inserted": 4,
         "rejected": 3,
         "unmatched_issuers": [],
         "errors": [],
@@ -309,12 +314,13 @@ def test_offline_short_interest_command_through_signals_api(
     assert asyncio.run(read_signals()) == after
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
-            "SELECT ticker, cusip, report_date, short_interest, float_shares "
+            "SELECT ticker, cusip, report_date, short_interest, float_shares, short_interest_pct "
             "FROM short_interest ORDER BY ticker, report_date"
         ).fetchall() == [
-            ("AAPL", "037833100", "2026-07-03", None, None),
-            ("AAPL", "037833100", "2026-07-10", None, None),
-            ("MSFT", "594918104", "2026-07-14", 0.0, expected_float),
+            ("AAPL", "037833100", "2026-07-03", None, None, 1.5),
+            ("AAPL", "037833100", "2026-07-10", None, None, 2.5),
+            ("MSFT", "594918104", "2026-07-03", None, None, 8.0),
+            ("MSFT", "594918104", "2026-07-14", 0.0, expected_float, expected_pct),
         ]
 
 
