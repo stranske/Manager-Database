@@ -803,7 +803,7 @@ def latest_filing_db(tmp_path, monkeypatch):
     [
         pytest.param({"context": {"manager_ids": [1]}}, False, id="default-routing"),
         pytest.param(
-            {"chain": "auto", "context": {"manager_name": "Elliott"}},
+            {"chain": None, "context": {"manager_name": "Elliott"}},
             False,
             id="research-quick-action",
         ),

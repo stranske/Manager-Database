@@ -183,26 +183,33 @@ def test_summarize_latest_filing_quick_action_uses_selected_manager(monkeypatch)
     fake_st.button_presses["📊 Summarize latest filing"] = True
     calls = []
 
-    def _fake_call(question, chain_mode, context):
-        calls.append((question, chain_mode, context))
-        return {
-            "answer": "Elliott filing summary",
-            "chain_used": "filing_summary",
-            "sources": [
-                {
-                    "type": "filing",
-                    "filing_id": 11,
-                    "filed_date": "2026-05-10",
-                    "description": "Filed 2026-05-10",
-                }
-            ],
-        }
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "answer": "Elliott filing summary",
+                "chain_used": "filing_summary",
+                "sources": [
+                    {
+                        "type": "filing",
+                        "filing_id": 11,
+                        "filed_date": "2026-05-10",
+                        "description": "Filed 2026-05-10",
+                    }
+                ],
+            }
+
+    def _fake_post(url, *, json, headers, timeout):
+        calls.append((url, json))
+        return FakeResponse()
 
     monkeypatch.setattr(research, "st", fake_st)
     monkeypatch.setattr(research, "require_login", lambda: True)
     monkeypatch.setattr(research, "_load_manager_list", lambda: ["Elliott"])
     monkeypatch.setattr(fake_st, "selectbox", lambda _label, options: options[1])
-    monkeypatch.setattr(research, "_call_chat_api", _fake_call)
+    monkeypatch.setattr(research.requests, "post", _fake_post)
 
     research.main()
     fake_st.button_presses.clear()
@@ -210,9 +217,12 @@ def test_summarize_latest_filing_quick_action_uses_selected_manager(monkeypatch)
 
     assert calls == [
         (
-            "Summarize the most recent 13F filing",
-            "Auto (recommended)",
-            {"manager_name": "Elliott"},
+            research.CHAT_API_URL,
+            {
+                "question": "Summarize the most recent 13F filing",
+                "chain": None,
+                "context": {"manager_name": "Elliott"},
+            },
         )
     ]
     assert fake_st.session_state.messages[-1]["chain_used"] == "filing_summary"
