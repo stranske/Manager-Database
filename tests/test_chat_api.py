@@ -945,8 +945,12 @@ def test_chat_latest_13f_prefers_authoritative_amendment(latest_filing_db, date_
         assert body["sources"] == []
 
 
-@pytest.mark.parametrize("context", [None, {"manager_ids": [1, 2]}])
-def test_chat_latest_13f_asks_for_one_manager(latest_filing_db, monkeypatch, context):
+@pytest.mark.parametrize("chain", ["auto", "filing_summary"])
+@pytest.mark.parametrize(
+    "context",
+    [pytest.param(None, id="no-manager"), pytest.param({"manager_ids": [1, 2]}, id="two-managers")],
+)
+def test_chat_latest_13f_asks_for_one_manager(latest_filing_db, monkeypatch, chain, context):
     def unexpected_chain(*_args):
         pytest.fail("Manager selection should be requested before any chain runs")
 
@@ -955,7 +959,11 @@ def test_chat_latest_13f_asks_for_one_manager(latest_filing_db, monkeypatch, con
         _request(
             "POST",
             "/api/chat",
-            json={"question": "Summarize the most recent 13F filing", "context": context},
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "chain": chain,
+                "context": context,
+            },
         )
     )
 
