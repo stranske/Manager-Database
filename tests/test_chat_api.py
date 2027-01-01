@@ -872,6 +872,27 @@ def test_chat_summarizes_latest_of_two_13fs(
     ]
 
 
+def test_chat_latest_13f_honors_explicit_filing_id(latest_filing_db, filing_summary_prompts):
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "context": {"manager_ids": [1], "filing_id": 16},
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    (prompt,) = filing_summary_prompts
+    assert "Filing date: 2026-02-10" in prompt
+    assert "Top positions: Earlier Issuer" in body["answer"]
+    assert body["sources"][0]["filing_id"] == 16
+
+
 def test_chat_latest_13f_prefers_newer_reporting_period_over_later_filed_date(latest_filing_db):
     conn = sqlite3.connect(latest_filing_db)
     conn.execute("UPDATE filings SET filed_date = '2026-05-11' WHERE filing_id = 16")
