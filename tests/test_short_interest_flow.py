@@ -235,13 +235,13 @@ def test_offline_short_interest_command_through_signals_api(
         json.dumps(
             [
                 {
+                    "ticker": "AAPL",
                     "cusip": "037833100",
-                    "report_date": "2026-07-10",
+                    "report_date": "2026-07-15",
                     "short_interest_pct": 2.5,
                     "source": "local-fixture",
                 },
                 {
-                    "ticker": "AAPL",
                     "cusip": "037833100",
                     "report_date": "2026-07-03",
                     "short_interest_pct": 1.5,
@@ -249,7 +249,8 @@ def test_offline_short_interest_command_through_signals_api(
                 },
                 {
                     "ticker": "MSFT",
-                    "report_date": "2026-07-14",
+                    # The holdings cutoff does not filter observation dates.
+                    "report_date": "2026-07-31",
                     "short_interest": shares_short,
                     **optional_metrics,
                 },
@@ -309,7 +310,7 @@ def test_offline_short_interest_command_through_signals_api(
             "name_of_issuer": "Apple Inc.",
             "cusip": "037833100",
             "short_interest_pct": 2.5,
-            "short_interest_report_date": "2026-07-10",
+            "short_interest_report_date": "2026-07-15",
             "short_interest_source": "local-fixture",
         },
         {
@@ -317,7 +318,7 @@ def test_offline_short_interest_command_through_signals_api(
             "name_of_issuer": "Microsoft Corp.",
             "cusip": "594918104",
             "short_interest_pct": expected_pct,
-            "short_interest_report_date": "2026-07-14",
+            "short_interest_report_date": "2026-07-31",
             "short_interest_source": "finra",
         },
         {
@@ -339,12 +340,12 @@ def test_offline_short_interest_command_through_signals_api(
             "FROM short_interest ORDER BY ticker, report_date"
         ).fetchall() == [
             ("AAPL", "037833100", "2026-07-03", None, None, 1.5),
-            ("AAPL", "037833100", "2026-07-10", None, None, 2.5),
+            ("AAPL", "037833100", "2026-07-15", None, None, 2.5),
             ("MSFT", "594918104", "2026-07-03", None, None, 8.0),
             (
                 "MSFT",
                 "594918104",
-                "2026-07-14",
+                "2026-07-31",
                 shares_short,
                 optional_metrics.get("float_shares"),
                 expected_pct,
