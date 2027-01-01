@@ -192,7 +192,16 @@ def test_matching_cusip_identifies_a_row_with_no_source_symbol():
     ]
 
 
-def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("float_metrics", "expected_pct", "expected_float"),
+    [
+        pytest.param({}, None, None, id="missing-float"),
+        pytest.param({"float_shares": 1000}, 0.0, 1000.0, id="zero-percent"),
+    ],
+)
+def test_offline_short_interest_command_through_signals_api(
+    tmp_path, monkeypatch, float_metrics, expected_pct, expected_float
+):
     db_path = tmp_path / "signals.db"
     with closing(_conn(db_path)) as conn:
         conn.executescript("""
@@ -215,7 +224,12 @@ def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatc
                     "short_interest_pct": 2.5,
                     "source": "local-fixture",
                 },
-                {"ticker": "MSFT", "report_date": "2026-07-14", "short_interest": 0},
+                {
+                    "ticker": "MSFT",
+                    "report_date": "2026-07-14",
+                    "short_interest": 0,
+                    **float_metrics,
+                },
                 {"ticker": "TSLA", "report_date": "2026-07-15", "short_interest_pct": 1},
                 {"ticker": "GOOGL", "report_date": "2026-07-15", "short_interest_pct": 1},
             ]
@@ -267,7 +281,7 @@ def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatc
             **before[1],
             "name_of_issuer": "Microsoft Corp.",
             "cusip": "594918104",
-            "short_interest_pct": None,
+            "short_interest_pct": expected_pct,
             "short_interest_report_date": "2026-07-14",
             "short_interest_source": "finra",
         },
@@ -279,7 +293,7 @@ def test_offline_short_interest_command_through_signals_api(tmp_path, monkeypatc
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute(
             "SELECT ticker, short_interest, float_shares FROM short_interest ORDER BY ticker"
-        ).fetchall() == [("AAPL", None, None), ("MSFT", 0.0, None)]
+        ).fetchall() == [("AAPL", None, None), ("MSFT", 0.0, expected_float)]
 
 
 def test_blank_feed_url_override_falls_back_to_the_default(monkeypatch):
