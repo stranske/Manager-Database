@@ -800,26 +800,35 @@ def latest_filing_db(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("request_options", "legacy_schema"),
+    ("request_options", "legacy_schema_sql"),
     [
-        pytest.param({"context": {"manager_ids": [1]}}, False, id="default-routing"),
+        pytest.param({"context": {"manager_ids": [1]}}, None, id="default-routing"),
         pytest.param(
             {"chain": None, "context": {"manager_name": "Elliott"}},
-            False,
+            None,
             id="research-quick-action",
         ),
         pytest.param(
+            {"chain": None, "context": {"manager_name": "Elliott"}},
+            "ALTER TABLE managers RENAME COLUMN manager_id TO id",
+            id="legacy-manager-id-column",
+        ),
+        pytest.param(
             {"chain": "filing_summary", "context": {"manager_ids": [1]}},
-            False,
+            None,
             id="explicit-filing-summary",
         ),
-        pytest.param({"context": {"manager_ids": [1]}}, True, id="no-period-end-column"),
+        pytest.param(
+            {"context": {"manager_ids": [1]}},
+            "ALTER TABLE filings DROP COLUMN period_end",
+            id="no-period-end-column",
+        ),
     ],
 )
-def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options, legacy_schema):
-    if legacy_schema:
+def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options, legacy_schema_sql):
+    if legacy_schema_sql is not None:
         conn = sqlite3.connect(latest_filing_db)
-        conn.execute("ALTER TABLE filings DROP COLUMN period_end")
+        conn.execute(legacy_schema_sql)
         conn.close()
 
     response = asyncio.run(
@@ -836,7 +845,8 @@ def test_chat_summarizes_latest_of_two_13fs(latest_filing_db, request_options, l
     assert response.status_code == 200
     body = response.json()
     assert body["chain_used"] == "filing_summary"
-    assert "Latest Issuer" in body["answer"]
+    assert body["answer"].splitlines()[0] == "Elliott filing summary (2026-05-10)"
+    assert "Top positions: Latest Issuer" in body["answer"]
     assert body["sources"] == [
         {
             "type": "filing",
