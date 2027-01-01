@@ -201,6 +201,7 @@ def test_matching_cusip_identifies_a_row_with_no_source_symbol():
     ("float_metrics", "expected_pct", "expected_float"),
     [
         pytest.param({}, None, None, id="missing-float"),
+        pytest.param({"float_shares": 0}, None, 0.0, id="zero-float"),
         pytest.param({"float_shares": 1000}, 0.0, 1000.0, id="zero-percent"),
     ],
 )
@@ -220,6 +221,7 @@ def test_offline_short_interest_command_through_signals_api(
             """)
     monkeypatch.delenv("DB_URL", raising=False)
     monkeypatch.setenv("DB_PATH", str(db_path))
+    monkeypatch.setenv("FINRA_SHORT_INTEREST_URL", (tmp_path / "unavailable-feed.json").as_uri())
     fixture = tmp_path / "short-interest.json"
     fixture.write_text(
         json.dumps(
