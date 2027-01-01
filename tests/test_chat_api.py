@@ -921,11 +921,24 @@ def test_chat_latest_13f_prefers_newer_reporting_period_over_later_filed_date(la
 @pytest.mark.parametrize(
     ("date_range", "expected_id"),
     [
-        ({"start": "2026-02-10", "end": "2026-02-10"}, 16),
-        ({"start": "2026-06-01", "end": "2026-08-31"}, None),
+        pytest.param({"start": "2026-02-10", "end": "2026-02-10"}, 16, id="inclusive-boundary"),
+        pytest.param(
+            {"start": "2026-02-10", "end": "2026-05-10"},
+            16,
+            id="superseded-filing-in-range",
+        ),
+        pytest.param({"start": "2026-06-01", "end": "2026-08-31"}, None, id="no-match"),
     ],
 )
 def test_chat_latest_13f_respects_filed_date_range(latest_filing_db, date_range, expected_id):
+    conn = sqlite3.connect(latest_filing_db)
+    conn.executescript("""
+        INSERT INTO filings VALUES (17, 1, '13F-HR/A', '2026-03-31', '2026-05-12');
+        UPDATE holdings SET superseded_at = '2026-05-12' WHERE filing_id = 11;
+        INSERT INTO holdings VALUES (3, 17, 'Restated Issuer', 300, NULL);
+        """)
+    conn.close()
+
     response = asyncio.run(
         _request(
             "POST",
@@ -945,6 +958,7 @@ def test_chat_latest_13f_respects_filed_date_range(latest_filing_db, date_range,
         assert body["sources"] == []
     else:
         assert body["sources"][0]["filing_id"] == expected_id
+        assert body["sources"][0]["filed_date"] == "2026-02-10"
         assert "Earlier Issuer" in body["answer"]
 
 
