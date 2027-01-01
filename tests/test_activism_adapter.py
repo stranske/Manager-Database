@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 import adapters.edgar as edgar
+import alerts.dispatch as alert_dispatch
 import alerts.engine as alert_engine
 import alerts.integration as alert_integration
 import alerts.models as alert_models
@@ -537,6 +538,66 @@ async def test_fetch_activism_filings_recovers_pending_dispatch_after_interrupt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("erasure_starts", ["after-manager-read", "after-delivery-claim"])
+async def test_restart_drain_stops_for_manager_erasure(
+    monkeypatch, activism_ingest, erasure_starts
+):
+    import etl.activism_flow as activism_flow
+
+    db_path, _, attempts = activism_ingest
+
+    async def interrupt_dispatch(*args, **kwargs):
+        raise RuntimeError("interrupted before recording or sending the alert")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(alert_integration, "fire_alerts_for_event", interrupt_dispatch)
+        with pytest.raises(RuntimeError, match="interrupted before recording"):
+            await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    assert _pending_alert_count(db_path) == 2
+    assert attempts == []
+
+    def start_erasure():
+        with closing(sqlite3.connect(db_path)) as writer, writer:
+            writer.execute("""CREATE TABLE IF NOT EXISTS manager_deletion_operations (
+                                  manager_id INTEGER, state TEXT)""")
+            writer.execute("INSERT INTO manager_deletion_operations VALUES (1, 'object_failed')")
+
+    if erasure_starts == "after-manager-read":
+        load_manager = activism_flow._load_manager_row
+
+        def load_then_erase(conn, manager_id):
+            manager = load_manager(conn, manager_id)
+            assert manager is not None
+            start_erasure()
+            return manager
+
+        monkeypatch.setattr(activism_flow, "_load_manager_row", load_then_erase)
+    else:
+        claim = alert_dispatch.claim_delivery
+
+        def claim_then_erase(conn, alert_id, channel):
+            claimed = claim(conn, alert_id, channel)
+            if channel == "email":
+                assert claimed
+                start_erasure()
+            return claimed
+
+        monkeypatch.setattr(alert_dispatch, "claim_delivery", claim_then_erase)
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    assert attempts == []
+    with closing(sqlite3.connect(db_path)) as conn:
+        if erasure_starts == "after-manager-read":
+            assert conn.execute("SELECT COUNT(*) FROM alert_history").fetchone() == (0,)
+        else:
+            assert conn.execute("SELECT channel FROM alert_delivery_attempts").fetchall() == [
+                ("email",)
+            ]
+
+
+@pytest.mark.asyncio
 async def test_drain_clears_pending_when_dispatcher_has_no_registered_channel(
     monkeypatch, activism_ingest
 ):
@@ -567,14 +628,14 @@ async def test_drain_clears_pending_when_dispatcher_has_no_registered_channel(
 
     real_fire = alert_integration.fire_alerts_for_event
 
-    async def fire_without_webhook(conn, event, channels=None, *, observed_channels=None):
+    async def fire_without_webhook(conn, event, channels=None, **kwargs):
         configured = dict(alert_integration.build_configured_channels())
         configured.pop("webhook", None)
         return await real_fire(
             conn,
             event,
             channels=channels or configured,
-            observed_channels=observed_channels,
+            **kwargs,
         )
 
     monkeypatch.setattr(alert_integration, "fire_alerts_for_event", fire_without_webhook)

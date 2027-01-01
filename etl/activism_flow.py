@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+from collections.abc import Callable
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -45,6 +47,7 @@ from etl.activism_detection import (
 from etl.edgar_flow import BUCKET, S3
 from etl.logging_setup import configure_logging, log_outcome
 from services.manager_deletion import (
+    ManagerErasureFenceError,
     acquire_manager_ingestion_lock,
     release_manager_ingestion_lock,
 )
@@ -342,22 +345,37 @@ def _activism_alert_event_from_row(row: tuple[Any, ...]) -> AlertEvent:
     )
 
 
-def _persist_new_activism_events_and_pending(
-    conn: Any, engine: AlertEngine, detected_events: list[ActivismEvent]
-) -> None:
-    """Persist activism events and pending dispatch rows in one commit."""
-
-    def _work() -> None:
-        persisted_events = insert_activism_events(conn, detected_events)
-        _stage_activism_event_alert_pending(conn, engine, persisted_events)
-
-    transaction = getattr(conn, "transaction", None)
-    if is_postgres(conn) and callable(transaction):
-        with transaction():
-            _work()
-    else:
-        _work()
+def _store_activism_filing(
+    conn: Any,
+    engine: AlertEngine,
+    *,
+    manager_id: int,
+    filing: dict[str, str],
+    parsed: dict[str, object],
+    raw_key: str,
+) -> tuple[int, bool]:
+    """Commit the filing, its events and pending dispatch together under the ingestion lock."""
+    # SQLite already has a write transaction from the manager ingestion lock.
+    with conn.transaction() if is_postgres(conn) else nullcontext():
+        filing_id, is_new = _upsert_activism_filing(
+            conn, manager_id=manager_id, filing=filing, parsed=parsed, raw_key=raw_key
+        )
+        if is_new:
+            filing_row = {
+                "filing_id": filing_id,
+                "manager_id": manager_id,
+                "filing_type": filing["form"],
+                "subject_company": str(parsed.get("subject_company") or ""),
+                "subject_cusip": str(parsed.get("cusip") or "") or None,
+                "ownership_pct": parsed.get("ownership_pct"),
+                "group_members": parsed.get("group_members"),
+                "filed_date": str(filing.get("filed") or ""),
+            }
+            detected_events = detect_events(conn, filing_row)
+            persisted_events = insert_activism_events(conn, detected_events)
+            _stage_activism_event_alert_pending(conn, engine, persisted_events)
     conn.commit()
+    return filing_id, is_new
 
 
 def _stage_activism_event_alert_pending(
@@ -435,7 +453,7 @@ def _pending_observed_channels(
             continue
         rule = rule_from_row(rule_row)
         fired = FiredAlert(rule=rule, event=alert_event, channels=[channel_name])
-        if delivery_claim_exists(conn, fired, channel_name):
+        if delivery_claim_exists(conn, fired, channel_name, commit_schema=False):
             conn.execute(
                 f"""DELETE FROM activism_event_alert_pending
                      WHERE event_id = {ph} AND rule_id = {ph} AND channel = {ph}""",
@@ -479,7 +497,7 @@ def _retire_activism_event_alert_pending(
             continue
         rule = rule_from_row(rule_row)
         fired = FiredAlert(rule=rule, event=alert_event, channels=[channel_name])
-        should_retire = delivery_claim_exists(conn, fired, channel_name)
+        should_retire = delivery_claim_exists(conn, fired, channel_name, commit_schema=False)
         if not should_retire:
             if channel_name not in configured_channels:
                 should_retire = True
@@ -516,6 +534,32 @@ def _next_pending_activism_event_id(conn: Any, manager_id: int) -> int | None:
 async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tuple[int, int]:
     ensure_activism_event_alert_pending_table(conn)
     engine = AlertEngine(conn)
+    if not acquire_manager_ingestion_lock(conn, manager_id):
+        return 0, 0
+
+    def refresh_sqlite_fence() -> None:
+        if not conn.in_transaction and not acquire_manager_ingestion_lock(conn, manager_id):
+            raise ManagerErasureFenceError("Manager erasure stopped pending activism alerts")
+
+    try:
+        return await _dispatch_pending_activism_event_alerts(
+            conn, manager_id, engine, refresh_sqlite_fence if is_sqlite(conn) else None
+        )
+    except ManagerErasureFenceError:
+        logger.info(
+            "Manager erasure stopped pending activism alerts", extra={"manager_id": manager_id}
+        )
+        return 0, 0
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        release_manager_ingestion_lock(conn, manager_id)
+
+
+async def _dispatch_pending_activism_event_alerts(
+    conn: Any, manager_id: int, engine: AlertEngine, refresh_fence: Callable[[], None] | None
+) -> tuple[int, int]:
     pending_before = count_activism_event_alert_pending(conn, manager_id=manager_id)
     dispatched = 0
     ph = get_placeholder(conn)
@@ -540,8 +584,10 @@ async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tu
         attempted_observed: dict[str, list[str]] | None = None
         if observed_channels:
             await alert_integration.fire_alerts_for_event(
-                conn, alert_event, observed_channels=observed_channels
+                conn, alert_event, observed_channels=observed_channels, refresh_fence=refresh_fence
             )
+            if refresh_fence is not None:
+                refresh_fence()
             attempted_observed = observed_channels
             dispatched += 1
         _retire_activism_event_alert_pending(
@@ -573,88 +619,76 @@ async def _drain_pending_activism_event_alerts(conn: Any, manager_id: int) -> tu
 
 @task
 async def fetch_activism_filings(manager_id: int, since: str) -> list[dict[str, object]]:
-    conn = connect_db(DB_PATH)
-    _ensure_activism_filings_table(conn)
-    ensure_activism_events_table(conn)
-    ensure_activism_event_alert_pending_table(conn)
-    engine = AlertEngine(conn)
+    with closing(connect_db(DB_PATH)) as conn:
+        _ensure_activism_filings_table(conn)
+        ensure_activism_events_table(conn)
+        ensure_activism_event_alert_pending_table(conn)
+        engine = AlertEngine(conn)
 
-    manager_row = _load_manager_row(conn, manager_id)
-    if manager_row is None:
-        logger.warning(
-            "Skipping activism fetch for manager without CIK", extra={"manager_id": manager_id}
-        )
-        conn.close()
-        return []
-
-    manager_name, cik = manager_row
-    await _drain_pending_activism_event_alerts(conn, manager_id)
-    try:
-        filings = await edgar.list_new_filings(
-            cik,
-            since,
-            form_types=ACTIVISM_FORMS,
-            manager_name=manager_name,
-        )
-    except UserWarning:
-        conn.close()
-        return []
-
-    inserted: list[dict[str, object]] = []
-    for filing in filings:
-        form_type = str(filing.get("form") or "")
-        if form_type not in ACTIVISM_FORMS:
-            continue
-        raw_text = await edgar.download(filing)
-        raw_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
-        accession = str(filing.get("accession") or raw_hash)
-        raw_key = f"raw/activism/{raw_hash}_{accession}.txt"
-        parsed = await edgar.parse(raw_text, form_type=form_type)
-        if not isinstance(parsed, dict):
-            continue
-        if not acquire_manager_ingestion_lock(conn, manager_id):
+        manager_row = _load_manager_row(conn, manager_id)
+        if manager_row is None:
             logger.warning(
-                "Manager deletion started during activism download; stopping ingestion",
-                extra={"manager_id": manager_id},
+                "Skipping activism fetch for manager without CIK", extra={"manager_id": manager_id}
             )
-            break
+            return []
+
+        manager_name, cik = manager_row
+        await _drain_pending_activism_event_alerts(conn, manager_id)
         try:
-            S3.put_object(
-                Bucket=BUCKET,
-                Key=raw_key,
-                Body=raw_text,
-                ServerSideEncryption="AES256",
+            filings = await edgar.list_new_filings(
+                cik,
+                since,
+                form_types=ACTIVISM_FORMS,
+                manager_name=manager_name,
             )
-            filing_id, is_new = _upsert_activism_filing(
-                conn,
-                manager_id=manager_id,
-                filing=filing,
-                parsed=parsed,
-                raw_key=raw_key,
-            )
-            filing_row = {
-                "filing_id": filing_id,
-                "manager_id": manager_id,
-                "filing_type": form_type,
-                "subject_company": str(parsed.get("subject_company") or ""),
-                "subject_cusip": str(parsed.get("cusip") or "") or None,
-                "ownership_pct": parsed.get("ownership_pct"),
-                "group_members": parsed.get("group_members"),
-                "filed_date": str(filing.get("filed") or ""),
-            }
+        except UserWarning:
+            return []
+
+        inserted: list[dict[str, object]] = []
+        for filing in filings:
+            form_type = str(filing.get("form") or "")
+            if form_type not in ACTIVISM_FORMS:
+                continue
+            raw_text = await edgar.download(filing)
+            raw_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()[:16]
+            accession = str(filing.get("accession") or raw_hash)
+            raw_key = f"raw/activism/{raw_hash}_{accession}.txt"
+            parsed = await edgar.parse(raw_text, form_type=form_type)
+            if not isinstance(parsed, dict):
+                continue
+            if not acquire_manager_ingestion_lock(conn, manager_id):
+                logger.warning(
+                    "Manager deletion started during activism download; stopping ingestion",
+                    extra={"manager_id": manager_id},
+                )
+                break
+            try:
+                S3.put_object(
+                    Bucket=BUCKET,
+                    Key=raw_key,
+                    Body=raw_text,
+                    ServerSideEncryption="AES256",
+                )
+                filing_id, is_new = _store_activism_filing(
+                    conn,
+                    engine,
+                    manager_id=manager_id,
+                    filing=filing,
+                    parsed=parsed,
+                    raw_key=raw_key,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                release_manager_ingestion_lock(conn, manager_id)
+
             if is_new:
-                detected_events = detect_events(conn, filing_row)
-                _persist_new_activism_events_and_pending(conn, engine, detected_events)
                 await _drain_pending_activism_event_alerts(conn, manager_id)
             inserted.append(
                 {**parsed, "filing_type": form_type, "raw_key": raw_key, "filing_id": filing_id}
             )
-            conn.commit()
-        finally:
-            release_manager_ingestion_lock(conn, manager_id)
-
-    conn.close()
-    return inserted
+        return inserted
 
 
 @task

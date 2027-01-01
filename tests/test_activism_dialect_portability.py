@@ -145,6 +145,79 @@ def test_activism_filing_upsert_uses_postgres_placeholders_and_array_members() -
     assert insert_params[6] == ["Fund A", "Fund B"]
 
 
+@pytest.mark.asyncio
+async def test_postgres_retry_stages_events_if_first_attempt_failed(monkeypatch):
+    class AutocommitConnection(_StrictPostgresConn):
+        filing_id: int | None = None
+
+        @contextmanager
+        def transaction(self):
+            before = self.filing_id
+            try:
+                yield
+            except BaseException:
+                self.filing_id = before
+                raise
+
+        def execute(self, sql, params=None):
+            cursor = super().execute(sql, params)
+            if sql.startswith("SELECT filing_id FROM activism_filings"):
+                return _Cursor((self.filing_id,)) if self.filing_id is not None else _Cursor()
+            if sql.startswith("INSERT INTO activism_filings"):
+                self.filing_id = cursor.fetchone()[0]
+            return cursor
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass  # An autocommitted statement cannot be rolled back.
+
+        def close(self):
+            pass
+
+    conn = AutocommitConnection()
+    filing = {"form": "SC 13D", "filed": "2026-05-09", "accession": "retry"}
+    parsed = {"subject_company": "Example Co", "cusip": "123456789", "ownership_pct": 6.2}
+    staged: list[int | None] = []
+
+    async def list_filings(*args, **kwargs):
+        return [filing]
+
+    async def download(_):
+        return "example filing"
+
+    async def parse(*args, **kwargs):
+        return parsed
+
+    async def drain(*args):
+        return 0, 0
+
+    def stage(conn, engine, events):
+        if not staged:
+            staged.append(None)
+            raise RuntimeError("pending stage failed")
+        staged.extend(event.filing_id for event in events)
+
+    monkeypatch.setattr(activism_flow, "connect_db", lambda _: conn)
+    monkeypatch.setattr(activism_flow, "_load_manager_row", lambda *_: ("Manager", "123"))
+    monkeypatch.setattr(activism_flow, "acquire_manager_ingestion_lock", lambda *_: True)
+    monkeypatch.setattr(activism_flow, "release_manager_ingestion_lock", lambda *_: None)
+    monkeypatch.setattr(activism_flow, "_drain_pending_activism_event_alerts", drain)
+    monkeypatch.setattr(activism_flow, "_stage_activism_event_alert_pending", stage)
+    monkeypatch.setattr(activism_flow.S3, "put_object", lambda **_: None)
+    monkeypatch.setattr(activism_flow.edgar, "list_new_filings", list_filings)
+    monkeypatch.setattr(activism_flow.edgar, "download", download)
+    monkeypatch.setattr(activism_flow.edgar, "parse", parse)
+
+    with pytest.raises(RuntimeError, match="pending stage failed"):
+        await activism_flow.fetch_activism_filings.fn(7, "2026-05-01")
+
+    await activism_flow.fetch_activism_filings.fn(7, "2026-05-01")
+
+    assert staged[1:] and set(staged[1:]) == {conn.filing_id}
+
+
 @pytest.fixture(params=["id", "manager_id"])
 def activism_sqlite(request: pytest.FixtureRequest) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(":memory:")

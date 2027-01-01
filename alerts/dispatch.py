@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from alerts.channels import DeliveryResult, NotificationChannel
@@ -19,9 +20,16 @@ logger = logging.getLogger(__name__)
 
 
 class AlertDispatcher:
-    def __init__(self, db_conn: Any, channels: dict[str, NotificationChannel]):
+    def __init__(
+        self,
+        db_conn: Any,
+        channels: dict[str, NotificationChannel],
+        *,
+        refresh_fence: Callable[[], None] | None = None,
+    ):
         self.db = db_conn
         self.channels = channels
+        self.refresh_fence = refresh_fence
 
     async def dispatch(self, fired_alerts: list[FiredAlert]) -> list[int]:
         """Dispatch a batch of fired alerts and return alert_history ids."""
@@ -37,7 +45,9 @@ class AlertDispatcher:
         writes first. A claim without a recorded outcome means delivery is
         unknown and requires reconciliation, never an automatic resend.
         """
-        alert_id = insert_pending_alert(self.db, alert)
+        if self.refresh_fence is not None:
+            self.refresh_fence()
+        alert_id = insert_pending_alert(self.db, alert, commit_schema=self.refresh_fence is None)
 
         # The streamlit channel uses the persisted alert row as the in-app inbox record.
         for channel_name in alert.channels:
@@ -49,8 +59,13 @@ class AlertDispatcher:
                 )
                 continue
 
+            # SQLite's write fence ends at each commit, including the durable claim.
+            if self.refresh_fence is not None:
+                self.refresh_fence()
             if not claim_delivery(self.db, alert_id, channel_name):
                 continue
+            if self.refresh_fence is not None:
+                self.refresh_fence()
             result = await channel.deliver(alert)
             self._record_result(alert_id, result)
             self.db.commit()
