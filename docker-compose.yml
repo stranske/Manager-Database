@@ -36,13 +36,19 @@ services:
     build:
       context: .
       dockerfile: etl/Dockerfile
-    command: ["prefect", "server", "start", "--host", "0.0.0.0", "--port", "4200"]
+    command:
+      [
+        "python",
+        "-c",
+        "import os, sys; auth = os.environ.get('PREFECT_SERVER_API_AUTH_STRING', ''); user, sep, pw = auth.partition(':'); (sep and user.strip() and pw.strip()) or sys.exit('PREFECT_SERVER_API_AUTH_STRING (or PREFECT_API_AUTH_STRING) must be set to user:password'); os.execvp('prefect', ['prefect', 'server', 'start', '--host', '0.0.0.0', '--port', '4200'])",
+      ]
     environment:
       PREFECT_HOME: /prefect
+      PREFECT_SERVER_API_AUTH_STRING: ${PREFECT_SERVER_API_AUTH_STRING:-${PREFECT_API_AUTH_STRING:-}}
     volumes:
       - prefectdata:/prefect
     ports:
-      - "4200:4200"
+      - "127.0.0.1:4200:4200"
     healthcheck:
       test:
         [
@@ -66,6 +72,7 @@ services:
     environment:
       <<: [*shared-db-env, *shared-minio-env]
       PREFECT_API_URL: http://prefect:4200/api
+      PREFECT_API_AUTH_STRING: ${PREFECT_SERVER_API_AUTH_STRING:-${PREFECT_API_AUTH_STRING:-}}
       UK_COMPANY_NUMBERS: ${UK_COMPANY_NUMBERS:-}
       COMPANIES_HOUSE_API_KEY: ${COMPANIES_HOUSE_API_KEY:-}
       ETL_OPT_IN_DEPLOYMENTS: ${ETL_OPT_IN_DEPLOYMENTS:-}

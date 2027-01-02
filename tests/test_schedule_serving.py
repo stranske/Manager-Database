@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import os
@@ -25,7 +26,12 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+import yaml
+from prefect.server.api.server import create_api_app
+from prefect.settings import PREFECT_SERVER_API_AUTH_STRING, temporary_settings
+from starlette.testclient import TestClient
 
+from adapters import base as adapter_base
 from etl import serve_schedules
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -357,6 +363,9 @@ def _run_serve_schedules_scheduler(
     interval_seconds: int = ACCELERATED_INTERVAL_SECONDS,
 ) -> subprocess.Popen[str]:
     env = os.environ.copy()
+    env.pop("DB_URL", None)
+    env.pop("PREFECT_API_AUTH_STRING", None)
+    env.pop("PREFECT_SERVER_API_AUTH_STRING", None)
     env.update(
         {
             "DB_PATH": str(db_path),
@@ -421,6 +430,9 @@ def _start_prefect_server(prefect_home: Path, prefect_api_url: str) -> subproces
     if prefect_port is None:
         raise AssertionError(f"Could not parse port from Prefect API URL {prefect_api_url!r}")
     base_env = os.environ.copy()
+    base_env.pop("DB_URL", None)
+    base_env.pop("PREFECT_API_AUTH_STRING", None)
+    base_env.pop("PREFECT_SERVER_API_AUTH_STRING", None)
     base_env.update({"PREFECT_HOME": str(prefect_home), "PREFECT_API_URL": prefect_api_url})
     return subprocess.Popen(
         [
@@ -813,3 +825,273 @@ def test_serve_schedules_import_does_not_call_serve(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(prefect, "serve", unexpected_serve)
     importlib.reload(serve_schedules)
     assert called == []
+
+
+def _parse_compose_port_host_ip(port_spec: Any) -> tuple[str | None, str]:
+    if isinstance(port_spec, dict):
+        host_ip = port_spec.get("host_ip")
+        target = str(port_spec.get("target", ""))
+        return (str(host_ip) if host_ip is not None else None), target
+    text = str(port_spec).split("/", 1)[0]
+    if text.startswith("["):
+        host_part, _, rest = text[1:].partition("]:")
+        _, _, target = rest.partition(":")
+        return host_part, target
+    parts = text.split(":")
+    if len(parts) == 3:
+        return parts[0], parts[2]
+    if len(parts) == 2:
+        return None, parts[1]
+    return None, parts[0]
+
+
+def test_compose_prefect_binds_loopback_and_configures_basic_auth(tmp_path: Path) -> None:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    prefect_service = compose["services"]["prefect"]
+    etl_service = compose["services"]["etl"]
+
+    ports = prefect_service.get("ports") or []
+    assert ports, "prefect service should declare an explicit loopback port mapping"
+    parsed_ports = [_parse_compose_port_host_ip(port_spec) for port_spec in ports]
+    port_4200_mappings = [(host_ip, target) for host_ip, target in parsed_ports if target == "4200"]
+    assert port_4200_mappings, "prefect service must publish target port 4200 on loopback"
+    for port_spec, (host_ip, _target) in zip(ports, parsed_ports, strict=True):
+        assert host_ip in {
+            "127.0.0.1",
+            "::1",
+        }, f"Prefect ports must bind to loopback only, got {port_spec!r}"
+
+    prefect_env = prefect_service.get("environment") or {}
+    etl_env = etl_service.get("environment") or {}
+    assert "PREFECT_SERVER_API_AUTH_STRING" in prefect_env
+    assert "PREFECT_API_AUTH_STRING" in etl_env
+    assert (
+        prefect_env["PREFECT_SERVER_API_AUTH_STRING"] == etl_env["PREFECT_API_AUTH_STRING"]
+    ), "prefect and etl services must resolve Prefect Basic Auth with identical precedence"
+
+    docker_bin = shutil.which("docker")
+    if docker_bin is not None:
+        empty_env_file = tmp_path / "empty.env"
+        empty_env_file.write_text("", encoding="utf-8")
+
+        def _render_compose_config(
+            *,
+            server_auth: str | None,
+            client_auth: str | None,
+        ) -> dict[str, Any]:
+            env = os.environ.copy()
+            env.pop("PREFECT_SERVER_API_AUTH_STRING", None)
+            env.pop("PREFECT_API_AUTH_STRING", None)
+            if server_auth is not None:
+                env["PREFECT_SERVER_API_AUTH_STRING"] = server_auth
+            if client_auth is not None:
+                env["PREFECT_API_AUTH_STRING"] = client_auth
+            rendered = subprocess.run(
+                [
+                    docker_bin,
+                    "compose",
+                    "--env-file",
+                    str(empty_env_file),
+                    "-f",
+                    "docker-compose.yml",
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                cwd=ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return json.loads(rendered.stdout)
+
+        auth_cases = [
+            (None, "prefect:client-only-secret", "prefect:client-only-secret"),
+            ("prefect:server-only-secret", None, "prefect:server-only-secret"),
+            (
+                "prefect:server-preferred-secret",
+                "prefect:client-fallback-secret",
+                "prefect:server-preferred-secret",
+            ),
+        ]
+        for server_auth, client_auth, expected_auth in auth_cases:
+            resolved = _render_compose_config(server_auth=server_auth, client_auth=client_auth)
+            resolved_prefect = resolved["services"]["prefect"]
+            resolved_etl = resolved["services"]["etl"]
+            assert (
+                resolved_prefect["environment"]["PREFECT_SERVER_API_AUTH_STRING"] == expected_auth
+            )
+            assert resolved_etl["environment"]["PREFECT_API_AUTH_STRING"] == expected_auth
+            resolved_ports = resolved_prefect.get("ports") or []
+            resolved_port_4200 = [
+                entry for entry in resolved_ports if str(entry.get("target")) == "4200"
+            ]
+            assert (
+                resolved_port_4200
+            ), "resolved prefect service must publish target port 4200 on loopback"
+            for port_entry in resolved_ports:
+                assert port_entry.get("host_ip") in {"127.0.0.1", "::1"}
+
+
+def test_compose_prefect_command_fails_closed_without_auth_string(tmp_path: Path) -> None:
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    raw_command = compose["services"]["prefect"]["command"]
+    assert isinstance(raw_command, list) and raw_command
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_prefect = fake_bin / "prefect"
+    fake_prefect.write_text(
+        f"#!{sys.executable}\nimport sys\nprint('LAUNCHED:' + ' '.join(sys.argv[1:]))\n",
+        encoding="utf-8",
+    )
+    fake_prefect.chmod(0o755)
+
+    argv = [sys.executable, *raw_command[1:]] if raw_command[0] == "python" else list(raw_command)
+    base_env = os.environ.copy()
+    base_env["PATH"] = f"{fake_bin}{os.pathsep}{base_env.get('PATH', '')}"
+
+    for invalid_auth in (None, "", "no-colon", ":secret", "user:", " : "):
+        env = dict(base_env)
+        if invalid_auth is None:
+            env.pop("PREFECT_SERVER_API_AUTH_STRING", None)
+        else:
+            env["PREFECT_SERVER_API_AUTH_STRING"] = invalid_auth
+        proc = subprocess.run(
+            argv,
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode != 0, (
+            f"prefect command must fail closed for auth={invalid_auth!r}, "
+            f"stdout={proc.stdout!r}, stderr={proc.stderr!r}"
+        )
+        assert "LAUNCHED:" not in proc.stdout
+
+    valid_env = dict(base_env)
+    valid_env["PREFECT_SERVER_API_AUTH_STRING"] = "prefect:test-secret"
+    proc = subprocess.run(
+        argv,
+        cwd=ROOT,
+        env=valid_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "LAUNCHED:server start --host 0.0.0.0 --port 4200"
+
+
+def test_prefect_api_app_enforces_basic_auth_and_keeps_healthcheck_open() -> None:
+    auth_string = "prefect:test-secret"
+    with temporary_settings({PREFECT_SERVER_API_AUTH_STRING: auth_string}):
+        app = create_api_app(ignore_cache=True)
+        client = TestClient(app)
+
+        assert client.get("/health").status_code == 200
+        assert client.get("/version").status_code == 401
+        assert client.post("/deployments/filter", json={"limit": 1}).status_code == 401
+
+        bad_token = base64.b64encode(b"prefect:wrong-secret").decode("utf-8")
+        assert (
+            client.get("/version", headers={"Authorization": f"Basic {bad_token}"}).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/deployments/filter",
+                json={"limit": 1},
+                headers={"Authorization": f"Basic {bad_token}"},
+            ).status_code
+            == 401
+        )
+
+        good_token = base64.b64encode(auth_string.encode("utf-8")).decode("utf-8")
+        assert (
+            client.get("/version", headers={"Authorization": f"Basic {good_token}"}).status_code
+            == 200
+        )
+
+
+def test_scheduler_smoke_strips_caller_db_url_and_connects_to_disposable_sqlite(
+    monkeypatch: pytest.MonkeyPatch,
+    disposable_sqlite_db: Path,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DB_URL", "postgresql://postgres:secret@127.0.0.1:5432/prod_db")
+    monkeypatch.setenv("PREFECT_API_AUTH_STRING", "prefect:caller-secret")
+    monkeypatch.setenv("PREFECT_SERVER_API_AUTH_STRING", "prefect:caller-secret")
+
+    captured_env: dict[str, str] = {}
+
+    def fake_popen(_cmd: Any, *, env: dict[str, str], **_kwargs: Any) -> Mock:
+        captured_env.update(env)
+        return Mock(spec=subprocess.Popen)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    _run_serve_schedules_scheduler(
+        db_path=disposable_sqlite_db,
+        prefect_home=tmp_path / "prefect_home",
+        prefect_api_url="http://127.0.0.1:4200/api",
+        rss_port=12345,
+        scheduler_log=tmp_path / "scheduler.log",
+    )
+
+    class _ForbidPostgres:
+        class Error(Exception):
+            pass
+
+        @staticmethod
+        def connect(url: str, **_kwargs: Any) -> Any:
+            raise AssertionError(f"Smoke scheduler must not connect to Postgres DB_URL={url!r}")
+
+    monkeypatch.setattr(adapter_base, "psycopg", _ForbidPostgres)
+    if "DB_URL" in captured_env:
+        monkeypatch.setenv("DB_URL", captured_env["DB_URL"])
+    else:
+        monkeypatch.delenv("DB_URL", raising=False)
+    monkeypatch.setenv("DB_PATH", captured_env["DB_PATH"])
+
+    conn = adapter_base.connect_db()
+    try:
+        assert isinstance(conn, sqlite3.Connection)
+        db_files = [
+            Path(row[2]).resolve() for row in conn.execute("PRAGMA database_list") if row[2]
+        ]
+        assert disposable_sqlite_db.resolve() in db_files
+    finally:
+        conn.close()
+
+    assert "DB_URL" not in captured_env
+    assert "PREFECT_API_AUTH_STRING" not in captured_env
+    assert "PREFECT_SERVER_API_AUTH_STRING" not in captured_env
+
+
+def test_start_prefect_server_strips_caller_db_url_and_auth_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("DB_URL", "postgresql://postgres:secret@127.0.0.1:5432/prod_db")
+    monkeypatch.setenv("PREFECT_API_AUTH_STRING", "prefect:caller-secret")
+    monkeypatch.setenv("PREFECT_SERVER_API_AUTH_STRING", "prefect:caller-secret")
+
+    captured_env: dict[str, str] = {}
+
+    def fake_popen(_cmd: Any, *, env: dict[str, str], **_kwargs: Any) -> Mock:
+        captured_env.update(env)
+        return Mock(spec=subprocess.Popen)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    _start_prefect_server(tmp_path / "prefect_home", "http://127.0.0.1:4201/api")
+
+    assert "DB_URL" not in captured_env
+    assert "PREFECT_API_AUTH_STRING" not in captured_env
+    assert "PREFECT_SERVER_API_AUTH_STRING" not in captured_env

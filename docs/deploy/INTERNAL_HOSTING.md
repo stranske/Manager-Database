@@ -17,7 +17,7 @@ The compose stack (`docker-compose.yml`) already defines every service needed:
 | ------- | --------------- | ---- | ---- |
 | `db`    | `pgvector/pgvector:pg16` | 5432 | Postgres data plane (stays internal) |
 | `minio` | object store | 9000 | Document/object storage (stays internal) |
-| `prefect` | `prefect server start` | 4200 | Local Prefect API/scheduler (`PREFECT_API_URL` for workers) |
+| `prefect` | `prefect server start` | 127.0.0.1:4200 | Local Prefect API/scheduler (`PREFECT_API_URL` for workers, loopback-only + Basic Auth via `PREFECT_API_AUTH_STRING`) |
 | `etl`   | `python -m etl.serve_schedules` | — | Default EDGAR/news Prefect schedules (`ETL_OPT_IN_DEPLOYMENTS` for opt-ins) |
 | `api`   | `uvicorn api.chat:app` | 8000 | Deterministic + chat API |
 | `ui`    | Streamlit | 8501 | Analyst browser UI |
@@ -53,6 +53,7 @@ On a **fresh** Postgres `pgdata` volume, `db` automatically applies `schema.sql`
 
 ```bash
 # Fresh volume on the internal host, from the repo root:
+export PREFECT_API_AUTH_STRING="prefect:<strong-password>"
 docker compose up -d db minio prefect etl api ui
 
 # Confirm the API is healthy before exposing the UI URL:
