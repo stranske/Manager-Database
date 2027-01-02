@@ -150,10 +150,13 @@ Feel free to open issues or pull requests as you iterate.
 3. Serve the default Prefect schedules (`edgar-nightly` at `0 4 * * *` and `news-hourly` at
    `0 * * * *`) through the Compose stack:
    ```bash
+   export PREFECT_API_AUTH_STRING="prefect:<strong-password>"
    docker compose up -d db minio prefect etl
    ```
-   The `etl` service runs `python -m etl.serve_schedules` with `PREFECT_API_URL` pointed at
-   the local `prefect` server. Opt in to additional deployments with
+   The `prefect` service publishes port `4200` on loopback only (`127.0.0.1:4200`) and fails
+   closed unless `PREFECT_API_AUTH_STRING` (or `PREFECT_SERVER_API_AUTH_STRING`) is set to
+   `user:password`. The `etl` service runs `python -m etl.serve_schedules` with `PREFECT_API_URL`
+   pointed at the local `prefect` server and authenticates using the same `PREFECT_API_AUTH_STRING`. Opt in to additional deployments with
    `ETL_OPT_IN_DEPLOYMENTS` (comma-separated Prefect deployment names). Each opt-in name and
    its prerequisites are documented in `etl/serve_schedules.py`. Compose reads settings from the
    host environment or a project `.env` file and forwards the interpolated values to `etl`.
