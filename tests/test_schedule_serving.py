@@ -845,48 +845,92 @@ def _parse_compose_port_host_ip(port_spec: Any) -> tuple[str | None, str]:
     return None, parts[0]
 
 
-def test_compose_prefect_binds_loopback_and_configures_basic_auth() -> None:
+def test_compose_prefect_binds_loopback_and_configures_basic_auth(tmp_path: Path) -> None:
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     prefect_service = compose["services"]["prefect"]
     etl_service = compose["services"]["etl"]
 
     ports = prefect_service.get("ports") or []
     assert ports, "prefect service should declare an explicit loopback port mapping"
-    for port_spec in ports:
-        host_ip, target = _parse_compose_port_host_ip(port_spec)
-        if target == "4200":
-            assert host_ip in {
-                "127.0.0.1",
-                "::1",
-            }, f"Prefect port 4200 must bind to loopback only, got {port_spec!r}"
+    parsed_ports = [_parse_compose_port_host_ip(port_spec) for port_spec in ports]
+    port_4200_mappings = [(host_ip, target) for host_ip, target in parsed_ports if target == "4200"]
+    assert port_4200_mappings, "prefect service must publish target port 4200 on loopback"
+    for port_spec, (host_ip, _target) in zip(ports, parsed_ports, strict=True):
+        assert host_ip in {
+            "127.0.0.1",
+            "::1",
+        }, f"Prefect ports must bind to loopback only, got {port_spec!r}"
 
     prefect_env = prefect_service.get("environment") or {}
     etl_env = etl_service.get("environment") or {}
     assert "PREFECT_SERVER_API_AUTH_STRING" in prefect_env
     assert "PREFECT_API_AUTH_STRING" in etl_env
+    assert (
+        prefect_env["PREFECT_SERVER_API_AUTH_STRING"] == etl_env["PREFECT_API_AUTH_STRING"]
+    ), "prefect and etl services must resolve Prefect Basic Auth with identical precedence"
 
     docker_bin = shutil.which("docker")
     if docker_bin is not None:
-        env = os.environ.copy()
-        env.pop("PREFECT_SERVER_API_AUTH_STRING", None)
-        env["PREFECT_API_AUTH_STRING"] = "prefect:test-secret"
-        rendered = subprocess.run(
-            [docker_bin, "compose", "-f", "docker-compose.yml", "config", "--format", "json"],
-            cwd=ROOT,
-            env=env,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        resolved = json.loads(rendered.stdout)
-        resolved_prefect = resolved["services"]["prefect"]
-        resolved_etl = resolved["services"]["etl"]
-        assert resolved_prefect["environment"]["PREFECT_SERVER_API_AUTH_STRING"] == (
-            "prefect:test-secret"
-        )
-        assert resolved_etl["environment"]["PREFECT_API_AUTH_STRING"] == "prefect:test-secret"
-        for port_entry in resolved_prefect.get("ports") or []:
-            if str(port_entry.get("target")) == "4200":
+        empty_env_file = tmp_path / "empty.env"
+        empty_env_file.write_text("", encoding="utf-8")
+
+        def _render_compose_config(
+            *,
+            server_auth: str | None,
+            client_auth: str | None,
+        ) -> dict[str, Any]:
+            env = os.environ.copy()
+            env.pop("PREFECT_SERVER_API_AUTH_STRING", None)
+            env.pop("PREFECT_API_AUTH_STRING", None)
+            if server_auth is not None:
+                env["PREFECT_SERVER_API_AUTH_STRING"] = server_auth
+            if client_auth is not None:
+                env["PREFECT_API_AUTH_STRING"] = client_auth
+            rendered = subprocess.run(
+                [
+                    docker_bin,
+                    "compose",
+                    "--env-file",
+                    str(empty_env_file),
+                    "-f",
+                    "docker-compose.yml",
+                    "config",
+                    "--format",
+                    "json",
+                ],
+                cwd=ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return json.loads(rendered.stdout)
+
+        auth_cases = [
+            (None, "prefect:client-only-secret", "prefect:client-only-secret"),
+            ("prefect:server-only-secret", None, "prefect:server-only-secret"),
+            (
+                "prefect:server-preferred-secret",
+                "prefect:client-fallback-secret",
+                "prefect:server-preferred-secret",
+            ),
+        ]
+        for server_auth, client_auth, expected_auth in auth_cases:
+            resolved = _render_compose_config(server_auth=server_auth, client_auth=client_auth)
+            resolved_prefect = resolved["services"]["prefect"]
+            resolved_etl = resolved["services"]["etl"]
+            assert (
+                resolved_prefect["environment"]["PREFECT_SERVER_API_AUTH_STRING"] == expected_auth
+            )
+            assert resolved_etl["environment"]["PREFECT_API_AUTH_STRING"] == expected_auth
+            resolved_ports = resolved_prefect.get("ports") or []
+            resolved_port_4200 = [
+                entry for entry in resolved_ports if str(entry.get("target")) == "4200"
+            ]
+            assert (
+                resolved_port_4200
+            ), "resolved prefect service must publish target port 4200 on loopback"
+            for port_entry in resolved_ports:
                 assert port_entry.get("host_ip") in {"127.0.0.1", "::1"}
 
 
@@ -952,10 +996,19 @@ def test_prefect_api_app_enforces_basic_auth_and_keeps_healthcheck_open() -> Non
 
         assert client.get("/health").status_code == 200
         assert client.get("/version").status_code == 401
+        assert client.post("/deployments/filter", json={"limit": 1}).status_code == 401
 
         bad_token = base64.b64encode(b"prefect:wrong-secret").decode("utf-8")
         assert (
             client.get("/version", headers={"Authorization": f"Basic {bad_token}"}).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/deployments/filter",
+                json={"limit": 1},
+                headers={"Authorization": f"Basic {bad_token}"},
+            ).status_code
             == 401
         )
 
