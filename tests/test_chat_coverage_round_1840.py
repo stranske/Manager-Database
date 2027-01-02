@@ -12,13 +12,59 @@ from fastapi import HTTPException
 from api import chat
 
 
-def test_resolve_chain_name_auto_filing_requires_context_filing_id():
+def test_resolve_chain_name_auto_filing_allows_latest_without_context_filing_id():
     assert chat._resolve_chain_name("auto", "summarize the 13F filing", {}) == "rag_search"
+    assert chat._resolve_chain_name("auto", "summarize the latest 13D filing", {}) == "rag_search"
+    assert (
+        chat._resolve_chain_name("auto", "Summarize the most recent 13F filing", {})
+        == "filing_summary"
+    )
     assert (
         chat._resolve_chain_name("auto", "summarize the 13F filing", {"filing_id": 9})
         == "filing_summary"
     )
     assert chat._resolve_chain_name("nl_query", "anything", None) == "nl_query"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Summarize latest filing",
+        "Summarize the most recent 13F filing",
+        "Summarize the last 13F filing",
+        "Summarize the newest 13F",
+        "Summarize the most recently filed 13F",
+        "Summarize the latest Form 13F-HR",
+        "Summarize the latest quarterly 13F filing",
+        "Summarize the latest Elliott Management 13F filing",
+        "Summarize Elliott's latest filing",
+        "Summarize the latest filing, including positions over $10K",
+    ],
+)
+def test_resolve_chain_name_routes_latest_13f_requests_to_filing_summary(question):
+    assert chat._resolve_chain_name("auto", question, {}) == "filing_summary"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Summarize the latest 8-K filing",
+        "Summarize the latest 10-K filing",
+        "Summarize the latest filing on Form 8-K",
+        "Summarize the latest Form 4 filing",
+        "Summarize the latest 13D filing",
+        "Summarize the latest 13G filing",
+        "Summarize the latest SC 13D/A filing",
+        "Summarize our latest memo about the 13F filing",
+        "Summarize the memo about the latest 13F filing",
+        "Summarize the latest 13F filing memo",
+        "Summarize the latest changes in the 13F filing",
+        "Summarize last quarter's 13F filing",
+        "Summarize the last two 13F filings",
+    ],
+)
+def test_resolve_chain_name_keeps_other_forms_and_documents_on_rag_search(question):
+    assert chat._resolve_chain_name("auto", question, {}) == "rag_search"
 
 
 def test_context_filter_requested_detects_empty_and_non_empty_values():
@@ -355,7 +401,14 @@ async def test_run_chain_filing_summary_formats_structured_payload(monkeypatch):
     )
     assert "Northstar" in answer
     assert "Added Alpha" in answer
-    assert sources == []
+    assert sources == [
+        {
+            "type": "filing",
+            "filing_id": 77,
+            "filed_date": "2024-03-31",
+            "description": "Filed 2024-03-31",
+        }
+    ]
     assert sql is None
     assert trace is None
 

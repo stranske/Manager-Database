@@ -9,6 +9,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -45,6 +46,10 @@ from api.memory_profiler import start_memory_profiler, stop_memory_profiler
 from api.search import SearchEntityType, SearchResult, universal_search
 from api.signals import router as signals_router
 from config import load_runtime_config
+from etl.point_in_time import (
+    is_new_holdings_amendment,
+    resolve_period_contributing_filings,
+)
 from llm.cost_tracking import UsageCapture, capture_provider_usage
 from llm.langsmith_fleet import (
     ChatFleetContext,
@@ -533,6 +538,10 @@ def _build_chat_client_info():
     return None
 
 
+MANAGER_SELECTION_UNRESOLVED_MESSAGE = (
+    "Manager selection is unavailable: the selected manager name is unresolved or ambiguous."
+)
+
 # Closed-zone notice surfaced when the LLM boundary is disabled for this deployment.
 LLM_ZONE_DISABLED_MESSAGE = (
     "Research chat is disabled in this internal data zone. "
@@ -595,6 +604,57 @@ def _parse_date_range(value: Any) -> tuple[date, date] | None:
         return (date.fromisoformat(str(start_raw)), date.fromisoformat(str(end_raw)))
     except ValueError:
         return None
+
+
+def _validated_date_range(value: Any) -> tuple[date, date] | None:
+    date_range = _parse_date_range(value)
+    if value is not None and (date_range is None or date_range[0] > date_range[1]):
+        raise HTTPException(
+            status_code=400,
+            detail="Date range must contain valid ISO dates with start on or before end",
+        )
+    return date_range
+
+
+def _lookup_latest_13f(
+    conn: Any, manager_id: int, date_range: tuple[date, date] | None
+) -> tuple[int, str | None, bool] | None:
+    """Return the latest in-scope 13F's ID, filed date, and partial-amendment flag."""
+    columns = get_table_columns(conn, "filings")
+    if not columns:
+        return None
+
+    period = "COALESCE(period_end, filed_date)" if "period_end" in columns else "filed_date"
+    amendment_type = "amendment_type" if "amendment_type" in columns else "NULL"
+    parsed_payload = "parsed_payload" if "parsed_payload" in columns else "NULL"
+    ph = get_placeholder(conn)
+    rows = conn.execute(
+        f"SELECT {period}, filing_id, filed_date, type, {amendment_type}, {parsed_payload} "
+        f"FROM filings WHERE manager_id = {ph} "
+        "AND UPPER(TRIM(type)) IN ('13F', '13F/A', '13F-HR', '13F-HR/A', '13-F')",
+        (manager_id,),
+    ).fetchall()
+    filings = {int(row[1]): row for row in rows}
+    contributing: dict[Any, tuple[int, ...]] = resolve_period_contributing_filings(
+        tuple(row) for row in rows
+    )
+    for period_key in sorted(contributing, key=lambda value: str(value or ""), reverse=True):
+        # Each chain stops at the period's baseline or latest restatement, so a
+        # filtered-out replacement cannot make a superseded filing eligible again.
+        # A NEW HOLDINGS addition supersedes nothing, so the filing beneath it stays eligible.
+        for filing_id in reversed(contributing[period_key]):
+            _, _, filed_date, filing_type, declared_type, payload = filings[filing_id]
+            if date_range is not None and (
+                filed_date is None
+                or not date_range[0] <= date.fromisoformat(str(filed_date)) <= date_range[1]
+            ):
+                continue
+            return (
+                filing_id,
+                str(filed_date) if filed_date is not None else None,
+                is_new_holdings_amendment(filing_type, declared_type, payload),
+            )
+    return None
 
 
 def _manager_ids_for_name(conn: Any, manager_name: str) -> list[int]:
@@ -697,16 +757,7 @@ def _validated_holdings_filters(
             detail="CUSIP filter must contain at least one non-empty value",
         )
 
-    date_range = _parse_date_range(context.get("date_range"))
-    if context.get("date_range") is not None and (
-        date_range is None or date_range[0] > date_range[1]
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Date range must contain valid ISO dates with start on or before end",
-        )
-
-    return manager_ids or None, cusips or None, date_range
+    return manager_ids or None, cusips or None, _validated_date_range(context.get("date_range"))
 
 
 def _classify_intent(question: str) -> str:
@@ -848,17 +899,34 @@ def _extract_chain_payload(result: Any) -> tuple[str, list[dict[str, Any]], str 
     return answer, sources, sql, trace_url
 
 
-def _format_filing_summary_payload(result: Any) -> dict[str, Any]:
+def _format_filing_summary_payload(
+    result: Any,
+    *,
+    filing_id: int | None = None,
+    resolved_filing: tuple[int, str | None, bool] | None = None,
+) -> dict[str, Any]:
     payload = result.model_dump() if hasattr(result, "model_dump") else dict(result)
     manager_name = str(payload.get("manager_name") or "Unknown manager")
-    filing_date = str(payload.get("filing_date") or "n/a")
+    raw_filing_date = (
+        resolved_filing[1] if resolved_filing is not None else payload.get("filing_date")
+    )
+    filing_date = str(raw_filing_date) if raw_filing_date else None
     total_positions = payload.get("total_positions")
     total_aum_estimate = payload.get("total_aum_estimate") or "n/a"
-    lines = [
-        f"{manager_name} filing summary ({filing_date})",
-        f"Total positions: {total_positions}",
-        f"Estimated AUM: {total_aum_estimate}",
-    ]
+    if resolved_filing is not None and resolved_filing[2]:
+        lines = [
+            "PARTIAL AMENDMENT (NEW HOLDINGS): this filing adds to the period's earlier 13F. "
+            "Everything below covers only the added holdings, not the complete portfolio.",
+            f"{manager_name} filing summary ({filing_date or 'n/a'})",
+            f"Amendment-only positions: {total_positions}",
+            f"Amendment-only estimated AUM: {total_aum_estimate}",
+        ]
+    else:
+        lines = [
+            f"{manager_name} filing summary ({filing_date or 'n/a'})",
+            f"Total positions: {total_positions}",
+            f"Estimated AUM: {total_aum_estimate}",
+        ]
     key_positions = payload.get("key_positions") or []
     if isinstance(key_positions, list) and key_positions:
         top_names = [
@@ -880,7 +948,19 @@ def _format_filing_summary_payload(result: Any) -> dict[str, Any]:
     risk_flags = payload.get("risk_flags") or []
     if isinstance(risk_flags, list) and risk_flags:
         lines.append("Risk flags: " + "; ".join(str(flag) for flag in risk_flags[:3]))
-    return {"answer": "\n".join(lines), "sources": [], "sql": None, "trace_url": None}
+    sources = []
+    if filing_id is not None:
+        sources.append(
+            {
+                "type": "filing",
+                "filing_id": filing_id,
+                "filed_date": filing_date,
+                "description": (
+                    f"Filed {filing_date}" if filing_date else "Filing date unavailable"
+                ),
+            }
+        )
+    return {"answer": "\n".join(lines), "sources": sources, "sql": None, "trace_url": None}
 
 
 def _format_holdings_analysis_payload(result: Any) -> dict[str, Any]:
@@ -1009,21 +1089,35 @@ async def _run_chain(
     chain_name: str, question: str, context: dict[str, Any] | None, client_info: Any
 ):
     """Execute a chain and return normalized payload."""
+    resolved_filing = None
     conn = connect_db()
     try:
         normalized_context = _normalize_chain_context(context, conn)
+        if chain_name == "filing_summary" and _requests_latest_filing(question, normalized_context):
+            manager_ids = _normalize_manager_ids(normalized_context.get("manager_ids"))
+            if not manager_ids and str(normalized_context.get("manager_name") or "").strip():
+                return (MANAGER_SELECTION_UNRESOLVED_MESSAGE, [], None, None)
+            if _context_filter_requested(normalized_context, "manager_ids", "manager_id"):
+                _reject_unresolved_manager_filter(normalized_context)
+            if len(manager_ids) != 1:
+                return ("Select one manager to summarize its latest 13F filing.", [], None, None)
+            date_range = _validated_date_range(normalized_context.get("date_range"))
+            resolved_filing = _lookup_latest_13f(conn, manager_ids[0], date_range)
+            if resolved_filing is None:
+                return (
+                    "No 13F filing found for the selected manager and date range.",
+                    [],
+                    None,
+                    None,
+                )
+            normalized_context["filing_id"] = resolved_filing[0]
     finally:
         conn.close()
 
     if chain_name in ("rag_search", "nl_query") and normalized_context.get(
         "manager_selection_unresolved"
     ):
-        return (
-            "Manager selection is unavailable: the selected manager name is unresolved or ambiguous.",
-            [],
-            None,
-            None,
-        )
+        return (MANAGER_SELECTION_UNRESOLVED_MESSAGE, [], None, None)
 
     if chain_name in ("rag_search", "nl_query"):
         _reject_unresolved_manager_filter(normalized_context)
@@ -1056,13 +1150,16 @@ async def _run_chain(
             try:
                 if filing_id is None:
                     raise TypeError("missing filing_id")
-                result = chain.run(int(cast(Any, filing_id)))
+                filing_id = int(cast(Any, filing_id))
+                result = chain.run(filing_id)
             except (TypeError, ValueError) as exc:
                 raise HTTPException(
                     status_code=400,
                     detail="filing_summary requires context.filing_id",
                 ) from exc
-            result = _format_filing_summary_payload(result)
+            result = _format_filing_summary_payload(
+                result, filing_id=filing_id, resolved_filing=resolved_filing
+            )
         elif chain_name == "holdings_analysis":
             result = chain.run(
                 question,
@@ -1121,6 +1218,38 @@ async def _run_chain(
     return _extract_chain_payload(result)
 
 
+_DOCUMENT_WORDS = (
+    r"(?:memos?|memorand(?:um|a)|notes?|news|articles?|commentary|emails?|letters?|documents?)"
+)
+_OTHER_FORM_PATTERN = re.compile(
+    r"(?<![\w$.,-])(?:8[-\s]?K|10[-\s]?[KQ]|6-?K|20-?F|13[-\s]?[DGH]|S-\d|DEF\s*14A"
+    r"|N-?PORT|N-?PX|ADV|proxy|forms?\s+(?!13)\d+)(?:/A)?\b",
+    re.IGNORECASE,
+)
+# The recency word must describe the filing itself. Words between the two may name a
+# manager ("latest Elliott 13F"), but not another document, a count, or a new clause.
+_LATEST_FILING_PATTERN = re.compile(
+    r"\b(?:latest|newest|last(?!\s+(?:week|month|quarter|year)\b)"
+    r"|most[-\s]+recent(?:ly[-\s]+filed)?)\s+"
+    r"(?:(?:(?:available|quarterly|SEC)\s+)*filings?"
+    rf"|(?:(?!(?:{_DOCUMENT_WORDS}|about|on|of|for|from|in|to|with|and|or|the|an?|that|which"
+    r"|two|three|four|five|six|few|several)\b)[a-z&][\w.&'\u2019-]*\s+){0,3}?13-?F)\b"
+    rf"(?!(?:\s+filings?)?\s+{_DOCUMENT_WORDS}\b)",
+    re.IGNORECASE,
+)
+
+
+def _requests_latest_filing(question: str, context: dict[str, Any] | None) -> bool:
+    """Return whether the question asks for a manager's latest 13F (or unnamed) filing."""
+    if (context or {}).get("filing_id") or _OTHER_FORM_PATTERN.search(question):
+        return False
+    match = _LATEST_FILING_PATTERN.search(question)
+    # "Summarize the memo about the latest 13F" asks for the memo, not the filing.
+    return match is not None and not re.search(
+        rf"\b{_DOCUMENT_WORDS}\b", question[: match.start()], re.IGNORECASE
+    )
+
+
 def _resolve_chain_name(
     requested_chain: str, question: str, context: dict[str, Any] | None = None
 ) -> str:
@@ -1128,7 +1257,11 @@ def _resolve_chain_name(
     if requested_chain != "auto":
         return requested_chain
     classified_chain = _classify_intent(question)
-    if classified_chain == "filing_summary" and not (context or {}).get("filing_id"):
+    if (
+        classified_chain == "filing_summary"
+        and not (context or {}).get("filing_id")
+        and not _requests_latest_filing(question, context)
+    ):
         return "rag_search"
     if classified_chain in DIRECT_CHAIN_PATHS:
         return classified_chain

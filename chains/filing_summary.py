@@ -14,7 +14,7 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, Field, ValidationError
 
-from adapters.base import ensure_api_usage_schema, get_placeholder
+from adapters.base import ensure_api_usage_schema, get_placeholder, manager_id_column
 from chains.utils import (
     extract_json_text,
     format_delta_summary,
@@ -228,8 +228,9 @@ class FilingSummaryChain:
         manager_id = filing.get("manager_id")
         manager_name = "Unknown Manager"
         if manager_id is not None:
-            manager_query = f"SELECT name FROM managers WHERE manager_id = {placeholder}"
             try:
+                id_column = manager_id_column(self.db) or "manager_id"
+                manager_query = f"SELECT name FROM managers WHERE {id_column} = {placeholder}"
                 manager_row = self._execute_fetchone(manager_query, (manager_id,))
                 if manager_row and manager_row.get("name"):
                     manager_name = str(manager_row["name"])
