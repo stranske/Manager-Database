@@ -36,7 +36,7 @@ RUNNER_JS = textwrap.dedent(r"""
     const URL = 'https://github.com/stranske/Manager-Database/actions/runs/7';
     const pr = {
       number: 5, state: 'open', changed_files: 1,
-      head: { sha: SHA, repo: HEAD }, base: { ref: 'main', repo: BASE },
+      head: { sha: SHA, repo: HEAD }, base: { ref: input.base || 'main', repo: BASE },
     };
     const run = {
       id: 7, workflow_id: 9, run_number: 1, run_attempt: 1, name: 'Gate', event: 'pull_request',
@@ -63,7 +63,9 @@ RUNNER_JS = textwrap.dedent(r"""
       actions: {
         getWorkflowRun: async () => ({ data: run }),
         getWorkflow: async () => ({ data: { id: 9, path: '.github/workflows/pr-00-gate.yml' } }),
-        listWorkflowRuns: async () => ({ data: [run] }),
+        listWorkflowRuns: async () => ({
+          data: input.superseded ? [{ ...run, id: 8, run_number: 2 }, run] : [run],
+        }),
         listJobsForWorkflowRunAttempt: async () => ({ data: input.jobs }),
       },
       pulls: {
@@ -72,6 +74,9 @@ RUNNER_JS = textwrap.dedent(r"""
         listFiles: async () => ({ data: [{ filename: 'api/chat.py', status: 'modified' }] }),
       },
     };
+    if (input.writeError) {
+      rest.repos.createCommitStatus = async () => { throw new Error(input.writeError); };
+    }
     const github = { rest, paginate: async (method, params) => (await method(params)).data };
     const core = {
       info() {}, notice() {}, warning() {}, debug() {},
@@ -113,7 +118,7 @@ def _script(path: Path, step_name: str) -> str:
     raise AssertionError(f"{path.name} no longer defines {step_name!r}")
 
 
-def _run(**scenario: Any) -> dict[str, Any]:
+def _execute(**scenario: Any) -> subprocess.CompletedProcess[str]:
     node = shutil.which("node")
     if node is None:  # pragma: no cover - depends on the host
         message = "node is required to execute the github-script steps"
@@ -121,7 +126,7 @@ def _run(**scenario: Any) -> dict[str, Any]:
             pytest.fail(message)
         pytest.skip(message)
     scenario["publisher"] = _script(PUBLISHER, "Publish exact-head Gate status")
-    completed = subprocess.run(
+    return subprocess.run(
         [node, "-e", RUNNER_JS],
         input=json.dumps(scenario),
         cwd=REPO_ROOT,
@@ -137,6 +142,10 @@ def _run(**scenario: Any) -> dict[str, Any]:
         check=False,
         timeout=60,
     )
+
+
+def _run(**scenario: Any) -> dict[str, Any]:
+    completed = _execute(**scenario)
     assert completed.returncode == 0, completed.stderr
     return dict(json.loads(completed.stdout))
 
@@ -187,3 +196,30 @@ def test_a_fork_whose_gate_is_held_gets_a_blocking_status() -> None:
     (status,) = result["after"]
     assert status["context"] == "Gate / gate"
     assert status["state"] in {"pending", "error", "failure"}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        {"base": "feature/parent", "conclusion": "success"},
+        {"base": "feature/parent", "conclusion": "success", "fork": True},
+        {"superseded": True, "conclusion": "cancelled"},
+    ],
+    ids=["stacked", "stacked-fork", "superseded"],
+)
+def test_a_run_the_publisher_does_not_serve_ends_without_a_failure(
+    scenario: dict[str, Any],
+) -> None:
+    conclusion = scenario["conclusion"]
+    jobs = [{"name": "gate-summary", "status": "completed", "conclusion": conclusion}]
+    assert _run(jobs=jobs, **scenario)["after"] == []
+
+
+def test_a_verdict_that_cannot_be_published_still_fails_the_publisher() -> None:
+    completed = _execute(
+        conclusion="success",
+        jobs=[{"name": "gate-summary", "status": "completed", "conclusion": "success"}],
+        writeError="status write refused",
+    )
+    assert completed.returncode != 0
+    assert "status write refused" in completed.stderr

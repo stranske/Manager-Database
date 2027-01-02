@@ -58,4 +58,17 @@ jobs:
         with:
           script: |
             const { publishGateForkStatus } = require('./.github/scripts/gate-fork-status-publication.js');
-            await publishGateForkStatus({ github, context, core });
+            // The publisher throws for these two, but both are expected and need no status from this
+            // run: a base it does not serve, and a run replaced by a newer Gate run on the same head,
+            // whose own completion publishes. Every other error must still fail this workflow.
+            const EXPECTED = [
+              /^PR base is not the trusted default branch$/,
+              /^Gate run \d+ was superseded by \d+$/,
+            ];
+            try {
+              await publishGateForkStatus({ github, context, core });
+            } catch (error) {
+              const reason = String(error?.message || error);
+              if (!EXPECTED.some((pattern) => pattern.test(reason))) throw error;
+              core.notice(`No Gate status to publish from this run: ${reason}.`);
+            }
