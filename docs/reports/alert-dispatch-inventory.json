@@ -331,7 +331,12 @@
         {
           "path": "etl/activism_flow.py",
           "function": "fetch_activism_filings",
-          "calls": "_persist_new_activism_events_and_pending"
+          "calls": "_store_activism_filing"
+        },
+        {
+          "path": "etl/activism_flow.py",
+          "function": "_store_activism_filing",
+          "calls": "_stage_activism_event_alert_pending"
         },
         {
           "path": "etl/activism_flow.py",
@@ -341,16 +346,21 @@
         {
           "path": "etl/activism_flow.py",
           "function": "_drain_pending_activism_event_alerts",
+          "calls": "_dispatch_pending_activism_event_alerts"
+        },
+        {
+          "path": "etl/activism_flow.py",
+          "function": "_dispatch_pending_activism_event_alerts",
           "calls": "_retire_activism_event_alert_pending"
         },
         {
           "path": "etl/activism_flow.py",
-          "function": "_drain_pending_activism_event_alerts",
+          "function": "_dispatch_pending_activism_event_alerts",
           "calls": "_pending_observed_channels"
         },
         {
           "path": "etl/activism_flow.py",
-          "function": "_drain_pending_activism_event_alerts",
+          "function": "_dispatch_pending_activism_event_alerts",
           "calls": "fire_alerts_for_event"
         },
         {

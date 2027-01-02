@@ -36,10 +36,10 @@ def _event_age_hours(event: AlertEvent) -> float:
 class AlertEngine:
     """Load enabled rules from the database and evaluate events against them."""
 
-    def __init__(self, db_conn: Any):
+    def __init__(self, db_conn: Any, *, commit_schema: bool = True):
         self.db = db_conn
         if is_sqlite(self.db):
-            ensure_alert_tables(self.db)
+            ensure_alert_tables(self.db, commit_schema=commit_schema)
 
     def _load_rules(self, event_type: str) -> list[AlertRule]:
         ph = get_placeholder(self.db)

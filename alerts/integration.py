@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -113,11 +113,12 @@ async def fire_alerts_for_event(
     channels: dict[str, NotificationChannel] | None = None,
     *,
     observed_channels: Mapping[str, list[str]] | None = None,
+    refresh_fence: Callable[[], None] | None = None,
 ) -> list[int]:
     """Evaluate one event and deliver matching alerts through configured channels."""
     if observed_channels == {}:
         return []
-    fired = AlertEngine(conn).evaluate(event)
+    fired = AlertEngine(conn, commit_schema=refresh_fence is None).evaluate(event)
     if observed_channels is not None:
         eligible = []
         for alert in fired:
@@ -128,7 +129,9 @@ async def fire_alerts_for_event(
         fired = eligible
     if not fired:
         return []
-    dispatcher = AlertDispatcher(conn, channels or build_configured_channels())
+    dispatcher = AlertDispatcher(
+        conn, channels or build_configured_channels(), refresh_fence=refresh_fence
+    )
     return await dispatcher.dispatch(fired)
 
 

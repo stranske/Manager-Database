@@ -291,8 +291,9 @@ def test_alert_engine_ensures_schema_once_at_init(tmp_path, monkeypatch):
     try:
         calls: list[str] = []
 
-        def _record_ensure(db_conn: sqlite3.Connection) -> None:
+        def _record_ensure(db_conn: sqlite3.Connection, *, commit_schema: bool) -> None:
             assert db_conn is conn
+            assert commit_schema is True
             calls.append("ensure")
 
         monkeypatch.setattr("alerts.engine.ensure_alert_tables", _record_ensure)

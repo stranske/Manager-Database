@@ -347,6 +347,154 @@ async def test_pending_activism_drain_commits_on_caller_managed_postgres_connect
 
 
 @pytest.mark.asyncio
+async def test_pending_activism_drain_holds_advisory_lock_and_stops_for_erasure_on_postgres(
+    pg_conn: PgAlertFixture, pg_url, psycopg_module, monkeypatch
+):
+    """PostgreSQL restart drain must hold the manager advisory lock and stop when erasing."""
+    from services.manager_deletion import _ensure_ledger, _manager_lock_key
+
+    conn = pg_conn.conn
+    conn.execute(
+        "UPDATE alert_rules SET event_type = 'activism_event', condition_json = '{}'::jsonb"
+    )
+    filing_id = conn.execute(
+        """
+        INSERT INTO activism_filings(manager_id, filing_type, subject_company, filed_date, url)
+        VALUES (%s, 'SC 13D', 'Target Corp', '2026-04-15', 'https://example.test/13d')
+        RETURNING filing_id
+        """,
+        (pg_conn.manager_id,),
+    ).fetchone()[0]
+    event_id = conn.execute(
+        """
+        INSERT INTO activism_events(manager_id, filing_id, event_type, subject_company)
+        VALUES (%s, %s, 'initial_stake', 'Target Corp')
+        RETURNING event_id
+        """,
+        (pg_conn.manager_id, filing_id),
+    ).fetchone()[0]
+    conn.execute(
+        "INSERT INTO activism_event_alert_pending(event_id, rule_id, channel, detected_at) "
+        "VALUES (%s, %s, 'streamlit', '2026-04-15T00:00:00+00:00')",
+        (event_id, pg_conn.rule_id),
+    )
+    _ensure_ledger(conn)
+    conn.execute(
+        "INSERT INTO manager_deletion_operations(operation_id, manager_id, state) "
+        "VALUES ('op-erasing-1', %s, 'object_failed')",
+        (pg_conn.manager_id,),
+    )
+    conn.commit()
+
+    monkeypatch.setattr(
+        activism_flow.alert_integration,
+        "build_configured_channels",
+        lambda: {"streamlit": MockStreamlitChannel()},
+    )
+    lock_key = _manager_lock_key(pg_conn.manager_id)
+
+    with psycopg_module.connect(pg_url, autocommit=True) as observer:
+        assert await activism_flow._drain_pending_activism_event_alerts(
+            conn, pg_conn.manager_id
+        ) == (0, 0)
+        assert observer.execute("SELECT COUNT(*) FROM alert_history").fetchone() == (0,)
+        assert observer.execute("SELECT COUNT(*) FROM activism_event_alert_pending").fetchone() == (
+            1,
+        )
+        assert observer.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,)).fetchone() == (
+            True,
+        )
+        assert observer.execute("SELECT pg_advisory_unlock(%s)", (lock_key,)).fetchone() == (True,)
+
+        conn.execute("DELETE FROM manager_deletion_operations WHERE operation_id = 'op-erasing-1'")
+        conn.commit()
+
+        real_fire = activism_flow.alert_integration.fire_alerts_for_event
+        observed_try_lock: list[bool] = []
+
+        async def check_lock_held(drain_conn, event, **kwargs):
+            acquired = bool(
+                observer.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,)).fetchone()[0]
+            )
+            observed_try_lock.append(acquired)
+            if acquired:
+                observer.execute("SELECT pg_advisory_unlock(%s)", (lock_key,))
+            return await real_fire(drain_conn, event, **kwargs)
+
+        monkeypatch.setattr(
+            activism_flow.alert_integration, "fire_alerts_for_event", check_lock_held
+        )
+
+        assert await activism_flow._drain_pending_activism_event_alerts(
+            conn, pg_conn.manager_id
+        ) == (1, 1)
+        assert observed_try_lock == [False]
+        assert observer.execute("SELECT pg_try_advisory_lock(%s)", (lock_key,)).fetchone() == (
+            True,
+        )
+        assert observer.execute("SELECT pg_advisory_unlock(%s)", (lock_key,)).fetchone() == (True,)
+
+
+@pytest.mark.asyncio
+async def test_activism_staging_failure_rolls_back_filing_and_events_on_postgres(
+    pg_conn: PgAlertFixture, pg_url, monkeypatch
+):
+    conn = pg_conn.conn
+    conn.execute(
+        "UPDATE alert_rules SET event_type = 'activism_event', condition_json = '{}'::jsonb"
+    )
+    conn.commit()
+    monkeypatch.setenv("DB_URL", pg_url)
+    monkeypatch.setattr(activism_flow.S3, "put_object", lambda **_: None)
+    monkeypatch.setattr(
+        activism_flow.alert_integration,
+        "build_configured_channels",
+        lambda: {"streamlit": MockStreamlitChannel()},
+    )
+
+    async def list_filings(*args, **kwargs):
+        return [{"accession": "retry-13d", "filed": "2026-04-15", "form": "SC 13D"}]
+
+    async def download(_):
+        return (ROOT / "tests/data/sample_13d.txt").read_text()
+
+    monkeypatch.setattr(activism_flow.edgar, "list_new_filings", list_filings)
+    monkeypatch.setattr(activism_flow.edgar, "download", download)
+    stage = activism_flow._stage_activism_event_alert_pending
+
+    def stage_then_fail(ingest_conn, engine, events):
+        assert ingest_conn.autocommit is True
+        stage(ingest_conn, engine, events)
+        assert ingest_conn.execute("SELECT COUNT(*) FROM activism_event_alert_pending").fetchone()[
+            0
+        ]
+        # The fixture uses a separate session, which must see no partial filing.
+        assert conn.execute("SELECT COUNT(*) FROM activism_filings").fetchone() == (0,)
+        raise RuntimeError("pending staging failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(activism_flow, "_stage_activism_event_alert_pending", stage_then_fail)
+        with pytest.raises(RuntimeError, match="pending staging failed"):
+            await activism_flow.fetch_activism_filings.fn(pg_conn.manager_id, "2026-04-01")
+
+    assert conn.execute("SELECT COUNT(*) FROM activism_filings").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM activism_events").fetchone() == (0,)
+    assert conn.execute("SELECT COUNT(*) FROM activism_event_alert_pending").fetchone() == (0,)
+    conn.commit()
+
+    assert len(await activism_flow.fetch_activism_filings.fn(pg_conn.manager_id, "2026-04-01")) == 1
+
+    assert conn.execute("SELECT COUNT(*) FROM activism_filings").fetchone() == (1,)
+    event_count = conn.execute("SELECT COUNT(*) FROM activism_events").fetchone()[0]
+    assert event_count > 0
+    assert conn.execute("SELECT COUNT(*) FROM activism_event_alert_pending").fetchone() == (0,)
+    assert (
+        conn.execute("SELECT delivered_channels FROM alert_history").fetchall()
+        == [(["streamlit"],)] * event_count
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("callback_fails", [False, True], ids=["success", "callback-failure"])
 async def test_scheduled_edgar_alert_transaction(
     pg_conn: PgAlertFixture, pg_url, psycopg_module, monkeypatch, callback_fails

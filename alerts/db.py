@@ -83,7 +83,7 @@ def _sqlite_add_column_if_missing(
     return True
 
 
-def ensure_alert_tables(conn: Any) -> None:
+def ensure_alert_tables(conn: Any, *, commit_schema: bool = True) -> None:
     if is_sqlite(conn):
         conn.execute("""CREATE TABLE IF NOT EXISTS alert_rules (
                 rule_id INTEGER PRIMARY KEY,
@@ -135,7 +135,8 @@ def ensure_alert_tables(conn: Any) -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alert_history_rule ON alert_history(rule_id)")
         _sqlite_add_column_if_missing(conn, "alert_history", "delivery_errors", "TEXT")
-        conn.commit()
+        if commit_schema:
+            conn.commit()
         return
 
     conn.execute("""CREATE TABLE IF NOT EXISTS alert_rules (
@@ -297,9 +298,9 @@ def _delivery_event_key(fired: FiredAlert) -> str:
     return hashlib.sha256(serialize_json(identity).encode()).hexdigest()
 
 
-def _ensure_alert_delivery_claim_tables(conn: Any) -> None:
+def _ensure_alert_delivery_claim_tables(conn: Any, *, commit_schema: bool = True) -> None:
     if is_sqlite(conn):
-        ensure_alert_tables(conn)
+        ensure_alert_tables(conn, commit_schema=commit_schema)
         _sqlite_add_column_if_missing(conn, "alert_history", "event_key", "TEXT")
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_alert_history_event_key "
@@ -362,8 +363,10 @@ def count_activism_event_alert_pending(conn: Any, *, manager_id: int | None = No
     return int(row[0]) if row else 0
 
 
-def delivery_claim_exists(conn: Any, fired_alert: FiredAlert, channel: str) -> bool:
-    _ensure_alert_delivery_claim_tables(conn)
+def delivery_claim_exists(
+    conn: Any, fired_alert: FiredAlert, channel: str, *, commit_schema: bool = True
+) -> bool:
+    _ensure_alert_delivery_claim_tables(conn, commit_schema=commit_schema)
     event_key = _delivery_event_key(fired_alert)
     ph = get_placeholder(conn)
     row = conn.execute(
@@ -377,9 +380,9 @@ def delivery_claim_exists(conn: Any, fired_alert: FiredAlert, channel: str) -> b
     return row is not None
 
 
-def insert_pending_alert(conn: Any, fired_alert: FiredAlert) -> int:
+def insert_pending_alert(conn: Any, fired_alert: FiredAlert, *, commit_schema: bool = True) -> int:
     """Get or create the durable history/outbox record for a rule/event pair."""
-    _ensure_alert_delivery_claim_tables(conn)
+    _ensure_alert_delivery_claim_tables(conn, commit_schema=commit_schema)
     ph = get_placeholder(conn)
     payload_placeholder = ph if is_sqlite(conn) else f"{ph}::jsonb"
     row = conn.execute(
