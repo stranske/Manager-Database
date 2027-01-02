@@ -379,6 +379,8 @@ async def test_activism_staging_failure_rolls_back_filing_and_events_on_postgres
         assert ingest_conn.execute("SELECT COUNT(*) FROM activism_event_alert_pending").fetchone()[
             0
         ]
+        # The fixture uses a separate session, which must see no partial filing.
+        assert conn.execute("SELECT COUNT(*) FROM activism_filings").fetchone() == (0,)
         raise RuntimeError("pending staging failed")
 
     with monkeypatch.context() as patch:

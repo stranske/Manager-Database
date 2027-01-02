@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+import pytest_asyncio
 
 import adapters.edgar as edgar
 import alerts.dispatch as alert_dispatch
@@ -537,11 +538,8 @@ async def test_fetch_activism_filings_recovers_pending_dispatch_after_interrupt(
     assert _pending_alert_count(db_path) == 0
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("erasure_starts", ["after-manager-read", "after-delivery-claim"])
-async def test_restart_drain_stops_for_manager_erasure(
-    monkeypatch, activism_ingest, erasure_starts
-):
+@pytest_asyncio.fixture
+async def pending_activism_ingest(monkeypatch, activism_ingest):
     import etl.activism_flow as activism_flow
 
     db_path, _, attempts = activism_ingest
@@ -556,6 +554,41 @@ async def test_restart_drain_stops_for_manager_erasure(
 
     assert _pending_alert_count(db_path) == 2
     assert attempts == []
+    return activism_ingest
+
+
+@pytest.mark.asyncio
+async def test_restart_drain_holds_erasure_lock_after_loading_pending_event(
+    monkeypatch, pending_activism_ingest
+):
+    import etl.activism_flow as activism_flow
+
+    db_path, _, attempts = pending_activism_ingest
+    fire_alerts = alert_integration.fire_alerts_for_event
+
+    async def check_erasure_fence(conn, event, **kwargs):
+        # Dispatch has loaded the event. An independent erasure writer must wait.
+        with closing(sqlite3.connect(db_path, timeout=0)) as writer:
+            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                writer.execute("BEGIN IMMEDIATE")
+        return await fire_alerts(conn, event, **kwargs)
+
+    monkeypatch.setattr(alert_integration, "fire_alerts_for_event", check_erasure_fence)
+
+    await activism_flow.fetch_activism_filings.fn(1, "2024-04-01")
+
+    assert attempts == ["email", "slack"]
+    assert _pending_alert_count(db_path) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("erasure_starts", ["after-manager-read", "after-delivery-claim"])
+async def test_restart_drain_stops_for_manager_erasure(
+    monkeypatch, pending_activism_ingest, erasure_starts
+):
+    import etl.activism_flow as activism_flow
+
+    db_path, _, attempts = pending_activism_ingest
 
     def start_erasure():
         with closing(sqlite3.connect(db_path)) as writer, writer:
