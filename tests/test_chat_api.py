@@ -861,7 +861,9 @@ def test_chat_summarizes_latest_of_two_13fs(
     assert "Latest Issuer" in prompt
     assert "Earlier Issuer" not in prompt
     assert body["answer"].splitlines()[0] == "Elliott filing summary (2026-05-10)"
+    assert "Latest Issuer" in body["answer"]
     assert "Top positions: Latest Issuer" in body["answer"]
+    assert "PARTIAL AMENDMENT" not in body["answer"]
     assert body["sources"] == [
         {
             "type": "filing",
@@ -1067,6 +1069,167 @@ def test_chat_latest_13f_asks_for_one_manager(latest_filing_db, monkeypatch, cha
     assert body["chain_used"] == "filing_summary"
     assert "Select one manager" in body["answer"]
     assert body["sources"] == []
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        pytest.param("amendment_type", "NEW HOLDINGS", id="amendment-type-column"),
+        pytest.param("parsed_payload", '{"amendment_type": "NEW HOLDINGS"}', id="parsed-payload"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("date_range", "expected_id"),
+    [
+        pytest.param(None, 17, id="addition-selected"),
+        pytest.param(
+            {"start": "2026-05-01", "end": "2026-05-31"}, 11, id="addition-outside-window"
+        ),
+    ],
+)
+def test_chat_latest_13f_labels_new_holdings_amendment_as_partial(
+    latest_filing_db, column, value, date_range, expected_id
+):
+    conn = sqlite3.connect(latest_filing_db)
+    conn.executescript(f"""
+        ALTER TABLE filings ADD COLUMN {column} TEXT;
+        INSERT INTO filings VALUES (17, 1, '13F-HR/A', '2026-03-31', '2026-06-01', '{value}');
+        INSERT INTO holdings VALUES (3, 17, 'Added Issuer', 30, NULL);
+        """)
+    conn.close()
+
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "context": {"manager_ids": [1], "date_range": date_range},
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    assert body["sources"][0]["filing_id"] == expected_id
+    lines = body["answer"].splitlines()
+    if expected_id == 17:
+        assert body["sources"][0]["filed_date"] == "2026-06-01"
+        assert lines[0].startswith("PARTIAL AMENDMENT (NEW HOLDINGS)")
+        assert "not the complete portfolio" in lines[0]
+        assert "Amendment-only positions: 1" in lines
+        assert "Amendment-only estimated AUM: $30.00" in lines
+        assert "Total positions" not in body["answer"]
+    else:
+        # The addition never superseded its baseline, so the baseline is still the answer.
+        assert "Top positions: Latest Issuer" in lines
+        assert "Total positions: 1" in lines
+        assert "PARTIAL AMENDMENT" not in body["answer"]
+
+
+@pytest.mark.parametrize("chain", ["auto", "filing_summary"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Summarize the last 13F filing",
+        "Summarize the newest 13F",
+        "Summarize the most recently filed 13F",
+    ],
+)
+def test_chat_latest_13f_accepts_recency_synonyms(latest_filing_db, chain, question):
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={"question": question, "chain": chain, "context": {"manager_ids": [1]}},
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["chain_used"] == "filing_summary"
+    assert body["sources"][0]["filing_id"] == 11
+
+
+@pytest.mark.parametrize("chain", ["auto", "filing_summary"])
+@pytest.mark.parametrize("manager_name", ["Unknown Capital", "Elliott"])
+def test_chat_latest_13f_reports_unresolved_manager_selection(
+    latest_filing_db, monkeypatch, chain, manager_name
+):
+    """An unknown or duplicated name is a failed selection, not a missing one."""
+    conn = sqlite3.connect(latest_filing_db)
+    conn.execute("INSERT INTO managers VALUES (3, 'Elliott', '[]')")
+    conn.commit()
+    conn.close()
+
+    def unexpected_chain(*_args):
+        pytest.fail("An unresolved manager should be reported before any chain runs")
+
+    monkeypatch.setattr(chat_api_module, "_build_chain", unexpected_chain)
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "chain": chain,
+                "context": {"manager_name": manager_name},
+            },
+        )
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert "unresolved or ambiguous" in body["answer"]
+    assert "Select one manager" not in body["answer"]
+    assert body["sources"] == []
+
+
+@pytest.mark.parametrize("chain", ["auto", "filing_summary"])
+@pytest.mark.parametrize(
+    "date_range",
+    [
+        pytest.param({"start": "not-a-date", "end": "2026-05-31"}, id="malformed"),
+        pytest.param({"start": "2026-05-31", "end": "2026-05-01"}, id="reversed"),
+    ],
+)
+def test_chat_latest_13f_rejects_invalid_date_range(
+    latest_filing_db, monkeypatch, chain, date_range
+):
+    built_chains = []
+    monkeypatch.setattr(chat_api_module, "_build_chain", lambda *args: built_chains.append(args))
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "chain": chain,
+                "context": {"manager_ids": [1], "date_range": date_range},
+            },
+        )
+    )
+
+    assert response.status_code == 400
+    assert "Date range must contain valid ISO dates" in response.json()["detail"]
+    assert built_chains == []
+
+
+def test_chat_latest_13f_rejects_unusable_manager_ids(latest_filing_db):
+    response = asyncio.run(
+        _request(
+            "POST",
+            "/api/chat",
+            json={
+                "question": "Summarize the most recent 13F filing",
+                "context": {"manager_ids": ["not-an-id"]},
+            },
+        )
+    )
+
+    assert response.status_code == 400
+    assert "did not resolve" in response.json()["detail"]
 
 
 def test_fallback_filing_summary_chain_matches_real_signature():

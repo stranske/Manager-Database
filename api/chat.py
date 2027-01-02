@@ -18,7 +18,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime
-from itertools import groupby
 from threading import Lock
 from typing import Any, cast
 
@@ -47,7 +46,10 @@ from api.memory_profiler import start_memory_profiler, stop_memory_profiler
 from api.search import SearchEntityType, SearchResult, universal_search
 from api.signals import router as signals_router
 from config import load_runtime_config
-from etl.point_in_time import period_authority_sort_key
+from etl.point_in_time import (
+    is_new_holdings_amendment,
+    resolve_period_contributing_filings,
+)
 from llm.cost_tracking import UsageCapture, capture_provider_usage
 from llm.langsmith_fleet import (
     ChatFleetContext,
@@ -536,6 +538,10 @@ def _build_chat_client_info():
     return None
 
 
+MANAGER_SELECTION_UNRESOLVED_MESSAGE = (
+    "Manager selection is unavailable: the selected manager name is unresolved or ambiguous."
+)
+
 # Closed-zone notice surfaced when the LLM boundary is disabled for this deployment.
 LLM_ZONE_DISABLED_MESSAGE = (
     "Research chat is disabled in this internal data zone. "
@@ -612,38 +618,42 @@ def _validated_date_range(value: Any) -> tuple[date, date] | None:
 
 def _lookup_latest_13f(
     conn: Any, manager_id: int, date_range: tuple[date, date] | None
-) -> tuple[int, str | None] | None:
-    """Select the latest reporting period whose authoritative 13F is in scope."""
+) -> tuple[int, str | None, bool] | None:
+    """Return the latest in-scope 13F's ID, filed date, and partial-amendment flag."""
     columns = get_table_columns(conn, "filings")
     if not columns:
         return None
 
     period = "COALESCE(period_end, filed_date)" if "period_end" in columns else "filed_date"
+    amendment_type = "amendment_type" if "amendment_type" in columns else "NULL"
+    parsed_payload = "parsed_payload" if "parsed_payload" in columns else "NULL"
     ph = get_placeholder(conn)
     rows = conn.execute(
-        f"SELECT filing_id, filed_date, type, {period} "
+        f"SELECT {period}, filing_id, filed_date, type, {amendment_type}, {parsed_payload} "
         f"FROM filings WHERE manager_id = {ph} "
         "AND UPPER(TRIM(type)) IN ('13F', '13F/A', '13F-HR', '13F-HR/A', '13-F')",
         (manager_id,),
+    ).fetchall()
+    filings = {int(row[1]): row for row in rows}
+    contributing: dict[Any, tuple[int, ...]] = resolve_period_contributing_filings(
+        tuple(row) for row in rows
     )
-    ordered = sorted(
-        rows,
-        key=lambda filing: (
-            str(filing[3] or ""),
-            period_authority_sort_key(filing[1], filing[2], filing[0]),
-        ),
-        reverse=True,
-    )
-    # Apply the filing-date window to each period's winner so a filtered-out
-    # amendment cannot make a superseded filing eligible again.
-    for _, filings in groupby(ordered, key=lambda filing: filing[3]):
-        filing_id, filed_date, _, _ = next(filings)
-        if date_range is not None and (
-            filed_date is None
-            or not date_range[0] <= date.fromisoformat(str(filed_date)) <= date_range[1]
-        ):
-            continue
-        return int(filing_id), str(filed_date) if filed_date is not None else None
+    for period_key in sorted(contributing, key=lambda value: str(value or ""), reverse=True):
+        # Each chain stops at the period's baseline or latest restatement, so a
+        # filtered-out replacement cannot make a superseded filing eligible again.
+        # A NEW HOLDINGS addition supersedes nothing, so the filing beneath it stays eligible.
+        for filing_id in reversed(contributing[period_key]):
+            _, _, filed_date, filing_type, declared_type, payload = filings[filing_id]
+            if date_range is not None and (
+                filed_date is None
+                or not date_range[0] <= date.fromisoformat(str(filed_date)) <= date_range[1]
+            ):
+                continue
+            return (
+                filing_id,
+                str(filed_date) if filed_date is not None else None,
+                is_new_holdings_amendment(filing_type, declared_type, payload),
+            )
     return None
 
 
@@ -893,7 +903,7 @@ def _format_filing_summary_payload(
     result: Any,
     *,
     filing_id: int | None = None,
-    resolved_filing: tuple[int, str | None] | None = None,
+    resolved_filing: tuple[int, str | None, bool] | None = None,
 ) -> dict[str, Any]:
     payload = result.model_dump() if hasattr(result, "model_dump") else dict(result)
     manager_name = str(payload.get("manager_name") or "Unknown manager")
@@ -903,11 +913,20 @@ def _format_filing_summary_payload(
     filing_date = str(raw_filing_date) if raw_filing_date else None
     total_positions = payload.get("total_positions")
     total_aum_estimate = payload.get("total_aum_estimate") or "n/a"
-    lines = [
-        f"{manager_name} filing summary ({filing_date or 'n/a'})",
-        f"Total positions: {total_positions}",
-        f"Estimated AUM: {total_aum_estimate}",
-    ]
+    if resolved_filing is not None and resolved_filing[2]:
+        lines = [
+            "PARTIAL AMENDMENT (NEW HOLDINGS): this filing adds to the period's earlier 13F. "
+            "Everything below covers only the added holdings, not the complete portfolio.",
+            f"{manager_name} filing summary ({filing_date or 'n/a'})",
+            f"Amendment-only positions: {total_positions}",
+            f"Amendment-only estimated AUM: {total_aum_estimate}",
+        ]
+    else:
+        lines = [
+            f"{manager_name} filing summary ({filing_date or 'n/a'})",
+            f"Total positions: {total_positions}",
+            f"Estimated AUM: {total_aum_estimate}",
+        ]
     key_positions = payload.get("key_positions") or []
     if isinstance(key_positions, list) and key_positions:
         top_names = [
@@ -1076,6 +1095,10 @@ async def _run_chain(
         normalized_context = _normalize_chain_context(context, conn)
         if chain_name == "filing_summary" and _requests_latest_filing(question, normalized_context):
             manager_ids = _normalize_manager_ids(normalized_context.get("manager_ids"))
+            if not manager_ids and str(normalized_context.get("manager_name") or "").strip():
+                return (MANAGER_SELECTION_UNRESOLVED_MESSAGE, [], None, None)
+            if _context_filter_requested(normalized_context, "manager_ids", "manager_id"):
+                _reject_unresolved_manager_filter(normalized_context)
             if len(manager_ids) != 1:
                 return ("Select one manager to summarize its latest 13F filing.", [], None, None)
             date_range = _validated_date_range(normalized_context.get("date_range"))
@@ -1094,12 +1117,7 @@ async def _run_chain(
     if chain_name in ("rag_search", "nl_query") and normalized_context.get(
         "manager_selection_unresolved"
     ):
-        return (
-            "Manager selection is unavailable: the selected manager name is unresolved or ambiguous.",
-            [],
-            None,
-            None,
-        )
+        return (MANAGER_SELECTION_UNRESOLVED_MESSAGE, [], None, None)
 
     if chain_name in ("rag_search", "nl_query"):
         _reject_unresolved_manager_filter(normalized_context)
@@ -1200,13 +1218,35 @@ async def _run_chain(
     return _extract_chain_payload(result)
 
 
+_DOCUMENT_WORDS = (
+    r"(?:memos?|memorand(?:um|a)|notes?|news|articles?|commentary|emails?|letters?|documents?)"
+)
+_OTHER_FORM_PATTERN = re.compile(
+    r"(?<![\w$.,-])(?:8[-\s]?K|10[-\s]?[KQ]|6-?K|20-?F|13[-\s]?[DGH]|S-\d|DEF\s*14A"
+    r"|N-?PORT|N-?PX|ADV|proxy|forms?\s+(?!13)\d+)(?:/A)?\b",
+    re.IGNORECASE,
+)
+# The recency word must describe the filing itself. Words between the two may name a
+# manager ("latest Elliott 13F"), but not another document, a count, or a new clause.
+_LATEST_FILING_PATTERN = re.compile(
+    r"\b(?:latest|newest|last(?!\s+(?:week|month|quarter|year)\b)"
+    r"|most[-\s]+recent(?:ly[-\s]+filed)?)\s+"
+    r"(?:(?:(?:available|quarterly|SEC)\s+)*filings?"
+    rf"|(?:(?!(?:{_DOCUMENT_WORDS}|about|on|of|for|from|in|to|with|and|or|the|an?|that|which"
+    r"|two|three|four|five|six|few|several)\b)[a-z&][\w.&'\u2019-]*\s+){0,3}?13-?F)\b"
+    rf"(?!(?:\s+filings?)?\s+{_DOCUMENT_WORDS}\b)",
+    re.IGNORECASE,
+)
+
+
 def _requests_latest_filing(question: str, context: dict[str, Any] | None) -> bool:
-    if (context or {}).get("filing_id"):
+    """Return whether the question asks for a manager's latest 13F (or unnamed) filing."""
+    if (context or {}).get("filing_id") or _OTHER_FORM_PATTERN.search(question):
         return False
-    return (
-        re.search(r"\b(latest|most\s+recent)\b", question, re.IGNORECASE) is not None
-        and re.search(r"\b(filings?|13-?f)\b", question, re.IGNORECASE) is not None
-        and re.search(r"\b13-?[dg]\b", question, re.IGNORECASE) is None
+    match = _LATEST_FILING_PATTERN.search(question)
+    # "Summarize the memo about the latest 13F" asks for the memo, not the filing.
+    return match is not None and not re.search(
+        rf"\b{_DOCUMENT_WORDS}\b", question[: match.start()], re.IGNORECASE
     )
 
 
