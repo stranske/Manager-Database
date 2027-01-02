@@ -582,7 +582,10 @@ async def test_restart_drain_holds_erasure_lock_after_loading_pending_event(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("erasure_starts", ["after-manager-read", "after-delivery-claim"])
+@pytest.mark.parametrize(
+    "erasure_starts",
+    ["after-manager-read", "after-alert-history-insert", "after-delivery-claim"],
+)
 async def test_restart_drain_stops_for_manager_erasure(
     monkeypatch, pending_activism_ingest, erasure_starts
 ):
@@ -606,6 +609,15 @@ async def test_restart_drain_stops_for_manager_erasure(
             return manager
 
         monkeypatch.setattr(activism_flow, "_load_manager_row", load_then_erase)
+    elif erasure_starts == "after-alert-history-insert":
+        insert_pending = alert_dispatch.insert_pending_alert
+
+        def insert_then_erase(conn, alert, **kwargs):
+            alert_id = insert_pending(conn, alert, **kwargs)
+            start_erasure()
+            return alert_id
+
+        monkeypatch.setattr(alert_dispatch, "insert_pending_alert", insert_then_erase)
     else:
         claim = alert_dispatch.claim_delivery
 
@@ -624,6 +636,8 @@ async def test_restart_drain_stops_for_manager_erasure(
     with closing(sqlite3.connect(db_path)) as conn:
         if erasure_starts == "after-manager-read":
             assert conn.execute("SELECT COUNT(*) FROM alert_history").fetchone() == (0,)
+        elif erasure_starts == "after-alert-history-insert":
+            assert conn.execute("SELECT COUNT(*) FROM alert_delivery_attempts").fetchone() == (0,)
         else:
             assert conn.execute("SELECT channel FROM alert_delivery_attempts").fetchall() == [
                 ("email",)

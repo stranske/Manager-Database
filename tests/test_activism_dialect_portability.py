@@ -230,6 +230,123 @@ async def test_postgres_retry_stages_events_if_first_attempt_failed(monkeypatch,
     assert set(staged) == {conn.filing_id}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["active-erasure", "dispatched", "dispatch-error"],
+    ids=["active-erasure", "dispatched", "dispatch-error"],
+)
+async def test_postgres_restart_drain_acquires_erasure_lock_and_respects_active_erasure(
+    monkeypatch, scenario
+):
+    from services.manager_deletion import _manager_lock_key
+
+    manager_id = 7
+    expected_lock_key = _manager_lock_key(manager_id)
+
+    class AdvisoryLockPostgresConn(_StrictPostgresConn):
+        def __init__(self, *, erasure_active: bool) -> None:
+            super().__init__()
+            self.autocommit = True
+            self.erasure_active = erasure_active
+            self.lock_held = False
+            self.lock_events: list[tuple[str, int]] = []
+            self.pending_ids = [101]
+            self.rollbacks = 0
+            self.commits = 0
+
+        def execute(self, sql: str, params: Any = None) -> _Cursor:
+            cursor = super().execute(sql, params)
+            normalized = " ".join(sql.split())
+            if normalized == "SELECT pg_advisory_lock(%s)":
+                assert params == (expected_lock_key,)
+                self.lock_held = True
+                self.lock_events.append(("lock", expected_lock_key))
+                return _Cursor((None,))
+            if normalized == "SELECT pg_advisory_unlock(%s)":
+                assert params == (expected_lock_key,)
+                self.lock_held = False
+                self.lock_events.append(("unlock", expected_lock_key))
+                return _Cursor((True,))
+            if normalized.startswith("SELECT column_name FROM information_schema.columns"):
+                return _Cursor(rows=[("manager_id",)])
+            if normalized.startswith("SELECT 1 FROM managers"):
+                return _Cursor((1,))
+            if normalized.startswith("SELECT to_regclass"):
+                return _Cursor(("manager_deletion_operations",))
+            if normalized.startswith("SELECT 1 FROM manager_deletion_operations"):
+                return _Cursor((1,)) if self.erasure_active else _Cursor(None, rowcount=0)
+            if normalized.startswith("SELECT COUNT(*) FROM activism_event_alert_pending"):
+                return _Cursor((len(self.pending_ids),))
+            if normalized.startswith("SELECT pending.event_id FROM activism_event_alert_pending"):
+                if not self.pending_ids:
+                    return _Cursor(None, rowcount=0)
+                return _Cursor((self.pending_ids[0],))
+            if normalized.startswith("SELECT event_id, manager_id, filing_id, event_type"):
+                return _Cursor(
+                    (
+                        101,
+                        manager_id,
+                        42,
+                        "initial_stake",
+                        "Example Co",
+                        "123456789",
+                        6.2,
+                        None,
+                        None,
+                        "2026-05-09T12:00:00+00:00",
+                        None,
+                    )
+                )
+            return cursor
+
+        def commit(self) -> None:
+            self.commits += 1
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+
+    conn = AdvisoryLockPostgresConn(erasure_active=(scenario == "active-erasure"))
+    dispatched_under_lock: list[bool] = []
+
+    def fake_observed(_conn, _engine, _event_id, _alert_event):
+        assert conn.lock_held is True
+        return {"1": ["email"]}
+
+    async def fake_fire(_conn, _event, **kwargs):
+        dispatched_under_lock.append(conn.lock_held)
+        if scenario == "dispatch-error":
+            raise RuntimeError("channel transport failure")
+        return [1]
+
+    def fake_retire(_conn, _engine, event_id, _alert_event, **kwargs):
+        assert conn.lock_held is True
+        conn.pending_ids = [pid for pid in conn.pending_ids if pid != event_id]
+
+    monkeypatch.setattr(activism_flow, "_pending_observed_channels", fake_observed)
+    monkeypatch.setattr(activism_flow.alert_integration, "fire_alerts_for_event", fake_fire)
+    monkeypatch.setattr(activism_flow, "_retire_activism_event_alert_pending", fake_retire)
+
+    if scenario == "dispatch-error":
+        with pytest.raises(RuntimeError, match="channel transport failure"):
+            await activism_flow._drain_pending_activism_event_alerts(conn, manager_id)
+        assert dispatched_under_lock == [True]
+        assert conn.rollbacks == 1
+    else:
+        result = await activism_flow._drain_pending_activism_event_alerts(conn, manager_id)
+        if scenario == "active-erasure":
+            assert result == (0, 0)
+            assert dispatched_under_lock == []
+            assert not any("activism_event_alert_pending" in stmt for stmt in conn.statements)
+        else:
+            assert result == (1, 1)
+            assert dispatched_under_lock == [True]
+            assert conn.pending_ids == []
+
+    assert conn.lock_held is False
+    assert conn.lock_events == [("lock", expected_lock_key), ("unlock", expected_lock_key)]
+
+
 @pytest.fixture(params=["id", "manager_id"])
 def activism_sqlite(request: pytest.FixtureRequest) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(":memory:")
